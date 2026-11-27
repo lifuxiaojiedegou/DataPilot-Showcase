@@ -1,0 +1,2 @@
+# Keep LF line endings across OSes so benchmark SHA-256 hashes stay identical on Windows clone
+* text=auto eol=lf
