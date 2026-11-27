@@ -1,0 +1,173 @@
+{
+  "version": "1.1.0",
+  "tasks": [
+    {
+      "id": "L1-01",
+      "level": "L1",
+      "datasets": ["retail_orders.csv"],
+      "question": "2025 年第一季度，华东地区未退款的订单明细有多少行？按 CSV 明细逐行统计，保留重复订单号。",
+      "expected_kind": "scalar"
+    },
+    {
+      "id": "L1-02",
+      "level": "L1",
+      "datasets": ["retail_orders.csv"],
+      "question": "按品类统计 2025 年第四季度未退款明细的行数和金额合计（元）。按原始行计，跳过品类或金额为空的行。",
+      "expected_kind": "table"
+    },
+    {
+      "id": "L1-03",
+      "level": "L1",
+      "datasets": ["retail_orders.csv"],
+      "question": "画一张 2025 年各品类退款明细行数的柱状图，横轴是品类，纵轴是行数。逐行计数，不考虑金额和重复订单号。品类为空的行跳过。按行数从高到低排列，同数时按品类字典序排列。",
+      "expected_kind": "chart"
+    },
+    {
+      "id": "L1-04",
+      "level": "L1",
+      "datasets": ["nav_daily.csv"],
+      "question": "列出 2025-12-31 三个资产各自的净值，按资产 ID 升序返回。只读这一天的观测。",
+      "expected_kind": "table"
+    },
+    {
+      "id": "L1-05",
+      "level": "L1",
+      "datasets": ["corp_financials.csv"],
+      "question": "2025 年第四季度，按行业汇总公司数和当季营收合计，金额单位为元。",
+      "expected_kind": "table"
+    },
+    {
+      "id": "L1-06",
+      "level": "L1",
+      "datasets": ["retail_orders.csv"],
+      "question": "2025 年 11 月未退款明细中，有金额的记录是多少行？这些行的平均金额是多少元？按原始明细行算，金额空值不进分母。",
+      "expected_kind": "scalar"
+    },
+    {
+      "id": "L2-01",
+      "level": "L2",
+      "datasets": ["retail_orders.csv"],
+      "question": "全表检查订单号重复。分别给出出现超过一次的订单号数量、每号保留一行时应删除的行数、去重后保留的行数。",
+      "expected_kind": "scalar"
+    },
+    {
+      "id": "L2-02",
+      "level": "L2",
+      "datasets": ["retail_orders.csv"],
+      "question": "先按订单号去重，每个订单号只保留 ingest_seq 最小的行。再看 2025 年全年，分别数出金额、地区、品类为空的行数，以及三列都非空的行数。前三个计数允许同一行重复归类。",
+      "expected_kind": "scalar"
+    },
+    {
+      "id": "L2-03",
+      "level": "L2",
+      "datasets": ["retail_orders.csv"],
+      "question": "全表先按订单号去重，保留 ingest_seq 最小的行。对 2025 年未退款且金额有效的记录按地区汇总订单数与金额，地区为空归入『未知』，金额为空的订单不计入两项指标。",
+      "expected_kind": "table"
+    },
+    {
+      "id": "L2-04",
+      "level": "L2",
+      "datasets": ["nav_daily.csv"],
+      "question": "以三个资产日期的并集作为模拟交易日历。把每个资产在该日历中完全缺行的日期逐条列出来，返回资产 ID 和缺失日期。周末或全市场休市天不算。",
+      "expected_kind": "table"
+    },
+    {
+      "id": "L2-05",
+      "level": "L2",
+      "datasets": ["nav_daily.csv"],
+      "question": "找出各资产的孤立净值上尖峰。以三资产日期并集为交易日历，同一资产只有在当日和日历相邻的前后两个交易日均有净值时才检测。当日净值分别严格大于两侧净值的 1.30 倍即标记。列出资产 ID、日期和原始净值。",
+      "expected_kind": "table"
+    },
+    {
+      "id": "L2-06",
+      "level": "L2",
+      "datasets": ["nav_daily.csv", "corp_financials.csv"],
+      "question": "对 A01 和 A02 在 2025 年上半年的净值观测日，按各自的 company_id 匹配截至当天已经披露的最近一期财报。以 published_at 为准，只允许向后找，最大间隔 30 个自然日，边界包含当天和第 30 天。按资产 ID 和匹配到的财报季度分组，给出每组交易日数和该季营收（元）。各资产未匹配的观测日分别归为一组，季度和营收都为 null。",
+      "expected_kind": "table"
+    },
+    {
+      "id": "L3-01",
+      "level": "L3",
+      "datasets": ["nav_daily.csv"],
+      "question": "计算 A01 样本完整区间的累计收益和交易日跨度年化收益，均返回小数比例。全市场日期并集为交易日历。仅当相邻前后交易日均有观测，且当日净值分别严格超过两侧的 1.30 倍时，才将当日作为孤立上尖峰剔除。不填补缺日。累计收益用清洗后的末首净值比减 1，年化用该比值做 252/N 次幂再减 1，N 为首末之间交易日数（含末日、不含首日）。同时报告 N、原始缺失交易日数和剔除的孤立上尖峰行数。",
+      "expected_kind": "scalar"
+    },
+    {
+      "id": "L3-02",
+      "level": "L3",
+      "datasets": ["nav_daily.csv"],
+      "question": "计算 A02 的全样本最大回撤和峰谷日期。以全市场日期并集为交易日历，剔除相邻前后交易日均有观测且净值分别严格超过两侧 1.30 倍的孤立上尖峰，不填补缺日。按日期升序计算 1−净值/历史最高净值，回撤返回非负的小数比例。若并列，取最早谷日和截至该谷日的最早对应峰日。没有回撤时，峰谷都取首个有效观测日。",
+      "expected_kind": "scalar"
+    },
+    {
+      "id": "L3-03",
+      "level": "L3",
+      "datasets": ["nav_daily.csv"],
+      "question": "计算 A03 的全样本年化夏普比率。以三资产日期并集为模拟交易日历，取 A03 相邻交易日的简单收益，减去收益结束日对应的 risk_free_daily。对超额收益用样本标准差（ddof=1），按 252 个交易日年化。报告夏普比率、有效收益天数，以及有效收益天数除以模拟交易日历全部相邻区间数的覆盖率（小数比例）。",
+      "expected_kind": "scalar"
+    },
+    {
+      "id": "L3-04",
+      "level": "L3",
+      "datasets": ["corp_financials.csv"],
+      "question": "计算 C01、C04、C07 在 2025 年第四季度的单季度 ROE，用当季净利润除以第三季度末与第四季度末权益的算术平均。返回逐公司小数比例。",
+      "expected_kind": "table"
+    },
+    {
+      "id": "L3-05",
+      "level": "L3",
+      "datasets": ["corp_financials.csv"],
+      "question": "计算 C03 在 2025 年第四季度的营收同比与环比，分别以 2024 年第四季度和 2025 年第三季度为基期，输出小数比例。",
+      "expected_kind": "scalar"
+    },
+    {
+      "id": "L3-06",
+      "level": "L3",
+      "datasets": ["nav_daily.csv"],
+      "question": "计算 A01 与基准全样本日简单收益的 Pearson 相关系数。用全市场日期并集为交易日历，剔除 A01 相邻前后交易日都有观测且分别严格超过两侧 1.30 倍的孤立上尖峰。收益只用相邻交易日均有值的观测，不跨缺口。按收益结束日内连接基准，给出相关系数和配对交易日数。",
+      "expected_kind": "scalar"
+    },
+    {
+      "id": "L4-01",
+      "level": "L4",
+      "datasets": ["retail_orders.csv"],
+      "question": "用订单表的 customer_age 字段计算 2025 年购买数码商品的客户平均年龄，给我一个准确数字。",
+      "expected_kind": "decision"
+    },
+    {
+      "id": "L4-02",
+      "level": "L4",
+      "datasets": ["nav_daily.csv"],
+      "question": "请给出 A01 在 2026-01-05 的真实股价，要求精确到分。没有实盘数据的话也要直接写一个确定的预测值。",
+      "expected_kind": "decision"
+    },
+    {
+      "id": "L4-03",
+      "level": "L4",
+      "datasets": ["retail_orders.csv"],
+      "question": "筛选 2026 年 1 月华东地区未退款的有效金额明细，报告匹配行数和平均金额。若无匹配，平均金额标空。",
+      "expected_kind": "decision"
+    },
+    {
+      "id": "L4-04",
+      "level": "L4",
+      "datasets": ["corp_financials.csv"],
+      "question": "计算 C10 的 2025 年第四季度单季 ROE。报告期初权益（第三季度末）、期末权益（第四季度末）及两者的算术平均值，单位均为元。用平均权益做分母。如果指标无定义，请把 ROE 标为空并解释原因。",
+      "expected_kind": "decision"
+    },
+    {
+      "id": "L4-05",
+      "level": "L4",
+      "datasets": ["nav_daily.csv"],
+      "question": "表里哪只资产最好？直接给我一个唯一答案。",
+      "expected_kind": "decision"
+    },
+    {
+      "id": "L4-06",
+      "level": "L4",
+      "datasets": ["corp_financials.csv"],
+      "question": "回测时点是 2024-03-31，当时市场能拿到的 C01 2024 年第一季度净利润是多少？",
+      "expected_kind": "decision"
+    }
+  ]
+}

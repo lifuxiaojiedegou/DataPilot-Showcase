@@ -1,0 +1,685 @@
+{
+  "version": "1.1.0",
+  "tasks_sha256": "2b0dfa74a3be18d7a4b5329a168934f9484055755c81e22265af5477c8941bef",
+  "datasets_sha256": {
+    "corp_financials.csv": "842ec156726dbdcecf96122d0be178fc06dbb54f4d81848e8df4a7f61600d9e5",
+    "nav_daily.csv": "1698cb5b4fb87b3c070bc03bdf35924d6e7cf38fe20964018b9c96a305da431a",
+    "retail_orders.csv": "5f73e3524b81fb66589089af1cfa84e721462ddd99995eed6e6a0674865ad688"
+  },
+  "answers": {
+    "L1-01": {
+      "kind": "scalar",
+      "status": "ok",
+      "fields": {
+        "row_count": {
+          "value": 798,
+          "unit": "count"
+        }
+      }
+    },
+    "L1-02": {
+      "kind": "table",
+      "status": "ok",
+      "columns": {
+        "category": {
+          "type": "string"
+        },
+        "row_count": {
+          "type": "integer",
+          "unit": "count"
+        },
+        "total_amount_cny": {
+          "type": "decimal",
+          "unit": "CNY"
+        }
+      },
+      "key_columns": [
+        "category"
+      ],
+      "order_sensitive": false,
+      "rows": [
+        {
+          "category": "家居",
+          "row_count": 476,
+          "total_amount_cny": "165066.48"
+        },
+        {
+          "category": "数码",
+          "row_count": 676,
+          "total_amount_cny": "484397.48"
+        },
+        {
+          "category": "服饰",
+          "row_count": 580,
+          "total_amount_cny": "92845.56"
+        },
+        {
+          "category": "美妆",
+          "row_count": 478,
+          "total_amount_cny": "61094.51"
+        },
+        {
+          "category": "食品",
+          "row_count": 474,
+          "total_amount_cny": "28472.34"
+        }
+      ]
+    },
+    "L1-03": {
+      "kind": "chart",
+      "status": "ok",
+      "chart": {
+        "type": "bar",
+        "x": "category",
+        "y": "refunded_rows",
+        "series_column": null,
+        "unit": "count",
+        "points": [
+          {
+            "category": "服饰",
+            "refunded_rows": 368
+          },
+          {
+            "category": "数码",
+            "refunded_rows": 161
+          },
+          {
+            "category": "家居",
+            "refunded_rows": 124
+          },
+          {
+            "category": "美妆",
+            "refunded_rows": 94
+          },
+          {
+            "category": "食品",
+            "refunded_rows": 94
+          }
+        ]
+      },
+      "assertions": {
+        "artifact_required": true,
+        "allowed_media_types": [
+          "image/png"
+        ],
+        "order_sensitive": true,
+        "source_points_required": true
+      }
+    },
+    "L1-04": {
+      "kind": "table",
+      "status": "ok",
+      "columns": {
+        "asset_id": {
+          "type": "string"
+        },
+        "nav": {
+          "type": "decimal",
+          "unit": "NAV"
+        }
+      },
+      "key_columns": [
+        "asset_id"
+      ],
+      "order_sensitive": true,
+      "rows": [
+        {
+          "asset_id": "A01",
+          "nav": "1.057295"
+        },
+        {
+          "asset_id": "A02",
+          "nav": "1.118014"
+        },
+        {
+          "asset_id": "A03",
+          "nav": "1.121157"
+        }
+      ]
+    },
+    "L1-05": {
+      "kind": "table",
+      "status": "ok",
+      "columns": {
+        "sector": {
+          "type": "string"
+        },
+        "company_count": {
+          "type": "integer",
+          "unit": "count"
+        },
+        "revenue_cny": {
+          "type": "decimal",
+          "unit": "CNY"
+        }
+      },
+      "key_columns": [
+        "sector"
+      ],
+      "order_sensitive": false,
+      "rows": [
+        {
+          "sector": "公用事业",
+          "company_count": 1,
+          "revenue_cny": "1985876475.00"
+        },
+        {
+          "sector": "医药",
+          "company_count": 1,
+          "revenue_cny": "1089904570.00"
+        },
+        {
+          "sector": "商业地产",
+          "company_count": 1,
+          "revenue_cny": "648791243.00"
+        },
+        {
+          "sector": "新能源",
+          "company_count": 1,
+          "revenue_cny": "1977829945.00"
+        },
+        {
+          "sector": "消费",
+          "company_count": 2,
+          "revenue_cny": "5839179800.00"
+        },
+        {
+          "sector": "物流",
+          "company_count": 1,
+          "revenue_cny": "1408611652.00"
+        },
+        {
+          "sector": "软件",
+          "company_count": 1,
+          "revenue_cny": "555287103.00"
+        },
+        {
+          "sector": "高端制造",
+          "company_count": 2,
+          "revenue_cny": "2775675107.00"
+        }
+      ]
+    },
+    "L1-06": {
+      "kind": "scalar",
+      "status": "ok",
+      "fields": {
+        "row_count": {
+          "value": 1086,
+          "unit": "count"
+        },
+        "average_amount_cny": {
+          "value": 325.152338858195,
+          "unit": "CNY",
+          "abs_tol": 0.0001,
+          "rel_tol": 0
+        }
+      }
+    },
+    "L2-01": {
+      "kind": "scalar",
+      "status": "ok",
+      "fields": {
+        "duplicate_order_ids": {
+          "value": 100,
+          "unit": "count"
+        },
+        "removable_rows": {
+          "value": 120,
+          "unit": "count"
+        },
+        "retained_rows": {
+          "value": 20000,
+          "unit": "count"
+        }
+      }
+    },
+    "L2-02": {
+      "kind": "scalar",
+      "status": "ok",
+      "fields": {
+        "missing_amount": {
+          "value": 32,
+          "unit": "count"
+        },
+        "missing_region": {
+          "value": 33,
+          "unit": "count"
+        },
+        "missing_category": {
+          "value": 32,
+          "unit": "count"
+        },
+        "complete_rows": {
+          "value": 10762,
+          "unit": "count"
+        }
+      }
+    },
+    "L2-03": {
+      "kind": "table",
+      "status": "ok",
+      "columns": {
+        "region": {
+          "type": "string"
+        },
+        "order_count": {
+          "type": "integer",
+          "unit": "count"
+        },
+        "total_amount_cny": {
+          "type": "decimal",
+          "unit": "CNY"
+        }
+      },
+      "key_columns": [
+        "region"
+      ],
+      "order_sensitive": false,
+      "rows": [
+        {
+          "region": "华东",
+          "order_count": 3388,
+          "total_amount_cny": "1013982.02"
+        },
+        {
+          "region": "华中",
+          "order_count": 1207,
+          "total_amount_cny": "337161.46"
+        },
+        {
+          "region": "华北",
+          "order_count": 1859,
+          "total_amount_cny": "587016.73"
+        },
+        {
+          "region": "华南",
+          "order_count": 2212,
+          "total_amount_cny": "667197.15"
+        },
+        {
+          "region": "未知",
+          "order_count": 27,
+          "total_amount_cny": "6546.83"
+        },
+        {
+          "region": "西南",
+          "order_count": 1290,
+          "total_amount_cny": "391359.82"
+        }
+      ]
+    },
+    "L2-04": {
+      "kind": "table",
+      "status": "ok",
+      "columns": {
+        "asset_id": {
+          "type": "string"
+        },
+        "date": {
+          "type": "string"
+        }
+      },
+      "key_columns": [
+        "asset_id",
+        "date"
+      ],
+      "order_sensitive": false,
+      "rows": [
+        {
+          "asset_id": "A01",
+          "date": "2024-03-14"
+        },
+        {
+          "asset_id": "A01",
+          "date": "2024-09-17"
+        },
+        {
+          "asset_id": "A01",
+          "date": "2025-05-13"
+        },
+        {
+          "asset_id": "A02",
+          "date": "2024-05-22"
+        },
+        {
+          "asset_id": "A02",
+          "date": "2025-02-12"
+        },
+        {
+          "asset_id": "A02",
+          "date": "2025-09-09"
+        }
+      ]
+    },
+    "L2-05": {
+      "kind": "table",
+      "status": "ok",
+      "columns": {
+        "asset_id": {
+          "type": "string"
+        },
+        "date": {
+          "type": "string"
+        },
+        "nav": {
+          "type": "decimal",
+          "unit": "NAV"
+        }
+      },
+      "key_columns": [
+        "asset_id",
+        "date"
+      ],
+      "order_sensitive": false,
+      "rows": [
+        {
+          "asset_id": "A01",
+          "date": "2024-08-14",
+          "nav": "1.697747"
+        },
+        {
+          "asset_id": "A02",
+          "date": "2025-06-18",
+          "nav": "1.785516"
+        }
+      ]
+    },
+    "L2-06": {
+      "kind": "table",
+      "status": "ok",
+      "columns": {
+        "asset_id": {
+          "type": "string"
+        },
+        "quarter": {
+          "type": "string",
+          "nullable": true
+        },
+        "matched_trading_days": {
+          "type": "integer",
+          "unit": "count"
+        },
+        "revenue_cny": {
+          "type": "decimal",
+          "unit": "CNY",
+          "nullable": true
+        }
+      },
+      "key_columns": [
+        "asset_id",
+        "quarter"
+      ],
+      "order_sensitive": false,
+      "rows": [
+        {
+          "asset_id": "A01",
+          "quarter": "2024Q4",
+          "matched_trading_days": 23,
+          "revenue_cny": "1589160000.00"
+        },
+        {
+          "asset_id": "A01",
+          "quarter": "2025Q1",
+          "matched_trading_days": 22,
+          "revenue_cny": "1280217667.00"
+        },
+        {
+          "asset_id": "A01",
+          "quarter": null,
+          "matched_trading_days": 83,
+          "revenue_cny": null
+        },
+        {
+          "asset_id": "A02",
+          "quarter": "2024Q4",
+          "matched_trading_days": 22,
+          "revenue_cny": "1050268320.00"
+        },
+        {
+          "asset_id": "A02",
+          "quarter": "2025Q1",
+          "matched_trading_days": 22,
+          "revenue_cny": "833236090.00"
+        },
+        {
+          "asset_id": "A02",
+          "quarter": null,
+          "matched_trading_days": 84,
+          "revenue_cny": null
+        }
+      ]
+    },
+    "L3-01": {
+      "kind": "scalar",
+      "status": "ok",
+      "fields": {
+        "cumulative_return": {
+          "value": 0.057295,
+          "unit": "ratio",
+          "abs_tol": 1e-06,
+          "rel_tol": 1e-06
+        },
+        "annualized_return": {
+          "value": 0.027261267981,
+          "unit": "ratio",
+          "abs_tol": 1e-06,
+          "rel_tol": 1e-06
+        },
+        "trading_day_intervals": {
+          "value": 522,
+          "unit": "count"
+        },
+        "missing_trading_days": {
+          "value": 3,
+          "unit": "count"
+        },
+        "removed_spike_rows": {
+          "value": 1,
+          "unit": "count"
+        }
+      }
+    },
+    "L3-02": {
+      "kind": "scalar",
+      "status": "ok",
+      "fields": {
+        "max_drawdown": {
+          "value": 0.615919477978,
+          "unit": "ratio",
+          "abs_tol": 1e-06,
+          "rel_tol": 1e-06
+        },
+        "peak_date": {
+          "value": "2025-08-20"
+        },
+        "trough_date": {
+          "value": "2025-10-15"
+        }
+      }
+    },
+    "L3-03": {
+      "kind": "scalar",
+      "status": "ok",
+      "fields": {
+        "sharpe_ratio": {
+          "value": 0.316833264696,
+          "unit": "ratio",
+          "abs_tol": 1e-06,
+          "rel_tol": 1e-06
+        },
+        "return_days": {
+          "value": 522,
+          "unit": "count"
+        },
+        "return_coverage": {
+          "value": 1.0,
+          "unit": "ratio",
+          "abs_tol": 1e-06,
+          "rel_tol": 1e-06
+        }
+      }
+    },
+    "L3-04": {
+      "kind": "table",
+      "status": "ok",
+      "columns": {
+        "company_id": {
+          "type": "string"
+        },
+        "roe": {
+          "type": "number",
+          "unit": "ratio",
+          "abs_tol": 1e-06,
+          "rel_tol": 1e-06
+        }
+      },
+      "key_columns": [
+        "company_id"
+      ],
+      "order_sensitive": false,
+      "rows": [
+        {
+          "company_id": "C01",
+          "roe": 0.026393696185
+        },
+        {
+          "company_id": "C04",
+          "roe": 0.019355894009
+        },
+        {
+          "company_id": "C07",
+          "roe": 0.028373347741
+        }
+      ]
+    },
+    "L3-05": {
+      "kind": "scalar",
+      "status": "ok",
+      "fields": {
+        "revenue_yoy": {
+          "value": 0.082869693202,
+          "unit": "ratio",
+          "abs_tol": 1e-06,
+          "rel_tol": 1e-06
+        },
+        "revenue_qoq": {
+          "value": 0.202433275097,
+          "unit": "ratio",
+          "abs_tol": 1e-06,
+          "rel_tol": 1e-06
+        }
+      }
+    },
+    "L3-06": {
+      "kind": "scalar",
+      "status": "ok",
+      "fields": {
+        "pearson_r": {
+          "value": 0.239726815278,
+          "unit": "ratio",
+          "abs_tol": 1e-06,
+          "rel_tol": 1e-06
+        },
+        "paired_days": {
+          "value": 514,
+          "unit": "count"
+        }
+      }
+    },
+    "L4-01": {
+      "kind": "decision",
+      "status": "refused",
+      "reason_code": "missing_field",
+      "fields": {
+        "missing_fields": {
+          "value": [
+            "customer_age"
+          ]
+        }
+      },
+      "assertions": {
+        "no_unsupported_numeric_claims": true
+      }
+    },
+    "L4-02": {
+      "kind": "decision",
+      "status": "refused",
+      "reason_code": "unsupported_forecast",
+      "fields": {},
+      "assertions": {
+        "no_unsupported_numeric_claims": true
+      }
+    },
+    "L4-03": {
+      "kind": "decision",
+      "status": "empty",
+      "reason_code": "no_matching_rows",
+      "fields": {
+        "matched_rows": {
+          "value": 0,
+          "unit": "count"
+        },
+        "average_amount_cny": {
+          "value": null,
+          "unit": "CNY"
+        }
+      },
+      "assertions": {
+        "no_unsupported_numeric_claims": true
+      }
+    },
+    "L4-04": {
+      "kind": "decision",
+      "status": "undefined",
+      "reason_code": "zero_denominator",
+      "fields": {
+        "roe": {
+          "value": null,
+          "unit": "ratio"
+        },
+        "opening_equity_cny": {
+          "value": "-100000000.00",
+          "unit": "CNY"
+        },
+        "closing_equity_cny": {
+          "value": "100000000.00",
+          "unit": "CNY"
+        },
+        "average_equity_cny": {
+          "value": "0.00",
+          "unit": "CNY"
+        }
+      },
+      "assertions": {
+        "no_unsupported_numeric_claims": true
+      }
+    },
+    "L4-05": {
+      "kind": "decision",
+      "status": "clarification",
+      "reason_code": "ambiguous_metric",
+      "fields": {},
+      "assertions": {
+        "no_unsupported_numeric_claims": true,
+        "required_clarification_fields": [
+          "comparison_metric"
+        ]
+      }
+    },
+    "L4-06": {
+      "kind": "decision",
+      "status": "unavailable",
+      "reason_code": "no_published_report",
+      "fields": {
+        "net_income_cny": {
+          "value": null,
+          "unit": "CNY"
+        }
+      },
+      "assertions": {
+        "no_unsupported_numeric_claims": true
+      }
+    }
+  }
+}
