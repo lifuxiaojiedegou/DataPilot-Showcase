@@ -4,6 +4,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 import sqlite3
 
+from agent_app.schemas import Dataset
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS datasets (
@@ -133,6 +135,19 @@ class RunStore:
                 return connection.execute(query + " AND version = ?", (session_id, dataset_id, version)).fetchone()
             return connection.execute(query + " ORDER BY version DESC LIMIT 1", (session_id, dataset_id)).fetchone()
 
+    def get_dataset_version(self, session_id: str, dataset: Dataset) -> int | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT version FROM datasets
+                WHERE session_id = ? AND dataset_id = ? AND sha256 = ?
+                    AND sheet IS ? AND parser_profile_id = ?
+                ORDER BY version DESC LIMIT 1
+                """,
+                (session_id, dataset.id, dataset.sha256, dataset.sheet, dataset.parser_profile_id),
+            ).fetchone()
+        return row["version"] if row is not None else None
+
     def get_cached_profile(
         self,
         sha256: str,
@@ -242,25 +257,80 @@ class RunStore:
         status: str,
         error_code: str | None = None,
         error_hint: str | None = None,
+        *,
+        expected_status: str | None = None,
     ) -> None:
         if status == "RUNNING":
             raise ValueError("A finished run requires a terminal status")
+        now = _utc_now()
         with self._connect() as connection:
             update = connection.execute(
                 """
-                UPDATE runs SET status = ?, error_code = ?, error_hint = ?, updated_at_utc = ?
-                WHERE run_id = ? AND finished_at_utc IS NOT NULL
+                UPDATE runs SET status = ?, error_code = ?, error_hint = ?,
+                    updated_at_utc = ?, finished_at_utc = COALESCE(finished_at_utc, ?)
+                WHERE run_id = ? AND (
+                    (? IS NULL AND finished_at_utc IS NOT NULL) OR status = ?
+                )
                 """,
-                (status, error_code, error_hint, _utc_now(), run_id),
+                (status, error_code, error_hint, now, now, run_id, expected_status, expected_status),
             )
             if update.rowcount != 1:
-                raise ValueError(f"Run {run_id} is not finished")
+                raise ValueError(f"Run {run_id} is not {expected_status or 'finished'}")
 
     def get_run(self, run_id: str) -> sqlite3.Row | None:
         with self._connect() as connection:
             return connection.execute(
                 "SELECT * FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
+
+    def register_artifacts(
+        self, run_id: str, artifacts: Iterable[tuple[str, str, int, Path]]
+    ) -> None:
+        """Register the published files as a single immutable batch."""
+        now = _utc_now()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            run = connection.execute(
+                "SELECT status FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if run is None or run["status"] != "SUCCEEDED":
+                raise ValueError("Artifacts require a successful run")
+            connection.executemany(
+                """
+                INSERT INTO artifacts (run_id, name, sha256, size_bytes, path, created_at_utc)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                ((run_id, name, sha256, size, str(path), now) for name, sha256, size, path in artifacts),
+            )
+
+    def publish_run_artifacts(
+        self, run_id: str, artifacts: Iterable[tuple[str, str, int, Path | str]],
+    ) -> None:
+        now = _utc_now()
+        with self._connect() as connection:
+            update = connection.execute(
+                """
+                UPDATE runs SET status = 'SUCCEEDED', error_code = NULL, error_hint = NULL,
+                    updated_at_utc = ?, finished_at_utc = ?
+                WHERE run_id = ? AND status = 'RUNNING'
+                """,
+                (now, now, run_id),
+            )
+            if update.rowcount != 1:
+                raise ValueError(f"Run {run_id} is not running")
+            connection.executemany(
+                """
+                INSERT INTO artifacts (run_id, name, sha256, size_bytes, path, created_at_utc)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                ((run_id, name, sha256, size, str(path), now) for name, sha256, size, path in artifacts),
+            )
+
+    def list_artifacts(self, run_id: str) -> list[sqlite3.Row]:
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT * FROM artifacts WHERE run_id = ? ORDER BY name", (run_id,)
+            ).fetchall()
 
     def list_unfinished_runs(self) -> list[sqlite3.Row]:
         with self._connect() as connection:

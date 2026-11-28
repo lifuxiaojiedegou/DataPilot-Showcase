@@ -11,6 +11,7 @@ import warnings
 from pathlib import Path
 
 from runtime_core import PROXY_ENV_KEYS
+from runtime_core.dsl_engine import DslExecutionError, DslLimitError, execute_dsl_job
 from runtime_core.profile import (
     SUPPORTED_PARSER_PROFILES,
     ProfileInputError,
@@ -168,6 +169,13 @@ SMOKE_ACTIONS = {
 }
 
 
+def prepare_matplotlib():
+    if not MPL_CACHE.exists():
+        shutil.copytree("/opt/mpl-cache", MPL_CACHE)
+    os.environ["MPLCONFIGDIR"] = str(MPL_CACHE)
+    os.environ["HOME"] = "/tmp"
+
+
 def main():
     ticket = json.loads((JOB_DIR / "ticket.json").read_text(encoding="utf-8"))
     mode = ticket["mode"]
@@ -196,15 +204,23 @@ def main():
             raise SystemExit(status) from None
         return
 
-    if not MPL_CACHE.exists():
-        shutil.copytree("/opt/mpl-cache", MPL_CACHE)
-    os.environ["MPLCONFIGDIR"] = str(MPL_CACHE)
-    os.environ["HOME"] = "/tmp"
-
     if mode == "smoke":
+        prepare_matplotlib()
         SMOKE_ACTIONS[ticket["action"]](ticket)
     elif mode == "dsl_run":
-        raise NotImplementedError(mode)
+        csv.field_size_limit(64 * MIB)
+        try:
+            if any(dataset.get("parser_profile_id") != "csv_utf8_v1" for dataset in ticket["datasets"]):
+                raise DslExecutionError("Unsupported parser profile")
+            if ticket["plan"]["result"]["kind"] == "chart":
+                prepare_matplotlib()
+            execute_dsl_job(ticket, IN_DIR, OUT_DIR)
+        except DslLimitError as exc:
+            print(f"DSL_ERROR:RESOURCE_LIMIT:{exc}", file=sys.stderr)
+            raise SystemExit(3) from None
+        except DslExecutionError as exc:
+            print(f"DSL_ERROR:EXEC_ERROR:{exc}", file=sys.stderr)
+            raise SystemExit(2) from None
     else:
         raise ValueError(f"Unknown ticket mode: {mode}")
 

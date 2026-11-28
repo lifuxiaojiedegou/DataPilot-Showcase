@@ -1,0 +1,149 @@
+"""Execute a validated M1 plan against authorized, immutable CSV snapshots."""
+
+import csv
+import sqlite3
+from collections.abc import Mapping
+from dataclasses import dataclass
+from io import BytesIO, TextIOWrapper
+from pathlib import Path
+from time import monotonic
+
+from pydantic import ValidationError
+
+from agent_app import config
+from agent_app.dsl.validator import PlanValidationError, ValidatedPlan, validate_plan
+from agent_app.runtime_core.profile import PROFILE_VERSION, _HEADER_CONTROLS
+from agent_app.schemas import Context, Dataset, ProfileOut
+from agent_app.storage.db import RunStore
+from agent_app.storage.intake import IntakeError, load_authorized_dataset_bytes
+
+from .collector import CollectedOutput
+from .executor import SandboxExecutor, SandboxInfraError
+
+
+@dataclass(frozen=True)
+class DslRunOutcome:
+    run_id: str
+    image_digest: str
+    outputs: dict[str, CollectedOutput]
+    elapsed_ms: float
+    container_start_ms: float
+    exec_ms: float
+    collect_ms: float
+    cleanup_ms: float
+    plan_sha256: str
+    dataset_identities: tuple[tuple[Dataset, int], ...]
+
+
+class DslRunnerError(RuntimeError):
+    def __init__(self, code: str, hint: str) -> None:
+        super().__init__(hint)
+        self.code = code
+        self.hint = hint
+
+
+def _verify_snapshot_profile(
+    store: RunStore, dataset: Dataset, profile: ProfileOut, raw: bytes,
+) -> None:
+    mismatch = "Profile does not match the frozen dataset header"
+    cached = store.get_cached_profile(
+        dataset.sha256, sheet=dataset.sheet, parser_profile_id=dataset.parser_profile_id,
+        profile_version=PROFILE_VERSION,
+    )
+    try:
+        if cached is not None:
+            cached_profile = ProfileOut.model_validate_json(cached)
+            if [(col.id, col.label, col.kind) for col in profile.columns] != [
+                (col.id, col.label, col.kind) for col in cached_profile.columns
+            ]:
+                raise DslRunnerError("SCHEMA_INVALID", mismatch)
+        with TextIOWrapper(BytesIO(raw), encoding="utf-8-sig", newline="") as stream:
+            header = next(csv.reader(stream, strict=True), [])
+    except (ValidationError, UnicodeDecodeError, csv.Error) as exc:
+        raise DslRunnerError("SCHEMA_INVALID", mismatch) from exc
+    if [_HEADER_CONTROLS.sub(" ", label).strip()[:128] for label in header] != [
+        column.label for column in profile.columns
+    ]:
+        raise DslRunnerError("SCHEMA_INVALID", mismatch)
+
+
+def run_dsl_plan(
+    executor: SandboxExecutor,
+    store: RunStore,
+    image_id: str,
+    *,
+    session_id: str,
+    ctx: Context,
+    validated: ValidatedPlan,
+    profiles: Mapping[str, ProfileOut],
+    inputs_root: Path | None = None,
+) -> DslRunOutcome:
+    started = monotonic()
+    try:
+        plan = validated.plan.model_copy(deep=True)
+        current = validate_plan(plan, ctx=ctx, profiles=profiles)
+        if current != validated:
+            raise DslRunnerError("INVARIANT_VIOLATION", "Validated plan changed before execution")
+        inputs = {}
+        identities = []
+        for dataset in ctx.datasets:
+            version = store.get_dataset_version(session_id, dataset)
+            if version is None:
+                raise DslRunnerError("POLICY_DENIED", "Frozen dataset is not authorized for session")
+            record, raw = load_authorized_dataset_bytes(
+                store, session_id=session_id, dataset_id=dataset.id, version=version,
+                inputs_root=inputs_root,
+            )
+            if record.dataset != dataset:
+                raise DslRunnerError("INFRA_ERROR", "Frozen dataset identity changed before execution")
+            profile = profiles.get(dataset.id)
+            if profile is None:
+                raise DslRunnerError("SCHEMA_INVALID", "Profile does not match the frozen dataset header")
+            _verify_snapshot_profile(store, dataset, profile, raw)
+            inputs[f"{record.dataset_id}.csv"] = raw
+            identities.append((record.dataset, record.version))
+
+        plan_sha256 = validated.plan_sha256
+        result = executor.run_container(
+            {
+                "mode": "dsl_run",
+                "run_id": ctx.run_id,
+                "plan": plan.model_dump(mode="json"),
+                "plan_sha256": plan_sha256,
+                "basis_card": current.basis_card.model_dump(mode="json"),
+                "datasets": [dataset.model_dump(mode="json") for dataset, _ in identities],
+                "profiles": {key: profile.model_dump(mode="json") for key, profile in profiles.items()},
+            },
+            image_id=image_id,
+            inputs=inputs,
+            session_id=session_id,
+            timeout=config.TIMEOUT_EXEC_SEC,
+            finalize_on_success=False,
+        )
+    except (PlanValidationError, IntakeError) as exc:
+        raise DslRunnerError(exc.code, str(exc)) from exc
+    except SandboxInfraError as exc:
+        raise DslRunnerError(exc.code, "DSL sandbox is unavailable") from exc
+    except sqlite3.Error as exc:
+        raise DslRunnerError("INFRA_ERROR", "Could not read the frozen dataset registration") from exc
+
+    if result.error_code is not None or result.exit_code != 0:
+        code = result.error_code or "INFRA_ERROR"
+        hint = "DSL container failed"
+        if result.error_code == "EXEC_ERROR":
+            if result.exit_code == 3:
+                code, hint = "RESOURCE_LIMIT", "DSL execution exceeded a resource limit"
+            elif result.exit_code == 2:
+                hint = "DSL execution failed"
+            if result.exit_code in (2, 3):
+                try:
+                    store.update_run_outcome(result.run_id, "FAILED", code, hint)
+                except (sqlite3.Error, ValueError) as exc:
+                    raise DslRunnerError("INFRA_ERROR", "Could not record DSL execution failure") from exc
+        raise DslRunnerError(code, hint)
+
+    return DslRunOutcome(
+        result.run_id, result.image_digest, result.outputs, (monotonic() - started) * 1000,
+        result.container_start_ms, result.exec_ms, result.collect_ms, result.cleanup_ms,
+        plan_sha256=plan_sha256, dataset_identities=tuple(identities),
+    )

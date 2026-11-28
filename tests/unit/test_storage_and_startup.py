@@ -1,4 +1,5 @@
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -63,6 +64,25 @@ def test_run_transitions(store, tmp_path):
     assert store.get_run("run")["status"] == "FAILED"
     with pytest.raises(ValueError):
         store.finish_run("run", "SUCCEEDED")
+
+
+def test_publish_run_artifacts_rolls_back_status_and_partial_batch(store, tmp_path):
+    store.create_run("run", session_id="session")
+    artifact = ("manifest.json", "a" * 64, 1, tmp_path / "manifest.json")
+
+    with pytest.raises(sqlite3.IntegrityError):
+        store.publish_run_artifacts("run", [artifact, artifact])
+
+    run = store.get_run("run")
+    assert (run["status"], run["finished_at_utc"]) == ("RUNNING", None)
+    assert store.list_artifacts("run") == []
+
+    store.publish_run_artifacts("run", [artifact])
+    run = store.get_run("run")
+    assert run["status"] == "SUCCEEDED" and run["finished_at_utc"] is not None
+    assert [row["name"] for row in store.list_artifacts("run")] == ["manifest.json"]
+    with pytest.raises(ValueError):
+        store.publish_run_artifacts("run", [artifact])
 
 
 def fake_docker(*, removable=True):
@@ -357,6 +377,39 @@ def test_finish_requires_zero_exit_code(store, tmp_path, make_executor):
     store.create_run("missing-exit", session_id="session")
     executor._collect_and_finish(RunResult(run_id="missing-exit", image_digest="sha256:image"), True)
     assert store.get_run("missing-exit")["status"] == "FAILED"
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "status"), [(0, "RUNNING"), (2, "FAILED")],
+)
+def test_deferred_sandbox_run_finalizes_only_failures(
+    store, safe_staging, make_executor, monkeypatch, exit_code, status,
+):
+    client, add = fake_docker()
+    sandbox = make_executor(client, safe_staging)
+    sandbox.startup_cleanup(run_preflight=False)
+    container = add("dsl", labeled=False)
+    container.attach.return_value = (frame for frame in ())
+    container.attrs["State"] = {"ExitCode": exit_code, "OOMKilled": False}
+    client.containers.create.return_value = container
+    monkeypatch.setattr(executor_module, "verify_container_config", Mock())
+
+    def write_result():
+        run, = store.list_unfinished_runs()
+        stage, = safe_staging.iterdir()
+        assert run["staging_dir"] == str(stage)
+        (stage / "out" / "result.json").write_text("{}", encoding="utf-8")
+
+    container.start.side_effect = write_result
+    result = sandbox.run_container(
+        {"mode": "dsl_run"}, image_id="sha256:image", finalize_on_success=False,
+    )
+
+    run = store.get_run(result.run_id)
+    assert run["status"] == status
+    assert ("result.json" in result.outputs) == (exit_code == 0)
+    assert (run["finished_at_utc"] is None) == (exit_code == 0)
+    assert not result.staging_dir.exists()
 
 
 @pytest.mark.parametrize(

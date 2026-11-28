@@ -4,6 +4,7 @@ import errno
 import json
 import ntpath
 import os
+import re
 import shutil
 import stat
 import sys
@@ -328,6 +329,7 @@ class SandboxExecutor:
         attempt: int = 1,
         timeout: float | None = None,
         cancel: threading.Event | None = None,
+        finalize_on_success: bool = True,
     ) -> RunResult:
         if not self.admission_open:
             raise SandboxInfraError("INFRA_ERROR", "Sandbox admission is closed")
@@ -338,12 +340,15 @@ class SandboxExecutor:
                 raise SandboxInfraError("INFRA_ERROR", "Sandbox admission is closed")
             return self._run(
                 ticket, image_id, inputs or {}, session_id, dataset_id, dataset_version,
-                attempt, timeout, cancel,
+                attempt, timeout, cancel, finalize_on_success=finalize_on_success,
             )
         finally:
             self._slot.release()
 
-    def _run(self, ticket, image_id, inputs, session_id, dataset_id, dataset_version, attempt, timeout, cancel):
+    def _run(
+        self, ticket, image_id, inputs, session_id, dataset_id, dataset_version, attempt, timeout, cancel,
+        *, finalize_on_success: bool = True,
+    ):
         result = RunResult(run_id=uuid4().hex, image_digest=image_id)
         mode = ticket.get("mode")
         max_timeout = config.TIMEOUT_PROFILE_SEC if mode == "profile" else config.TIMEOUT_EXEC_SEC
@@ -355,6 +360,12 @@ class SandboxExecutor:
         try:
             if mode not in ("smoke", "profile", "dsl_run"):
                 raise PolicyDenied("Unknown ticket mode")
+            if mode == "dsl_run":
+                run_id = ticket.get("run_id", f"run_{result.run_id}")
+                if not isinstance(run_id, str) or re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", run_id) is None:
+                    raise PolicyDenied("DSL ticket requires a valid run ID")
+                result.run_id = run_id
+                ticket = {**ticket, "run_id": run_id}
             stage = result.staging_dir = Path(tempfile.mkdtemp(dir=self.staging_root))
             self.store.create_run(
                 result.run_id, session_id=session_id, dataset_id=dataset_id,
@@ -436,7 +447,7 @@ class SandboxExecutor:
             if not safe_to_collect:
                 self.admission_open = False
             else:
-                self._collect_and_finish(result, recorded)
+                self._collect_and_finish(result, recorded, finalize_on_success=finalize_on_success)
         return result
 
     def _wait(self, container, out_dir, reader, deadline, cancel) -> None:
@@ -468,7 +479,9 @@ class SandboxExecutor:
                     continue
                 raise
 
-    def _collect_and_finish(self, result: RunResult, recorded: bool) -> None:
+    def _collect_and_finish(
+        self, result: RunResult, recorded: bool, *, finalize_on_success: bool = True,
+    ) -> None:
         try:
             if result.error_code is None and result.exit_code == 0 and result.staging_dir is not None:
                 start = time.monotonic()
@@ -491,6 +504,8 @@ class SandboxExecutor:
                 self._remove_staging(result.staging_dir)
             if recorded:
                 if result.error_code is None and result.exit_code == 0:
+                    if not finalize_on_success:
+                        return
                     status = "SUCCEEDED"
                 else:
                     status = "CANCELLED" if result.error_code == "CANCELLED" else "FAILED"

@@ -1,0 +1,486 @@
+"""Audit the collected DSL result against the approved plan before publication."""
+
+import hashlib
+import json
+import math
+import re
+import shutil
+import sqlite3
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Literal
+
+from pydantic import ValidationError
+
+from agent_app.dsl.validator import ValidatedPlan
+from agent_app.runtime_core.dsl_engine import DSL_ENGINE_VERSION, timestamp_sort_key
+from agent_app.sandbox.collector import CollectedOutput, OutputRejected, _parse_json, _verify_png
+from agent_app.sandbox.dsl_runner import DslRunOutcome
+from agent_app.schemas import ArtifactRecord, Dataset, Kind, OutputSpec, Published, ResultField, ResultManifest
+from agent_app.storage.db import RunStore
+from agent_app.storage.intake import DatasetRecord
+
+_RUN_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+_IMAGE_DIGEST = re.compile(r"sha256:([0-9a-f]{64})")
+_DECIMAL = re.compile(r"-?(0|[1-9][0-9]*)([.][0-9]+)?")
+_ROW_LIMIT = 1000
+_ARTIFACT_FILES = {
+    "scalar": frozenset(),
+    "table": frozenset({"table.json"}),
+    "chart": frozenset({"plot-data.json", "chart.png"}),
+}
+
+
+class VerificationError(RuntimeError):
+    def __init__(self, code: str, hint: str) -> None:
+        super().__init__(hint)
+        self.code = code
+        self.hint = hint
+
+
+@dataclass(frozen=True)
+class VerifiedBundle:
+    run_id: str
+    manifest: ResultManifest
+    published: Published
+    published_dir: Path
+    output_kind: Literal["scalar", "table", "chart"]
+    scalar_fields: dict[str, dict[str, object]] | None
+    table_data: dict[str, object] | None
+    chart_data: dict[str, object] | None
+    replay_manifest: dict[str, object]
+    replay_sha256: str
+
+
+def _canonical_json(value: object) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _read_json(collected: CollectedOutput, name: str) -> dict:
+    value = _parse_json(collected.data, name)
+    if not isinstance(value, dict):
+        raise VerificationError("SCHEMA_INVALID", "A result artifact must contain an object")
+    return value
+
+
+def _canonical_decimal(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) <= 64
+        and _DECIMAL.fullmatch(value) is not None
+        and not (value.startswith("-") and Decimal(value).is_zero())
+    )
+
+
+def _valid_cell(value: object, field: ResultField) -> bool:
+    if value is None:
+        return field.nullable
+    if field.type == "decimal":
+        return _canonical_decimal(value)
+    if field.type == "number":
+        return type(value) is float and math.isfinite(value)
+    return type(value) is {"integer": int, "string": str, "boolean": bool}[field.type]
+
+
+def _audit_scalar(manifest: ResultManifest, validated: ValidatedPlan, summary: dict) -> dict:
+    spec = validated.plan.result
+    entries = summary.get("fields")
+    names = {field.field for field in spec.fields}
+    facts = {fact.metric_id: fact for fact in manifest.metrics}
+    if (
+        not isinstance(entries, dict)
+        or entries.keys() != names
+        or facts.keys() != names
+        or len(facts) != len(manifest.metrics)
+    ):
+        raise VerificationError("SCHEMA_INVALID", "Scalar fields and metrics must match the output plan")
+    if summary.keys() != {"kind", "status", "fields"}:
+        raise VerificationError("SCHEMA_INVALID", "Scalar summary has unexpected fields")
+    steps = {step.id: step for step in validated.plan.steps}
+    aggregate = steps[spec.source]
+    while aggregate.op in {"select", "sort"}:
+        aggregate = steps[aggregate.inputs[0]]
+    count_columns = {item.output for item in aggregate.options.aggregations if item.reducer == "count"}
+    scalar_fields = {}
+    for field in spec.fields:
+        entry, fact = entries[field.field], facts[field.field]
+        if (
+            not isinstance(entry, dict)
+            or entry.keys() != {"value", "unit", "row_count"}
+            or entry["unit"] != field.unit
+            or not _valid_cell(entry["value"], field)
+            or type(entry["row_count"]) is not int
+            or entry["row_count"] < 0
+            or fact.source_step_id != spec.source
+            or fact.function_version != DSL_ENGINE_VERSION
+            or fact.basis_id != "basis"
+            or fact.unit != (field.unit or "unitless").lower()
+            or fact.currency != ("CNY" if field.unit == "CNY" else None)
+        ):
+            raise VerificationError("SCHEMA_INVALID", "A scalar value or metric does not match its field contract")
+        value, canonical_value = entry["value"], fact.canonical_value
+        if value is None:
+            matches = fact.status == "unavailable"
+        elif fact.status != "ok" or not _canonical_decimal(canonical_value):
+            matches = False
+        elif field.type == "number":
+            matches = value == float(canonical_value)
+        else:
+            matches = field.type in {"integer", "decimal"} and str(value) == canonical_value
+        if not matches:
+            raise VerificationError("INVARIANT_VIOLATION", "A scalar value disagrees with its metric evidence")
+        if fact.row_count != entry["row_count"] or (
+            fact.status == "ok" and field.source_field in count_columns
+            and Decimal(canonical_value) != fact.row_count
+        ):
+            raise VerificationError("INVARIANT_VIOLATION", "A scalar row count disagrees with its metric evidence")
+        scalar_fields[field.field] = {"value": value, "unit": entry["unit"]}
+    return scalar_fields
+
+
+def _check_record(
+    record: ArtifactRecord,
+    collected: CollectedOutput,
+    *,
+    artifact_id: str,
+    source_step_id: str,
+    media_type: str = "application/json",
+) -> None:
+    if (
+        record.id != artifact_id
+        or record.source_step_id != source_step_id
+        or record.media_type != media_type
+        or record.sha256 != collected.sha256
+        or record.bytes != len(collected.data)
+    ):
+        raise VerificationError("INVARIANT_VIOLATION", "An artifact record disagrees with the collected file")
+
+
+def _comparable(value: object, field: ResultField, source_kind: Kind | None = None) -> object:
+    if value is None:
+        return None
+    if field.type == "decimal":
+        return Decimal(value)
+    if source_kind == "timestamp":
+        try:
+            return timestamp_sort_key(datetime.fromisoformat(value))
+        except ValueError as exc:
+            raise VerificationError("SCHEMA_INVALID", "A result timestamp is invalid") from exc
+    return value
+
+
+def _audit_rows(
+    rows: list, fields: dict[str, ResultField], key_columns: Sequence[str], spec: OutputSpec,
+    source_schema: dict[str, Kind],
+) -> None:
+    keys_seen = set()
+    previous = None
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or row.keys() != fields.keys()
+            or any(not _valid_cell(row[name], field) for name, field in fields.items())
+        ):
+            raise VerificationError("SCHEMA_INVALID", "A result row does not match its declared fields")
+        if key_columns:
+            key = tuple(_comparable(row[name], fields[name]) for name in key_columns)
+            if key in keys_seen:
+                raise VerificationError("INVARIANT_VIOLATION", "Result keys must be unique")
+            keys_seen.add(key)
+        current = []
+        for sort_key in spec.order_by:
+            field = fields[sort_key.column_id]
+            current.append(_comparable(row[field.field], field, source_schema[field.source_field]))
+        if previous is not None:
+            for before, after, sort_key in zip(previous, current, spec.order_by):
+                if before == after:
+                    continue
+                if before is None or (after is not None and (before > after) == (sort_key.direction == "asc")):
+                    raise VerificationError("INVARIANT_VIOLATION", "Result rows do not follow the declared order")
+                break
+        previous = current
+
+
+def _audit_table(validated: ValidatedPlan, summary: dict, output: CollectedOutput) -> dict:
+    spec = validated.plan.result
+    table = _read_json(output, "table.json")
+    if table.keys() != {"columns", "key_columns", "units", "total_rows", "truncated", "rows"}:
+        raise VerificationError("SCHEMA_INVALID", "Table artifact fields do not match the contract")
+    fields = {field.field: field for field in spec.fields}
+    columns = {
+        name: {"type": field.type, **({"unit": field.unit} if field.unit is not None else {})}
+        for name, field in fields.items()
+    }
+    units = {name: field.unit for name, field in fields.items() if field.unit is not None}
+    rows, total, truncated = table["rows"], table["total_rows"], table["truncated"]
+    if (
+        columns != table["columns"]
+        or units != table["units"]
+        or table["key_columns"] != spec.key_columns
+        or not isinstance(rows, list)
+        or type(total) is not int
+        or total < 0
+        or type(truncated) is not bool
+        or type(summary.get("total_rows")) is not int
+        or summary != {"kind": "table", "status": "ok", "total_rows": total, "truncated": truncated}
+    ):
+        raise VerificationError("SCHEMA_INVALID", "Table metadata does not match the output plan")
+    if len(rows) != min(total, _ROW_LIMIT) or truncated != (total > _ROW_LIMIT):
+        raise VerificationError("INVARIANT_VIOLATION", "Table row count or truncation is inconsistent")
+    _audit_rows(rows, fields, spec.key_columns, spec, validated.step_schemas[spec.source])
+    return {**table, "table_sha256": _sha256(_canonical_json(rows))}
+
+
+def _audit_chart(validated: ValidatedPlan, summary: dict, outputs: dict, run_id: str) -> dict:
+    spec = validated.plan.result
+    plot = _read_json(outputs["plot-data.json"], "plot-data.json")
+    _verify_png(outputs["chart.png"].data, None)
+    x = next(field for field in spec.fields if field.source_field == spec.chart.x)
+    y = next(field for field in spec.fields if field.source_field == spec.chart.y)
+    shape = {"type": "bar", "x": x.field, "y": y.field, "series_column": None, "unit": y.unit}
+    points = plot.get("points")
+    plotted = {x.field: x, y.field: y}
+    if (
+        plot.keys() != shape.keys() | {"points"}
+        or any(plot.get(name) != value for name, value in shape.items())
+        or not isinstance(points, list)
+        or not 0 < len(points) <= _ROW_LIMIT
+        or type(summary.get("point_count")) is not int
+        or summary != {
+            "kind": "chart", "status": "ok", "type": "bar",
+            "x": x.field, "y": y.field, "point_count": len(points),
+        }
+        or not plotted.keys() >= set(spec.key_columns)
+        or any(key.column_id not in plotted for key in spec.order_by)
+    ):
+        raise VerificationError("SCHEMA_INVALID", "Chart metadata does not match the output plan")
+    _audit_rows(points, plotted, spec.key_columns or [x.field], spec, validated.step_schemas[spec.source])
+    if any(point[x.field] is None or point[y.field] is None for point in points):
+        raise VerificationError("SCHEMA_INVALID", "A bar chart coordinate is null")
+    return {
+        **plot,
+        "source_points_sha256": _sha256(_canonical_json(points)),
+        "chart_sha256": outputs["chart.png"].sha256,
+        "chart_rel_path": f"{run_id}/chart.png",
+    }
+
+
+def _frozen_datasets(
+    outcome: DslRunOutcome, validated: ValidatedPlan, records: Sequence[DatasetRecord],
+) -> tuple[tuple[Dataset, int], ...]:
+    reported = {record.dataset_id: (record.dataset, record.version) for record in records}
+    frozen = outcome.dataset_identities
+    executed = {dataset.id: (dataset, version) for dataset, version in frozen}
+    if (
+        not frozen
+        or len(executed) != len(frozen)
+        or len(reported) != len(records)
+        or executed != reported
+        or not executed.keys() >= set(validated.used_dataset_ids)
+        or any(dataset.parser_profile_id != "csv_utf8_v1" for dataset, _ in frozen)
+    ):
+        raise VerificationError("INVARIANT_VIOLATION", "Frozen dataset records do not cover the approved plan")
+    return frozen
+
+
+def _audit_manifest(
+    outcome: DslRunOutcome, validated: ValidatedPlan, frozen: tuple[tuple[Dataset, int], ...],
+) -> tuple[ResultManifest, dict]:
+    spec, outputs = validated.plan.result, outcome.outputs
+    expected = _ARTIFACT_FILES[spec.kind] | {"result.json"}
+    if expected - outputs.keys():
+        raise VerificationError("MISSING_OUTPUT", "A required result file is missing")
+    if outputs.keys() != expected:
+        raise VerificationError("SCHEMA_INVALID", "The sandbox produced unexpected result files")
+    if any(_sha256(item.data) != item.sha256 for item in outputs.values()):
+        raise VerificationError("INVARIANT_VIOLATION", "A collected file failed its hash check")
+
+    digest = _IMAGE_DIGEST.fullmatch(outcome.image_digest)
+    if digest is None:
+        raise VerificationError("INFRA_ERROR", "The trusted image identity is invalid")
+    candidate = _read_json(outputs["result.json"], "result.json")
+    if candidate.get("plan_sha256") != validated.plan_sha256:
+        raise VerificationError("INVARIANT_VIOLATION", "Result plan hash does not match the executed plan")
+    summary = candidate.pop("output", None)
+    if (
+        not isinstance(summary, dict) or summary.get("kind") != spec.kind or summary.get("status") != "ok"
+    ):
+        raise VerificationError("SCHEMA_INVALID", "Result summary does not match the plan")
+    manifest = ResultManifest.model_validate({
+        **candidate,
+        "run_id": outcome.run_id,
+        "dataset_hashes": [dataset.sha256 for dataset, _ in frozen],
+        "plan_sha256": validated.plan_sha256,
+        "engine_digest": digest[1],
+        "verification_level": "verified_dsl",
+        "basis_card": validated.basis_card,
+        "schema_version": "rfc_0_2",
+    })
+    if (
+        len(manifest.tables) != (spec.kind != "scalar")
+        or len(manifest.charts) != (spec.kind == "chart")
+        or (spec.kind != "scalar" and manifest.metrics)
+        or manifest.boundary is not None
+        or manifest.warnings != validated.basis_card.warning_codes
+    ):
+        raise VerificationError("SCHEMA_INVALID", "Result manifest entries do not match the output kind")
+    if manifest.tables:
+        table, = manifest.tables
+        use_plot = spec.kind == "chart"
+        table_id, filename = ("plot_data", "plot-data.json") if use_plot else ("table", "table.json")
+        _check_record(table, outputs[filename], artifact_id=table_id, source_step_id=spec.source)
+        if table.source_table_id is not None or table.chart_spec is not None:
+            raise VerificationError("INVARIANT_VIOLATION", "A table artifact has unexpected chart linkage")
+    if manifest.charts:
+        chart, = manifest.charts
+        _check_record(
+            chart, outputs["chart.png"], artifact_id="chart", source_step_id=spec.source,
+            media_type="image/png",
+        )
+        if chart.source_table_id != table_id or chart.chart_spec != spec.chart:
+            raise VerificationError("INVARIANT_VIOLATION", "Chart evidence does not link to the approved plot data")
+    return manifest, summary
+
+
+def _path_exists(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _publish_files(root: Path, destination: Path, files: dict[str, bytes]) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=root, prefix=".publish-") as temporary:
+        stage = Path(temporary)
+        for name, content in files.items():
+            (stage / name).write_bytes(content)
+        for attempt in range(5):
+            if _path_exists(destination):
+                raise VerificationError("INFRA_ERROR", "This run already has an immutable publication")
+            try:
+                stage.rename(destination)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02 * (2**attempt))
+
+
+def verify_and_publish(
+    run_outcome: DslRunOutcome,
+    *,
+    validated: ValidatedPlan,
+    dataset_records: Sequence[DatasetRecord],
+    published_root: Path,
+    store: RunStore,
+) -> VerifiedBundle:
+    run_id = run_outcome.run_id
+    if not _RUN_ID.fullmatch(run_id):
+        raise VerificationError("INFRA_ERROR", "The run identity is invalid")
+    root = Path(published_root).resolve()
+    destination = root / run_id
+    if _path_exists(destination):
+        raise VerificationError("INFRA_ERROR", "This run already has an immutable publication")
+    created = False
+    try:
+        if run_outcome.plan_sha256 != validated.plan_sha256:
+            raise VerificationError("INVARIANT_VIOLATION", "Executed plan hash does not match the plan being published")
+        outputs = run_outcome.outputs
+        spec = validated.plan.result
+        frozen = _frozen_datasets(run_outcome, validated, dataset_records)
+        manifest, summary = _audit_manifest(run_outcome, validated, frozen)
+        scalar = table = chart = None
+        if spec.kind == "scalar":
+            scalar = _audit_scalar(manifest, validated, summary)
+        elif spec.kind == "table":
+            table = _audit_table(validated, summary, outputs["table.json"])
+        else:
+            chart = _audit_chart(validated, summary, outputs, run_id)
+
+        files = {name: item.data for name, item in outputs.items() if name != "result.json"}
+        files["manifest.json"] = _canonical_json(manifest.model_dump(mode="json"))
+        hashes = {name: _sha256(content) for name, content in files.items()}
+        run = store.get_run(run_id)
+        if run is None or run["status"] != "RUNNING":
+            raise VerificationError("INFRA_ERROR", "Publication requires a running sandbox run")
+        replay = {
+            "run_id": run_id,
+            "schema_version": manifest.schema_version,
+            "datasets": [dict(dataset.model_dump(mode="json"), version=version)
+                         for dataset, version in frozen],
+            "dataset_hashes": manifest.dataset_hashes,
+            "plan": validated.plan.model_dump(mode="json"),
+            "plan_sha256": validated.plan_sha256,
+            "image_digest": run_outcome.image_digest,
+            "engine_digest": manifest.engine_digest,
+            "engine_version": DSL_ENGINE_VERSION,
+            "dependency_lock": {"image_digest": run_outcome.image_digest},
+            "timezone": None,
+            "random_seed": None,
+            "sort": {"stable": True, "text_order": "unicode_code_point", "nulls": "last"},
+            "attempts": [{
+                "attempt": run["attempt"],
+                "source": "dsl",
+                "exit_code": 0,
+                "elapsed_ms": run_outcome.elapsed_ms,
+                "container_start_ms": run_outcome.container_start_ms,
+                "exec_ms": run_outcome.exec_ms,
+                "collect_ms": run_outcome.collect_ms,
+                "cleanup_ms": run_outcome.cleanup_ms,
+            }],
+            "verification_level": manifest.verification_level,
+            "artifact_hashes": hashes.copy(),
+            "artifact_ids": {
+                "result": "manifest.json",
+                "replay": "replay.json",
+                **({"table": "table.json"} if table is not None else {}),
+                **({"plot_data": "plot-data.json", "chart": "chart.png"} if chart is not None else {}),
+            },
+        }
+        files["replay.json"] = _canonical_json(replay)
+        hashes["replay.json"] = _sha256(files["replay.json"])
+        published = Published(
+            result_id="result", result_sha256=hashes["manifest.json"],
+            metric_ids=[fact.metric_id for fact in manifest.metrics],
+            table_ids=[record.id for record in manifest.tables],
+            chart_ids=[record.id for record in manifest.charts],
+            replay_id="replay", warning_codes=manifest.warnings,
+            verification_level=manifest.verification_level, basis_card=manifest.basis_card,
+        )
+        bundle = VerifiedBundle(
+            run_id, manifest, published, destination, spec.kind, scalar, table, chart, replay, hashes["replay.json"],
+        )
+        _publish_files(root, destination, files)
+        created = True
+        store.publish_run_artifacts(run_id, (
+            (name, hashes[name], len(content), destination / name) for name, content in files.items()
+        ))
+        return bundle
+    except Exception as exc:
+        if isinstance(exc, VerificationError):
+            error = exc
+        elif isinstance(exc, (ValidationError, OutputRejected)):
+            error = VerificationError("SCHEMA_INVALID", "Result artifacts failed schema validation")
+        else:
+            error = VerificationError("INFRA_ERROR", "Could not publish the audited result")
+        try:
+            try:
+                if created:
+                    shutil.rmtree(destination)
+            finally:
+                if created or not _path_exists(destination):
+                    store.update_run_outcome(run_id, "FAILED", error.code, error.hint, expected_status="RUNNING")
+        except (OSError, sqlite3.Error, RuntimeError, ValueError) as recovery_error:
+            raise VerificationError("INFRA_ERROR", "Could not roll back the failed publication") from recovery_error
+        if error is exc:
+            raise
+        raise error from exc
