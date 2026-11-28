@@ -1,0 +1,10 @@
+**
+!docker/
+!docker/sandbox/
+!docker/sandbox/Dockerfile
+!docker/sandbox/entrypoint.py
+!docker/sandbox/requirements.txt
+!src/
+!src/agent_app/
+!src/agent_app/runtime_core/
+!src/agent_app/runtime_core/**/*.py

@@ -1,0 +1,421 @@
+import shutil
+import stat
+import subprocess
+import sys
+from contextlib import ExitStack
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+from docker.errors import APIError, NotFound
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from urllib3.exceptions import ReadTimeoutError
+
+from agent_app import config
+from agent_app.sandbox import executor as executor_module
+from agent_app.sandbox.executor import RunResult, SandboxExecutor, SandboxInfraError
+from agent_app.sandbox.policy import PolicyDenied
+from agent_app.storage.db import RunStore
+
+
+@pytest.fixture
+def store(tmp_path):
+    db = RunStore(tmp_path / "db.sqlite")
+    db.init_db()
+    return db
+
+
+@pytest.fixture
+def make_executor(store, tmp_path):
+    with ExitStack() as stack:
+        def make(client, staging, *, run_store=store):
+            return stack.enter_context(
+                SandboxExecutor(client, run_store, staging, lock_path=tmp_path / ".sandbox.lock")
+            )
+
+        yield make
+
+
+def test_run_transitions(store, tmp_path):
+    store.create_run("run", session_id="session", attempt=2)
+    assert [row["run_id"] for row in store.list_unfinished_runs()] == ["run"]
+    assert store.get_run("run")["container_id"] is None
+
+    stage = tmp_path / "attempt"
+    store.attach_container("run", "container", stage)
+    store.finish_run("run", "FAILED", "TIMEOUT", "Execution deadline reached")
+    run = store.get_run("run")
+    assert (run["status"], run["error_code"], run["error_hint"]) == (
+        "FAILED", "TIMEOUT", "Execution deadline reached"
+    )
+    assert (run["attempt"], run["container_id"], run["staging_dir"]) == (
+        2, "container", str(stage)
+    )
+    created = datetime.fromisoformat(run["created_at_utc"])
+    finished = datetime.fromisoformat(run["finished_at_utc"])
+    assert created.utcoffset() == finished.utcoffset() == timedelta(0)
+    assert finished >= created
+    assert run["updated_at_utc"] == run["finished_at_utc"]
+    assert store.list_unfinished_runs() == []
+    store.mark_runs_interrupted(["run"])
+    assert store.get_run("run")["status"] == "FAILED"
+    with pytest.raises(ValueError):
+        store.finish_run("run", "SUCCEEDED")
+
+
+def fake_docker(*, removable=True):
+    containers = {}
+    client = Mock()
+
+    def get(container_id):
+        if container_id not in containers:
+            raise NotFound(container_id)
+        return containers[container_id]
+
+    def add(container_id, *, labeled=True):
+        container = Mock(id=container_id)
+        container.status = "running"
+        container.attrs = {"State": {"Running": True}}
+        if removable:
+            container.remove.side_effect = lambda *, force: containers.pop(container_id)
+        containers[container_id] = container
+        if labeled:
+            client.containers.list.return_value.append(container)
+        return container
+
+    client.containers.list.return_value = []
+    client.containers.get.side_effect = get
+    return client, add
+
+
+def test_startup_cleans_labeled_and_recorded_containers(store, tmp_path, make_executor):
+    client, add = fake_docker()
+    orphan = add("orphan")
+    recorded = add("recorded", labeled=False)
+    staging = tmp_path / "staging"
+    recorded_stage = staging / "recorded"
+    pending_stage = staging / "pending"
+    recorded_stage.mkdir(parents=True)
+    pending_stage.mkdir()
+    (recorded_stage / "result.json").write_text("{}", encoding="utf-8")
+    store.create_run("recorded-run", session_id="session")
+    store.attach_container("recorded-run", "recorded", recorded_stage)
+    store.create_run("pending-run", session_id="session", staging_dir=pending_stage)
+
+    fresh = make_executor(client, staging)
+    assert not fresh.admission_open
+    fresh.startup_cleanup(run_preflight=False)
+
+    assert fresh.admission_open
+    assert client.containers.list.call_args.kwargs["all"] is True
+    assert "app=agent-sandbox" in client.containers.list.call_args.kwargs["filters"]["label"]
+    for container in (orphan, recorded):
+        container.kill.assert_called_once()
+        container.remove.assert_called_once_with(force=True)
+        with pytest.raises(NotFound):
+            client.containers.get(container.id)
+    assert store.list_unfinished_runs() == []
+    for run_id in ("recorded-run", "pending-run"):
+        run = store.get_run(run_id)
+        assert run["status"] == run["error_code"] == "INTERRUPTED"
+        assert run["finished_at_utc"] is not None
+    assert not recorded_stage.exists()
+    assert not pending_stage.exists()
+
+
+def test_startup_keeps_admission_closed_without_confirmed_removal(store, tmp_path, make_executor):
+    client, add = fake_docker(removable=False)
+    add("still-present")
+    staging = tmp_path / "staging"
+    stage = staging / "preserve"
+    stage.mkdir(parents=True)
+    store.create_run("run", session_id="session")
+    store.attach_container("run", "still-present", stage)
+    fresh = make_executor(client, staging)
+
+    with pytest.raises(SandboxInfraError) as error:
+        fresh.startup_cleanup(run_preflight=False)
+
+    assert error.value.code == "INFRA_ERROR"
+    assert not fresh.admission_open
+    assert store.get_run("run")["status"] == "RUNNING"
+    assert stage.is_dir()
+
+
+def test_startup_retries_interrupted_staging_after_cleanup_failure(
+    store, tmp_path, make_executor, monkeypatch,
+):
+    client, _ = fake_docker()
+    staging = tmp_path / "staging"
+    stage = staging / "pending"
+    stage.mkdir(parents=True)
+    store.create_run("run", session_id="session", staging_dir=stage)
+    executor = make_executor(client, staging)
+    monkeypatch.setattr(executor, "_remove_staging", Mock(side_effect=PermissionError("blocked")))
+
+    with pytest.raises(SandboxInfraError):
+        executor.startup_cleanup(run_preflight=False)
+    assert not executor.admission_open
+    assert store.get_run("run")["status"] == "INTERRUPTED"
+    assert store.get_run("run")["staging_dir"] == str(stage)
+
+    fresh = make_executor(client, staging)
+    fresh.startup_cleanup(run_preflight=False)
+    assert fresh.admission_open
+    assert store.get_run("run")["staging_dir"] is None
+    assert not stage.exists()
+
+
+def test_startup_lock_rejects_second_executor_before_cleanup(tmp_path, make_executor):
+    client, _ = fake_docker()
+    active = make_executor(client, tmp_path / "active")
+    active.startup_cleanup(run_preflight=False)
+    contender_client, contender_store = Mock(), Mock()
+    contender = make_executor(contender_client, tmp_path / "contender", run_store=contender_store)
+
+    with pytest.raises(SandboxInfraError, match="^Sandbox process lock is already held$") as error:
+        contender.startup_cleanup(run_preflight=False)
+
+    assert error.value.code == "INFRA_ERROR"
+    assert not contender.admission_open
+    assert contender_client.mock_calls == contender_store.mock_calls == []
+    active.close()
+    assert not active.admission_open
+    successor = make_executor(client, tmp_path / "successor")
+    successor.startup_cleanup(run_preflight=False)
+    assert successor.admission_open
+
+
+def test_startup_lock_rejects_child_process_before_cleanup(tmp_path, make_executor):
+    client, _ = fake_docker()
+    active = make_executor(client, tmp_path / "active")
+    active.startup_cleanup(run_preflight=False)
+    child = subprocess.run(
+        [
+            sys.executable, "-c",
+            """
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+from agent_app.sandbox.executor import SandboxExecutor, SandboxInfraError
+
+client, store = Mock(), Mock()
+with SandboxExecutor(client, store, Path(sys.argv[1]), lock_path=Path(sys.argv[2])) as executor:
+    try:
+        executor.startup_cleanup(run_preflight=False)
+    except SandboxInfraError as error:
+        assert error.code == "INFRA_ERROR"
+        assert str(error) == "Sandbox process lock is already held"
+        assert not executor.admission_open
+        assert client.mock_calls == store.mock_calls == []
+    else:
+        raise AssertionError("Child acquired the active executor's lock")
+""",
+            str(tmp_path / "child"), str(tmp_path / ".sandbox.lock"),
+        ],
+        capture_output=True, text=True, timeout=10,
+    )
+
+    assert child.returncode == 0, child.stdout + child.stderr
+    assert active.admission_open
+
+
+def test_failed_preflight_keeps_admission_closed_and_releases_lock(tmp_path, make_executor, monkeypatch):
+    client, _ = fake_docker()
+    executor = make_executor(client, tmp_path / "staging")
+
+    def failed_probe(*args, **kwargs):
+        assert not executor.admission_open
+        return RunResult(
+            run_id="preflight", image_digest="sha256:image",
+            error_code="RESOURCE_LIMIT", error_hint="Probe failed",
+        )
+
+    probe = Mock(side_effect=failed_probe)
+    monkeypatch.setattr(executor, "_run", probe)
+    with pytest.raises(SandboxInfraError) as error:
+        executor.startup_cleanup(image_id="sha256:image")
+
+    assert error.value.code == "INFRA_ERROR"
+    probe.assert_called_once()
+    assert not executor.admission_open
+    fresh = make_executor(client, tmp_path / "staging")
+    fresh.startup_cleanup(run_preflight=False)
+    assert fresh.admission_open
+
+
+def test_remove_staging_with_read_only_output(tmp_path, make_executor):
+    executor = make_executor(Mock(), tmp_path / "staging")
+    stage = executor.staging_root / "run"
+    out = stage / "out"
+    out.mkdir(parents=True)
+    result = out / "result.json"
+    result.write_text("{}", encoding="utf-8")
+    result.chmod(stat.S_IREAD)
+    try:
+        executor._remove_staging(stage)
+    finally:
+        if result.exists():
+            result.chmod(stat.S_IREAD | stat.S_IWRITE)
+    assert not stage.exists()
+
+
+@pytest.fixture
+def safe_staging():
+    root = config.RUNTIME_ROOT / f"unit-{uuid4().hex}"
+    staging = root / "staging"
+    staging.mkdir(parents=True, exist_ok=True)
+    try:
+        yield staging
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.mark.parametrize(
+    ("removable", "kill_fails"),
+    [
+        pytest.param(True, False, id="confirmed"),
+        pytest.param(False, False, id="unconfirmed"),
+        pytest.param(True, True, id="confirmed-despite-kill-error"),
+    ],
+)
+def test_run_timeout_keeps_reason_only_if_removal_confirmed(
+    store, safe_staging, make_executor, monkeypatch, removable, kill_fails,
+):
+    client, add = fake_docker(removable=removable)
+    sandbox = make_executor(client, safe_staging)
+    sandbox.startup_cleanup(run_preflight=False)
+    container = add("timed-out", labeled=False)
+    if kill_fails:
+        container.kill.side_effect = APIError("Could not kill container")
+    container.attrs["State"] = {"ExitCode": 137, "OOMKilled": False}
+    container.attach.return_value = (frame for frame in ())
+    client.containers.create.return_value = container
+    collected = Mock()
+    monkeypatch.setattr(executor_module, "collect_outputs", collected)
+    monkeypatch.setattr(executor_module, "verify_container_config", Mock())
+
+    def check_start():
+        run, = store.list_unfinished_runs()
+        assert run["container_id"] == container.id
+        assert run["staging_dir"]
+
+    container.start.side_effect = check_start
+    result = sandbox.run_container(
+        {"mode": "smoke", "action": "probe_sleep"}, image_id="sha256:image", timeout=0,
+    )
+
+    collected.assert_not_called()
+    container.kill.assert_called_once()
+    container.remove.assert_called_once_with(force=True)
+    client.containers.get.assert_called_once_with(container.id)
+    run = store.get_run(result.run_id)
+    if removable:
+        assert result.error_code == run["error_code"] == "TIMEOUT"
+        assert run["status"] == "FAILED"
+        assert not result.staging_dir.exists()
+        assert sandbox.admission_open
+    else:
+        assert result.error_code == "INFRA_ERROR"
+        assert run["status"] == "RUNNING"
+        assert result.staging_dir.is_dir()
+        assert not sandbox.admission_open
+
+
+def test_keyboard_interrupt_cancels_run_and_is_reraised(store, safe_staging, make_executor, monkeypatch):
+    client, add = fake_docker()
+    sandbox = make_executor(client, safe_staging)
+    sandbox.startup_cleanup(run_preflight=False)
+    container = add("interrupted", labeled=False)
+    container.attach.return_value = (frame for frame in ())
+    client.containers.create.return_value = container
+    monkeypatch.setattr(executor_module, "verify_container_config", Mock())
+    monkeypatch.setattr(sandbox, "_wait", Mock(side_effect=KeyboardInterrupt))
+    run_ids = []
+
+    def capture_run():
+        run, = store.list_unfinished_runs()
+        run_ids.append(run["run_id"])
+
+    container.start.side_effect = capture_run
+    with pytest.raises(KeyboardInterrupt):
+        sandbox.run_container({"mode": "smoke", "action": "probe_sleep"}, image_id="sha256:image")
+
+    run = store.get_run(run_ids[0])
+    assert (run["status"], run["error_code"], run["error_hint"]) == (
+        "CANCELLED", "CANCELLED", "Interrupted by keyboard",
+    )
+    assert list(safe_staging.iterdir()) == []
+    container.kill.assert_called_once()
+    container.remove.assert_called_once_with(force=True)
+
+
+def test_finish_requires_zero_exit_code(store, tmp_path, make_executor):
+    executor = make_executor(Mock(), tmp_path / "staging")
+    store.create_run("missing-exit", session_id="session")
+    executor._collect_and_finish(RunResult(run_id="missing-exit", image_digest="sha256:image"), True)
+    assert store.get_run("missing-exit")["status"] == "FAILED"
+
+
+@pytest.mark.parametrize(
+    ("mode", "limit"),
+    [("profile", config.TIMEOUT_PROFILE_SEC), ("dsl_run", config.TIMEOUT_EXEC_SEC)],
+)
+def test_timeout_is_clamped_and_counts_container_start(
+    mode, limit, safe_staging, make_executor, monkeypatch,
+):
+    client, add = fake_docker()
+    sandbox = make_executor(client, safe_staging)
+    sandbox.startup_cleanup(run_preflight=False)
+    container = add("slow-start", labeled=False)
+    container.attach.return_value = (frame for frame in ())
+    client.containers.create.return_value = container
+    monkeypatch.setattr(executor_module, "verify_container_config", Mock())
+
+    clock = SimpleNamespace(now=100.0)
+
+    def slow_start():
+        clock.now += limit + 1
+
+    container.start.side_effect = slow_start
+    monkeypatch.setattr(executor_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    result = sandbox.run_container({"mode": mode}, image_id="sha256:image", timeout=limit * 2)
+
+    assert result.error_code == "TIMEOUT"
+    container.wait.assert_not_called()
+
+
+def test_negative_timeout_is_denied_before_container_creation(safe_staging, make_executor):
+    client, _ = fake_docker()
+    sandbox = make_executor(client, safe_staging)
+    sandbox.startup_cleanup(run_preflight=False)
+    with pytest.raises(PolicyDenied, match="(?i)timeout"):
+        sandbox.run_container({"mode": "profile"}, image_id="sha256:image", timeout=-1)
+    client.containers.create.assert_not_called()
+    assert list(safe_staging.iterdir()) == []
+
+
+def test_log_reader_keeps_head_and_tail_and_signals_combined_limit():
+    half = config.LOG_STREAM_HEAD_TAIL_BYTES // 2
+    container = Mock()
+    container.attach.return_value = (
+        frame for frame in [
+            (b"A" * half, b"err"),
+            (b"B" * config.LOG_TOTAL_MAX_BYTES, None),
+            (b"after limit", None),
+        ]
+    )
+    reader = executor_module._LogReader(container)
+    assert reader.done.wait(1)
+    assert reader.exceeded.is_set()
+    assert reader.snapshot() == (b"A" * half + b"B" * half, b"err")
+
+
+def test_wait_timeout_recognizes_windows_npipe_read_timeout():
+    direct = ReadTimeoutError(None, "/", "Read timed out.")
+    wrapped = RequestsConnectionError(direct)
+    assert executor_module._is_wait_timeout(direct)
+    assert executor_module._is_wait_timeout(wrapped)
+    assert not executor_module._is_wait_timeout(RequestsConnectionError("daemon disconnected"))

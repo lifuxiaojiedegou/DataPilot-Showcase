@@ -1,0 +1,38 @@
+import json
+from unittest.mock import Mock
+
+import pytest
+from docker.errors import ImageNotFound
+
+from agent_app import config
+from agent_app.sandbox.executor import SandboxInfraError
+from agent_app.sandbox.smoke import resolve_trusted_image
+
+
+@pytest.mark.parametrize("tag_missing", [False, True], ids=["retagged", "tag-missing"])
+def test_trusted_image_lock_mismatch_is_infra_error(tmp_path, tag_missing):
+    image_id = "sha256:" + "a" * 64
+    lock = tmp_path / "image-lock.json"
+    lock.write_text(
+        json.dumps({"image": config.SANDBOX_IMAGE, "image_id": image_id}),
+        encoding="utf-8",
+    )
+    client = Mock()
+
+    def get_image(target):
+        if target == image_id:
+            return Mock(id=image_id)
+        assert target == config.SANDBOX_IMAGE
+        if tag_missing:
+            raise ImageNotFound(target)
+        return Mock(id="sha256:" + "b" * 64)
+
+    client.images.get.side_effect = get_image
+    with pytest.raises(
+        SandboxInfraError, match=r"^Sandbox image digest does not match docker/sandbox/image-lock\.json$",
+    ) as error:
+        resolve_trusted_image(client, lock_path=lock)
+
+    assert error.value.code == "INFRA_ERROR"
+    client.images.get.assert_any_call(image_id)
+    client.images.get.assert_any_call(config.SANDBOX_IMAGE)
