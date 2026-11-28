@@ -9,6 +9,19 @@ from agent_app.sandbox.executor import SandboxInfraError
 from agent_app.sandbox.smoke import resolve_trusted_image
 
 
+@pytest.mark.parametrize("lock_data", [{"image_id": ""}, {}], ids=["empty", "missing"])
+def test_trusted_image_requires_image_id(tmp_path, lock_data):
+    lock = tmp_path / "image-lock.json"
+    lock.write_text(json.dumps(lock_data), encoding="utf-8")
+    client = Mock()
+
+    with pytest.raises(SandboxInfraError, match="Sandbox image digest does not match") as error:
+        resolve_trusted_image(client, lock_path=lock)
+
+    assert error.value.code == "INFRA_ERROR"
+    assert client.mock_calls == []
+
+
 @pytest.mark.parametrize("tag_missing", [False, True], ids=["retagged", "tag-missing"])
 def test_trusted_image_lock_mismatch_is_infra_error(tmp_path, tag_missing):
     image_id = "sha256:" + "a" * 64

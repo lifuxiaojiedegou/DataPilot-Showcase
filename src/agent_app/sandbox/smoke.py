@@ -52,9 +52,7 @@ def resolve_trusted_image(client, *, lock_path=config.IMAGE_LOCK_PATH):
         raise SandboxInfraError("INFRA_ERROR", mismatch) from exc
     if not isinstance(lock, dict):
         raise SandboxInfraError("INFRA_ERROR", mismatch)
-    locked_id = lock.get("image_id", "")
-    if locked_id == "":
-        return ensure_image(client)
+    locked_id = lock.get("image_id")
     if not isinstance(locked_id, str) or not locked_id.startswith("sha256:") or len(locked_id) == 7:
         raise SandboxInfraError("INFRA_ERROR", mismatch)
     try:

@@ -16,6 +16,16 @@ CREATE TABLE IF NOT EXISTS datasets (
     PRIMARY KEY (session_id, dataset_id, version)
 );
 
+CREATE TABLE IF NOT EXISTS profile_cache (
+    sha256 TEXT NOT NULL,
+    sheet_key TEXT NOT NULL,
+    parser_profile_id TEXT NOT NULL,
+    profile_version TEXT NOT NULL,
+    profile_json TEXT NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    PRIMARY KEY (sha256, sheet_key, parser_profile_id, profile_version)
+);
+
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY NOT NULL,
     session_id TEXT NOT NULL,
@@ -48,6 +58,14 @@ CREATE TABLE IF NOT EXISTS artifacts (
 );
 """
 
+_DATASET_METADATA = {
+    "stored_path": "TEXT",
+    "byte_size": "INTEGER CHECK (byte_size >= 0)",
+    "media_type": "TEXT",
+    "original_name": "TEXT",
+    "parser_profile_id": "TEXT NOT NULL DEFAULT 'csv_utf8_v1'",
+}
+
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
@@ -68,7 +86,93 @@ class RunStore:
     def init_db(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
-            connection.executescript("BEGIN;\n" + _SCHEMA + "\nCOMMIT;")
+            connection.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA)
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(datasets)")}
+            for name, declaration in _DATASET_METADATA.items():
+                if name not in columns:
+                    connection.execute(f"ALTER TABLE datasets ADD COLUMN {name} {declaration}")
+
+    def register_dataset(
+        self,
+        session_id: str,
+        dataset_id: str,
+        sha256: str,
+        stored_path: str | Path,
+        byte_size: int,
+        original_name: str,
+        *,
+        parser_profile_id: str = "csv_utf8_v1",
+        sheet: str | None = None,
+        media_type: str = "text/csv",
+    ) -> int:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                INSERT INTO datasets (
+                    session_id, dataset_id, version, sha256, sheet, created_at_utc,
+                    stored_path, byte_size, original_name, parser_profile_id, media_type
+                )
+                SELECT ?, ?, COALESCE(MAX(version), 0) + 1, ?, ?, ?, ?, ?, ?, ?, ?
+                FROM datasets WHERE session_id = ? AND dataset_id = ?
+                RETURNING version
+                """,
+                (
+                    session_id, dataset_id, sha256, sheet, _utc_now(), str(stored_path),
+                    byte_size, original_name, parser_profile_id, media_type,
+                    session_id, dataset_id,
+                ),
+            ).fetchone()
+            return row["version"]
+
+    def get_dataset(
+        self, session_id: str, dataset_id: str, version: int | None = None
+    ) -> sqlite3.Row | None:
+        query = "SELECT * FROM datasets WHERE session_id = ? AND dataset_id = ?"
+        with self._connect() as connection:
+            if version is not None:
+                return connection.execute(query + " AND version = ?", (session_id, dataset_id, version)).fetchone()
+            return connection.execute(query + " ORDER BY version DESC LIMIT 1", (session_id, dataset_id)).fetchone()
+
+    def get_cached_profile(
+        self,
+        sha256: str,
+        *,
+        sheet: str | None = None,
+        parser_profile_id: str = "csv_utf8_v1",
+        profile_version: str = "v1",
+    ) -> str | None:
+        sheet_key = "" if sheet is None else f":{sheet}"
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT profile_json FROM profile_cache
+                WHERE sha256 = ? AND sheet_key = ? AND parser_profile_id = ? AND profile_version = ?
+                """,
+                (sha256, sheet_key, parser_profile_id, profile_version),
+            ).fetchone()
+            return row["profile_json"] if row is not None else None
+
+    def put_cached_profile(
+        self,
+        sha256: str,
+        profile_json: str,
+        *,
+        sheet: str | None = None,
+        parser_profile_id: str = "csv_utf8_v1",
+        profile_version: str = "v1",
+    ) -> None:
+        sheet_key = "" if sheet is None else f":{sheet}"
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO profile_cache (
+                    sha256, sheet_key, parser_profile_id, profile_version, profile_json, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (sha256, sheet_key, parser_profile_id, profile_version)
+                DO UPDATE SET profile_json = excluded.profile_json, created_at_utc = excluded.created_at_utc
+                """,
+                (sha256, sheet_key, parser_profile_id, profile_version, profile_json, _utc_now()),
+            )
 
     def create_run(
         self,
@@ -131,6 +235,26 @@ class RunStore:
             )
             if update.rowcount != 1:
                 raise ValueError(f"Run {run_id} is not unfinished")
+
+    def update_run_outcome(
+        self,
+        run_id: str,
+        status: str,
+        error_code: str | None = None,
+        error_hint: str | None = None,
+    ) -> None:
+        if status == "RUNNING":
+            raise ValueError("A finished run requires a terminal status")
+        with self._connect() as connection:
+            update = connection.execute(
+                """
+                UPDATE runs SET status = ?, error_code = ?, error_hint = ?, updated_at_utc = ?
+                WHERE run_id = ? AND finished_at_utc IS NOT NULL
+                """,
+                (status, error_code, error_hint, _utc_now(), run_id),
+            )
+            if update.rowcount != 1:
+                raise ValueError(f"Run {run_id} is not finished")
 
     def get_run(self, run_id: str) -> sqlite3.Row | None:
         with self._connect() as connection:

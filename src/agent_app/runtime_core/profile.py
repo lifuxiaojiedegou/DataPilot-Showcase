@@ -1,0 +1,146 @@
+"""Bounded CSV profiling shared by the sandbox image and host tests."""
+
+import csv
+import re
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+PROFILE_VERSION = "v1"
+SUPPORTED_PARSER_PROFILES = frozenset({"csv_utf8_v1"})
+MAX_ROWS = 200_000
+MAX_COLUMNS = 50
+MAX_CELLS = 2_000_000
+
+_HEADER_CONTROLS = re.compile(r"[\x00-\x1f\x7f]")
+_INTEGER = re.compile(r"[+-]?(0|[1-9][0-9]*)")
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}")
+_NUMERIC_KINDS = {"integer", "decimal"}
+
+
+class ProfileInputError(ValueError):
+    """The input could not be parsed as a UTF-8 CSV."""
+
+
+class ProfileLimitError(ValueError):
+    """The CSV exceeded a profiling limit."""
+
+
+def _classify_cell(cell: str) -> tuple[str, str | None]:
+    if _INTEGER.fullmatch(cell):
+        return "integer", None
+    if _DATE.fullmatch(cell):
+        try:
+            date.fromisoformat(cell)
+        except ValueError:
+            return "unknown", "invalid_dates"
+        return "date", None
+    if _TIMESTAMP.match(cell):
+        try:
+            datetime.fromisoformat(cell)
+        except ValueError:
+            return "unknown", "invalid_dates"
+        return "timestamp", None
+    if cell.lower() in {"true", "false"}:
+        return "boolean", None
+    try:
+        number = Decimal(cell)
+    except InvalidOperation:
+        return "text", None
+    return ("decimal", None) if number.is_finite() else ("unknown", "non_finite_values")
+
+
+@dataclass
+class _ColumnStats:
+    label: str
+    null_count: int = 0
+    parse_errors: int = 0
+    kind: str = "unknown"
+
+    def add(self, cell: str, issues: set[str]) -> None:
+        stripped = cell.strip()
+        if not stripped:
+            self.null_count += 1
+            return
+        kind, issue = _classify_cell(stripped)
+        if issue is not None:
+            self.parse_errors += 1
+            self.null_count += 1
+            issues.add(issue)
+        elif self.kind == "unknown" or self.kind == kind:
+            self.kind = kind
+        elif self.kind in _NUMERIC_KINDS and kind in _NUMERIC_KINDS:
+            self.kind = "decimal"
+        else:
+            self.kind = "text"
+
+
+def profile_csv_path(csv_path: Path, *, dataset_id: str, profile_id: str) -> dict:
+    issues: set[str] = set()
+    row_count = 0
+    total_cells = 0
+    try:
+        with csv_path.open(encoding="utf-8-sig", newline="") as stream:
+            reader = csv.reader(stream, strict=True)
+            header = next(reader, None)
+            if not header:
+                raise ProfileInputError("CSV header is missing or empty")
+            col_count = len(header)
+            if col_count > MAX_COLUMNS:
+                raise ProfileLimitError(f"Column count exceeds {MAX_COLUMNS}")
+            if len(set(header)) != col_count:
+                issues.add("duplicate_headers")
+            columns = [
+                _ColumnStats(_HEADER_CONTROLS.sub(" ", label).strip()[:128])
+                for label in header
+            ]
+            if any(not column.label for column in columns):
+                issues.add("blank_header")
+
+            for row in reader:
+                if row_count >= MAX_ROWS:
+                    raise ProfileLimitError(f"Row count exceeds {MAX_ROWS}")
+                field_count = len(row)
+                if field_count > MAX_COLUMNS:
+                    raise ProfileLimitError(f"Row field count exceeds {MAX_COLUMNS}")
+                total_cells += max(col_count, field_count)
+                if total_cells > MAX_CELLS:
+                    raise ProfileLimitError(f"Total cells exceed {MAX_CELLS}")
+                row_count += 1
+                if field_count != col_count:
+                    issues.add("ragged_rows")
+                    if field_count > col_count:
+                        columns[-1].parse_errors += field_count - col_count
+                    else:
+                        for column in columns[field_count:]:
+                            column.null_count += 1
+                            column.parse_errors += 1
+                for column, cell in zip(columns, row):
+                    column.add(cell, issues)
+    except UnicodeDecodeError:
+        raise ProfileInputError("CSV is not valid UTF-8") from None
+    except csv.Error:
+        raise ProfileInputError("CSV could not be parsed") from None
+
+    if row_count == 0:
+        issues.add("empty_dataset")
+    return {
+        "profile_id": profile_id,
+        "dataset_id": dataset_id,
+        "row_count": row_count,
+        "columns": [
+            {
+                "id": f"c{index:02d}",
+                "label": column.label,
+                "kind": column.kind,
+                "nullable": column.null_count > 0,
+                "null_count": column.null_count,
+                "parse_errors": column.parse_errors,
+                "dataset_id": dataset_id,
+            }
+            for index, column in enumerate(columns, 1)
+        ],
+        "issue_codes": sorted(issues)[:32],
+    }

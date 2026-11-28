@@ -1,5 +1,6 @@
 """Fixed entrypoint and smoke probes for the Local MVP sandbox."""
 
+import csv
 import json
 import os
 import shutil
@@ -10,6 +11,12 @@ import warnings
 from pathlib import Path
 
 from runtime_core import PROXY_ENV_KEYS
+from runtime_core.profile import (
+    SUPPORTED_PARSER_PROFILES,
+    ProfileInputError,
+    ProfileLimitError,
+    profile_csv_path,
+)
 
 
 IN_DIR = Path("/in")
@@ -162,16 +169,41 @@ SMOKE_ACTIONS = {
 
 
 def main():
+    ticket = json.loads((JOB_DIR / "ticket.json").read_text(encoding="utf-8"))
+    mode = ticket["mode"]
+    if mode == "profile":
+        # The one-shot profiler can accept a field up to the host's input byte limit.
+        csv.field_size_limit(64 * MIB)
+        try:
+            parser_profile_id = ticket.get("parser_profile_id")
+            if (
+                not isinstance(parser_profile_id, str)
+                or parser_profile_id not in SUPPORTED_PARSER_PROFILES
+            ):
+                raise ProfileInputError("Unsupported parser profile")
+            write_result(profile_csv_path(
+                IN_DIR / "dataset.csv",
+                dataset_id=ticket["dataset_id"],
+                profile_id=ticket["profile_id"],
+            ))
+        except (ProfileInputError, ProfileLimitError) as exc:
+            code, status = (
+                ("INPUT_INVALID", 2) if isinstance(exc, ProfileInputError)
+                else ("RESOURCE_LIMIT", 3)
+            )
+            message = " ".join(str(exc).splitlines())[:512]
+            print(f"PROFILE_ERROR:{code}:{message}", file=sys.stderr)
+            raise SystemExit(status) from None
+        return
+
     if not MPL_CACHE.exists():
         shutil.copytree("/opt/mpl-cache", MPL_CACHE)
     os.environ["MPLCONFIGDIR"] = str(MPL_CACHE)
     os.environ["HOME"] = "/tmp"
 
-    ticket = json.loads((JOB_DIR / "ticket.json").read_text(encoding="utf-8"))
-    mode = ticket["mode"]
     if mode == "smoke":
         SMOKE_ACTIONS[ticket["action"]](ticket)
-    elif mode in {"profile", "dsl_run"}:
+    elif mode == "dsl_run":
         raise NotImplementedError(mode)
     else:
         raise ValueError(f"Unknown ticket mode: {mode}")
