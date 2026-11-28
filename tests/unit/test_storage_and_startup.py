@@ -398,13 +398,15 @@ def test_deferred_sandbox_run_finalizes_only_failures(
         run, = store.list_unfinished_runs()
         stage, = safe_staging.iterdir()
         assert run["staging_dir"] == str(stage)
+        assert run["run_id"] == "run_explicit"
         (stage / "out" / "result.json").write_text("{}", encoding="utf-8")
 
     container.start.side_effect = write_result
     result = sandbox.run_container(
-        {"mode": "dsl_run"}, image_id="sha256:image", finalize_on_success=False,
+        {"mode": "dsl_run"}, image_id="sha256:image", finalize_on_success=False, run_id="run_explicit",
     )
 
+    assert result.run_id == "run_explicit"
     run = store.get_run(result.run_id)
     assert run["status"] == status
     assert ("result.json" in result.outputs) == (exit_code == 0)

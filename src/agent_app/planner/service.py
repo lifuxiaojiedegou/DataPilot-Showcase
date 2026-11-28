@@ -17,6 +17,10 @@ _RETRY_MESSAGES: dict[PlanErrorCode, str] = {
 }
 
 
+def safe_plan_feedback(code: PlanErrorCode) -> str:
+    return f"{code}: {_RETRY_MESSAGES[code]}"
+
+
 @dataclass(frozen=True)
 class PlanningOutcome:
     validated: ValidatedPlan
@@ -53,7 +57,7 @@ def plan_with_retries(
         except PlanValidationError as exc:
             if plan_retry_count >= max_retries:
                 raise PlanValidationError(exc.code, exc.hint, plan_retry_count=plan_retry_count) from None
-            feedback = f"{exc.code}: {_RETRY_MESSAGES[exc.code]}"
+            feedback = safe_plan_feedback(exc.code)
             retry_errors.append(feedback)
             plan_retry_count += 1
         else:

@@ -2,16 +2,25 @@
 
 import argparse
 import json
+import subprocess
 import sys
 from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
+from time import monotonic
+from uuid import uuid4
 
 from agent_app import config
-from agent_app.sandbox.executor import SandboxExecutor
+from agent_app.eval_adapter import L1_TASK_IDS, run_l1_benchmark
+from agent_app.graph.m1_graph import run_m1_graph
+from agent_app.planner.fixtures import L1FixturePlanner
+from agent_app.sandbox.executor import SandboxExecutor, SandboxInfraError
 from agent_app.sandbox.profile_runner import ProfileExecutionError, run_profile_dataset
 from agent_app.sandbox.smoke import SMOKE_GATES, docker_client, resolve_trusted_image
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import IntakeError, ingest_csv
+
+DEFAULT_BENCHMARK_DIR = Path(__file__).resolve().parents[2] / "benchmark"
 
 
 def smoke() -> int:
@@ -68,6 +77,107 @@ def profile(csv_path: Path, session_id: str) -> int:
     return 1
 
 
+def run(csv_path: Path, question: str, session_id: str, *, inject_plan_retry: bool) -> int:
+    root = config.RUNTIME_ROOT
+    store = RunStore(root / "db.sqlite")
+    run_id = None
+    try:
+        with closing(docker_client()) as client:
+            image = resolve_trusted_image(client)
+            with SandboxExecutor(client, store, root / "staging") as executor:
+                executor.startup_cleanup(image_id=image.id)
+                started = monotonic()
+                record = ingest_csv(csv_path, store, root / "inputs", session_id=session_id)
+                run_id = f"run_{uuid4().hex}"
+                outcome = run_m1_graph(
+                    executor=executor, store=store, image_id=image.id,
+                    planner=L1FixturePlanner(fault_task_ids=set(L1_TASK_IDS) if inject_plan_retry else None),
+                    session_id=session_id, question=question, dataset_records=[record],
+                    inputs_root=root / "inputs", published_root=root / "published", logs_root=root / "logs",
+                    run_id=run_id, started_monotonic=started,
+                )
+        result = {
+            "run_id": outcome.run_id,
+            "status": outcome.status,
+            "plan_retry_count": outcome.plan_retry_count,
+            "heal_count": outcome.heal_count,
+            "dsl_run_count": outcome.dsl_run_count,
+            "verification_level": outcome.bundle.published.verification_level if outcome.bundle else None,
+            "trace_path": str(outcome.trace_path),
+        }
+        if outcome.answer is not None:
+            result["answer"] = outcome.answer.model_dump(mode="json")
+        if outcome.failure is not None:
+            result["failure"] = outcome.failure.model_dump(mode="json")
+        print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+    except Exception as exc:
+        if isinstance(exc, (IntakeError, SandboxInfraError)):
+            code, hint = exc.code, str(exc)
+        else:
+            code, hint = "INFRA_ERROR", "Run setup failed"
+        print(json.dumps({
+            "run_id": run_id,
+            "status": "failed",
+            "plan_retry_count": 0,
+            "heal_count": 0,
+            "dsl_run_count": 0,
+            "verification_level": None,
+            "trace_path": None,
+            "failure": {"code": code, "hint": hint, "digest": sha256(f"{code}:{hint}".encode("utf-8")).hexdigest()},
+        }, ensure_ascii=False, allow_nan=False))
+        return 1
+
+    return int(outcome.status != "completed")
+
+
+def eval_l1(output_dir: Path, benchmark_dir: Path, *, inject_plan_retry: str | None) -> int:
+    root = config.RUNTIME_ROOT
+    store = RunStore(root / "db.sqlite")
+    report_path = output_dir / "report.json"
+    try:
+        with closing(docker_client()) as client:
+            image = resolve_trusted_image(client)
+            with SandboxExecutor(client, store, root / "staging") as executor:
+                executor.startup_cleanup(image_id=image.id)
+                submission_path, outcomes = run_l1_benchmark(
+                    executor=executor, store=store, image_id=image.id, benchmark_dir=benchmark_dir,
+                    output_dir=output_dir, inputs_root=root / "inputs", published_root=root / "published",
+                    logs_root=root / "logs", fault_task_ids={inject_plan_retry} if inject_plan_retry else None,
+                )
+                subprocess.run(
+                    [sys.executable, str(benchmark_dir / "evaluate.py"), str(submission_path), "--output", str(report_path)],
+                    check=True,
+                )
+                summary = json.loads(report_path.read_text(encoding="utf-8"))["summary"]
+        numeric = summary["numeric_hallucination"]
+        passed, total = summary["pass_at_1"]["passed"], summary["n"]
+        claims = numeric["claims"]
+        print(json.dumps({
+            "passed": passed,
+            "total": total,
+            "pass_at_1": summary["pass_at_1"]["rate"],
+            "task_hallucination_rate": numeric["tasks"]["rate"],
+            "claim_hallucination_rate": claims["rate"],
+            "submission_path": str(submission_path),
+            "report_path": str(report_path),
+            "tasks": {
+                task_id: {
+                    "plan_retry_count": outcome.plan_retry_count,
+                    "heal_count": outcome.heal_count,
+                    "dsl_run_count": outcome.dsl_run_count,
+                }
+                for task_id, outcome in outcomes.items()
+            },
+        }, ensure_ascii=False, allow_nan=False))
+        return int(not (
+            total > 0 and passed == total and numeric["tasks"]["bad"] == 0
+            and (claims["bad"] == 0 or (claims["total"] == 0 and claims["bad"] is None))
+        ))
+    except Exception as exc:
+        print(f"FAIL eval-l1 | {exc}", file=sys.stderr)
+        return 1
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -79,10 +189,23 @@ def main() -> int:
     profile_parser = commands.add_parser("profile")
     profile_parser.add_argument("csv_path", type=Path)
     profile_parser.add_argument("--session-id", default="local")
+    run_parser = commands.add_parser("run")
+    run_parser.add_argument("csv_path", type=Path)
+    run_parser.add_argument("--question", required=True)
+    run_parser.add_argument("--session-id", default="local")
+    run_parser.add_argument("--inject-plan-retry", action="store_true")
+    eval_parser = commands.add_parser("eval-l1")
+    eval_parser.add_argument("--output-dir", type=Path, default=config.RUNTIME_ROOT / "eval-l1")
+    eval_parser.add_argument("--inject-plan-retry", choices=L1_TASK_IDS)
+    eval_parser.add_argument("--benchmark-dir", type=Path, default=DEFAULT_BENCHMARK_DIR)
     args = parser.parse_args()
     if args.command == "smoke":
         return smoke()
-    return profile(args.csv_path, args.session_id)
+    if args.command == "profile":
+        return profile(args.csv_path, args.session_id)
+    if args.command == "run":
+        return run(args.csv_path, args.question, args.session_id, inject_plan_retry=args.inject_plan_retry)
+    return eval_l1(args.output_dir, args.benchmark_dir, inject_plan_retry=args.inject_plan_retry)
 
 
 if __name__ == "__main__":

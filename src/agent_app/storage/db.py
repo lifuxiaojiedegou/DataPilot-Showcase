@@ -326,6 +326,20 @@ class RunStore:
                 ((run_id, name, sha256, size, str(path), now) for name, sha256, size, path in artifacts),
             )
 
+    def revoke_run_artifacts(self, run_id: str, error_code: str, error_hint: str) -> None:
+        now = _utc_now()
+        with self._connect() as connection:
+            update = connection.execute(
+                """
+                UPDATE runs SET status = 'FAILED', error_code = ?, error_hint = ?, updated_at_utc = ?
+                WHERE run_id = ? AND status = 'SUCCEEDED'
+                """,
+                (error_code, error_hint, now, run_id),
+            )
+            if update.rowcount != 1:
+                raise ValueError(f"Run {run_id} is not successful")
+            connection.execute("DELETE FROM artifacts WHERE run_id = ?", (run_id,))
+
     def list_artifacts(self, run_id: str) -> list[sqlite3.Row]:
         with self._connect() as connection:
             return connection.execute(

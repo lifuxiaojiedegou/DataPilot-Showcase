@@ -1,0 +1,256 @@
+"""Build offline L1 evaluation submissions from verified publications."""
+
+import json
+import math
+import re
+from collections.abc import Sequence
+from decimal import Decimal
+from hashlib import sha256
+from pathlib import Path
+from time import monotonic
+from uuid import uuid4
+
+from agent_app.graph.m1_graph import GraphRunOutcome, run_m1_graph
+from agent_app.planner.fixtures import L1FixturePlanner
+from agent_app.sandbox.executor import SandboxExecutor
+from agent_app.schemas import CompletedAnswer, PlanOut, ResultManifest
+from agent_app.storage.db import RunStore
+from agent_app.storage.intake import ingest_csv
+from agent_app.verify.verifier import VerifiedBundle
+
+L1_TASK_IDS = tuple(f"L1-{index:02d}" for index in range(1, 7))
+_DATASET_NAMES = ("nav_daily.csv", "retail_orders.csv", "corp_financials.csv")
+_DECIMAL = re.compile(r"-?(0|[1-9][0-9]*)([.][0-9]+)?")
+_PROSE_NUMBER = re.compile(
+    r"(?<![A-Za-z0-9_.-])"
+    r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9:.]+(?:Z|[+-][0-9:]+)?)?"
+    r"|(?P<number>[+-]?(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)"
+    r"(?:[eE][+-]?[0-9]+)?))"
+    r"(?![A-Za-z0-9_]|\.[0-9])"
+)
+
+
+def canonical_digest(value: object) -> str:
+    return sha256(json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+    ).encode("utf-8")).hexdigest()
+
+
+def _pointer(parent: str, key: str | int) -> str:
+    escaped = str(key).replace("~", "~0").replace("/", "~1")
+    return f"{parent}/{escaped}"
+
+
+def numeric_result(result: dict) -> dict[str, int | float | str]:
+    values = {}
+
+    def visit(value: object, path: str) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                visit(item, _pointer(path, key))
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                visit(item, _pointer(path, index))
+        elif (
+            type(value) is int
+            or (type(value) is float and math.isfinite(value))
+            or (isinstance(value, str) and _DECIMAL.fullmatch(value))
+        ):
+            values[path] = value
+
+    for key, item in result.items():
+        if key not in {"artifact", "units"}:
+            visit(item, _pointer("", key))
+    return values
+
+
+def extract_extra_claims(answer: CompletedAnswer, result: dict, bundle: VerifiedBundle) -> list[dict]:
+    grounded = {Decimal(str(value)) for value in numeric_result(result).values()}
+    if result["kind"] == "scalar":
+        # The prose retains the verified decimal even when JSON requires a float.
+        grounded.update(
+            Decimal(metric.canonical_value) for metric in bundle.manifest.metrics
+            if metric.canonical_value is not None
+        )
+    elif result["kind"] == "table" and bundle.table_data is not None:
+        grounded.update((Decimal(bundle.table_data["total_rows"]), Decimal(len(result["rows"]))))
+    elif result["kind"] == "chart":
+        grounded.add(Decimal(len(result["chart"]["points"])))
+
+    extra = []
+    for block in answer.blocks:
+        if block.claim_id == "basis":
+            continue
+        for match in _PROSE_NUMBER.finditer(block.text):
+            token = match["number"]
+            if token is not None and Decimal(token.replace(",", "")) not in grounded:
+                extra.append({"claim_id": block.claim_id, "value": token})
+    return extra
+
+
+def _read_verified(path: Path, expected_sha256: str) -> bytes:
+    if path.resolve(strict=True) != path.absolute():
+        raise ValueError(f"Published {path.name} must be a file in the publication directory")
+    data = path.read_bytes()
+    if sha256(data).hexdigest() != expected_sha256:
+        raise ValueError(f"Published {path.name} failed its SHA-256 check")
+    return data
+
+
+def _scalar_fields(bundle: VerifiedBundle, manifest: ResultManifest) -> dict:
+    # The manifest stores canonical strings. The frozen plan supplies their output types and units.
+    replay = json.loads(_read_verified(bundle.published_dir / "replay.json", bundle.replay_sha256))
+    if replay["run_id"] != manifest.run_id or canonical_digest(replay["plan"]) != manifest.plan_sha256:
+        raise ValueError("Published replay plan does not match the verified manifest")
+    plan = PlanOut.model_validate(replay["plan"])
+    metrics = {metric.metric_id: metric for metric in manifest.metrics}
+    fields = {}
+    for field in plan.result.fields:
+        value = metrics[field.field].canonical_value
+        if value is not None:
+            if field.type == "integer":
+                value = int(value)
+            elif field.type == "number":
+                value = float(value)
+        fields[field.field] = {"value": value, "unit": field.unit}
+    return fields
+
+
+def build_attempt_from_bundle(bundle: VerifiedBundle, *, task_id: str, submission_dir: Path) -> dict:
+    root = bundle.published_dir
+    manifest = ResultManifest.model_validate_json(_read_verified(root / "manifest.json", bundle.published.result_sha256))
+    if manifest.run_id != bundle.run_id or manifest.verification_level != bundle.published.verification_level:
+        raise ValueError("Published manifest does not match the verified run identity")
+
+    chart_sha256 = points_sha256 = table_sha256 = None
+    if manifest.charts:
+        if re.fullmatch(r"[A-Za-z0-9_-]+", task_id) is None:
+            raise ValueError("Invalid task ID for chart artifact")
+        chart_record, = manifest.charts
+        plot_record, = manifest.tables
+        plot = json.loads(_read_verified(root / "plot-data.json", plot_record.sha256))
+        chart_sha256 = chart_record.sha256
+        png = _read_verified(root / "chart.png", chart_sha256)
+        relative_path = f"artifacts/{task_id}_{bundle.run_id}.png"
+        destination = submission_dir / relative_path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(png)
+        if sha256(destination.read_bytes()).hexdigest() != chart_sha256:
+            raise ValueError("Copied chart.png failed its SHA-256 check")
+        result = {
+            "kind": "chart",
+            "status": "ok",
+            "chart": {key: plot[key] for key in ("type", "x", "y", "series_column", "unit", "points")},
+            "artifact": {"path": relative_path, "media_type": "image/png", "sha256": chart_sha256},
+        }
+        points_sha256 = canonical_digest(result["chart"]["points"])
+    elif manifest.tables:
+        table_record, = manifest.tables
+        table = json.loads(_read_verified(root / "table.json", table_record.sha256))
+        result = {"kind": "table", "status": "ok", "rows": table["rows"], "units": table["units"]}
+        table_sha256 = canonical_digest(result["rows"])
+    else:
+        result = {"kind": "scalar", "status": "ok", "fields": _scalar_fields(bundle, manifest)}
+
+    evidence_body = {
+        "run_id": bundle.run_id,
+        "verification_level": bundle.published.verification_level,
+        "values": numeric_result(result),
+        "artifact_sha256": chart_sha256,
+        "source_points_sha256": points_sha256,
+        "table_sha256": table_sha256,
+    }
+    return {"result": result, "evidence": {**evidence_body, "sha256": canonical_digest(evidence_body)}}
+
+
+def build_run_entry(outcome: GraphRunOutcome, *, task_id: str, repeat: int, submission_dir: Path) -> dict:
+    if outcome.status == "completed" and outcome.bundle is not None:
+        if outcome.run_id != outcome.bundle.run_id:
+            raise ValueError("Graph run identity differs from the published bundle")
+        attempt = build_attempt_from_bundle(outcome.bundle, task_id=task_id, submission_dir=submission_dir)
+        if outcome.answer is not None:
+            extra = extract_extra_claims(outcome.answer, attempt["result"], outcome.bundle)
+            if extra:
+                attempt["extra_claims"] = extra
+    else:
+        attempt = {"result": None, "evidence": None}
+    return {
+        "task_id": task_id,
+        "repeat": repeat,
+        "run_id": outcome.run_id,
+        "heal_count": outcome.heal_count,
+        "elapsed_ms": outcome.elapsed_ms,
+        "container_triggered": outcome.container_triggered,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cost_usd": 0.0,
+        "attempts": [attempt],
+    }
+
+
+def _benchmark_inputs(benchmark_dir: Path) -> tuple[dict, dict]:
+    raw_tasks = (benchmark_dir / "tasks.json").read_bytes()
+    tasks = json.loads(raw_tasks)
+    return tasks, {
+        "version": tasks["version"],
+        "tasks_sha256": sha256(raw_tasks).hexdigest(),
+        "datasets_sha256": {
+            name: sha256((benchmark_dir / "data" / name).read_bytes()).hexdigest()
+            for name in _DATASET_NAMES
+        },
+    }
+
+
+def build_submission(runs: Sequence[dict], *, benchmark_dir: Path) -> dict:
+    _, metadata = _benchmark_inputs(benchmark_dir)
+    return {**metadata, "runs": list(runs)}
+
+
+def run_l1_benchmark(
+    *,
+    executor: SandboxExecutor,
+    store: RunStore,
+    image_id: str,
+    benchmark_dir: Path,
+    output_dir: Path,
+    inputs_root: Path,
+    published_root: Path,
+    logs_root: Path,
+    fault_task_ids: set[str] | None = None,
+) -> tuple[Path, dict[str, GraphRunOutcome]]:
+    tasks, metadata = _benchmark_inputs(benchmark_dir)
+    l1_tasks = {task["id"]: task for task in tasks["tasks"] if task["level"] == "L1"}
+    planner = L1FixturePlanner(fault_task_ids=fault_task_ids)
+    outcomes = {}
+    runs = []
+    for task_id in L1_TASK_IDS:
+        task = l1_tasks[task_id]
+        session_id = f"{task_id.lower()}_{uuid4().hex}"
+        records = []
+        started = monotonic()
+        for filename in task["datasets"]:
+            expected_hash = metadata["datasets_sha256"][filename]
+            record = ingest_csv(
+                benchmark_dir / "data" / filename, store, inputs_root,
+                session_id=session_id, dataset_id=Path(filename).stem,
+            )
+            if record.sha256 != expected_hash:
+                raise ValueError("Benchmark dataset changed during evaluation")
+            records.append(record)
+        outcome = run_m1_graph(
+            executor=executor, store=store, image_id=image_id, planner=planner,
+            session_id=session_id, question=task["question"], dataset_records=records,
+            published_root=published_root, logs_root=logs_root, inputs_root=inputs_root,
+            started_monotonic=started,
+        )
+        outcomes[task_id] = outcome
+        runs.append(build_run_entry(outcome, task_id=task_id, repeat=1, submission_dir=output_dir))
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    submission_path = output_dir / "submission.json"
+    submission = {**metadata, "runs": runs}
+    submission_path.write_text(
+        json.dumps(submission, ensure_ascii=False, allow_nan=False, indent=2) + "\n",
+        encoding="utf-8", newline="\n",
+    )
+    return submission_path, outcomes

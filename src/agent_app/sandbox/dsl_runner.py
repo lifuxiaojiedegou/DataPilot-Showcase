@@ -36,10 +36,11 @@ class DslRunOutcome:
 
 
 class DslRunnerError(RuntimeError):
-    def __init__(self, code: str, hint: str) -> None:
+    def __init__(self, code: str, hint: str, *, container_triggered: bool = False) -> None:
         super().__init__(hint)
         self.code = code
         self.hint = hint
+        self.container_triggered = container_triggered
 
 
 def _verify_snapshot_profile(
@@ -103,29 +104,35 @@ def run_dsl_plan(
             inputs[f"{record.dataset_id}.csv"] = raw
             identities.append((record.dataset, record.version))
 
-        plan_sha256 = validated.plan_sha256
+    except (PlanValidationError, IntakeError) as exc:
+        raise DslRunnerError(exc.code, str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise DslRunnerError("INFRA_ERROR", "Could not read the frozen dataset registration") from exc
+
+    plan_sha256 = validated.plan_sha256
+    ticket = {
+        "mode": "dsl_run",
+        "run_id": ctx.run_id,
+        "plan": plan.model_dump(mode="json"),
+        "plan_sha256": plan_sha256,
+        "basis_card": current.basis_card.model_dump(mode="json"),
+        "datasets": [dataset.model_dump(mode="json") for dataset, _ in identities],
+        "profiles": {key: profile.model_dump(mode="json") for key, profile in profiles.items()},
+    }
+    try:
         result = executor.run_container(
-            {
-                "mode": "dsl_run",
-                "run_id": ctx.run_id,
-                "plan": plan.model_dump(mode="json"),
-                "plan_sha256": plan_sha256,
-                "basis_card": current.basis_card.model_dump(mode="json"),
-                "datasets": [dataset.model_dump(mode="json") for dataset, _ in identities],
-                "profiles": {key: profile.model_dump(mode="json") for key, profile in profiles.items()},
-            },
+            ticket,
             image_id=image_id,
             inputs=inputs,
             session_id=session_id,
-            timeout=config.TIMEOUT_EXEC_SEC,
+            timeout=min(config.TIMEOUT_EXEC_SEC, ctx.remaining_ms / 1000),
             finalize_on_success=False,
+            run_id=ctx.run_id,
         )
-    except (PlanValidationError, IntakeError) as exc:
-        raise DslRunnerError(exc.code, str(exc)) from exc
     except SandboxInfraError as exc:
-        raise DslRunnerError(exc.code, "DSL sandbox is unavailable") from exc
+        raise DslRunnerError(exc.code, "DSL sandbox is unavailable", container_triggered=True) from exc
     except sqlite3.Error as exc:
-        raise DslRunnerError("INFRA_ERROR", "Could not read the frozen dataset registration") from exc
+        raise DslRunnerError("INFRA_ERROR", "Could not record DSL sandbox execution", container_triggered=True) from exc
 
     if result.error_code is not None or result.exit_code != 0:
         code = result.error_code or "INFRA_ERROR"
@@ -139,8 +146,10 @@ def run_dsl_plan(
                 try:
                     store.update_run_outcome(result.run_id, "FAILED", code, hint)
                 except (sqlite3.Error, ValueError) as exc:
-                    raise DslRunnerError("INFRA_ERROR", "Could not record DSL execution failure") from exc
-        raise DslRunnerError(code, hint)
+                    raise DslRunnerError(
+                        "INFRA_ERROR", "Could not record DSL execution failure", container_triggered=True,
+                    ) from exc
+        raise DslRunnerError(code, hint, container_triggered=True)
 
     return DslRunOutcome(
         result.run_id, result.image_digest, result.outputs, (monotonic() - started) * 1000,

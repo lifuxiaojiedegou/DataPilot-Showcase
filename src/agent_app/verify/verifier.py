@@ -7,7 +7,7 @@ import re
 import shutil
 import sqlite3
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -357,7 +357,9 @@ def _path_exists(path: Path) -> bool:
     return path.exists() or path.is_symlink()
 
 
-def _publish_files(root: Path, destination: Path, files: dict[str, bytes]) -> None:
+def _publish_files(
+    root: Path, destination: Path, files: dict[str, bytes], check_budget: Callable[[], None] | None,
+) -> None:
     root.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=root, prefix=".publish-") as temporary:
         stage = Path(temporary)
@@ -366,6 +368,8 @@ def _publish_files(root: Path, destination: Path, files: dict[str, bytes]) -> No
         for attempt in range(5):
             if _path_exists(destination):
                 raise VerificationError("INFRA_ERROR", "This run already has an immutable publication")
+            if check_budget is not None:
+                check_budget()
             try:
                 stage.rename(destination)
                 return
@@ -382,6 +386,7 @@ def verify_and_publish(
     dataset_records: Sequence[DatasetRecord],
     published_root: Path,
     store: RunStore,
+    check_budget: Callable[[], None] | None = None,
 ) -> VerifiedBundle:
     run_id = run_outcome.run_id
     if not _RUN_ID.fullmatch(run_id):
@@ -459,8 +464,12 @@ def verify_and_publish(
         bundle = VerifiedBundle(
             run_id, manifest, published, destination, spec.kind, scalar, table, chart, replay, hashes["replay.json"],
         )
-        _publish_files(root, destination, files)
+        if check_budget is not None:
+            check_budget()
+        _publish_files(root, destination, files, check_budget)
         created = True
+        if check_budget is not None:
+            check_budget()
         store.publish_run_artifacts(run_id, (
             (name, hashes[name], len(content), destination / name) for name, content in files.items()
         ))

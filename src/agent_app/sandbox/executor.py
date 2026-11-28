@@ -330,7 +330,12 @@ class SandboxExecutor:
         timeout: float | None = None,
         cancel: threading.Event | None = None,
         finalize_on_success: bool = True,
+        run_id: str | None = None,
     ) -> RunResult:
+        if run_id is not None and (
+            not isinstance(run_id, str) or re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", run_id) is None
+        ):
+            raise PolicyDenied("A valid run ID is required")
         if not self.admission_open:
             raise SandboxInfraError("INFRA_ERROR", "Sandbox admission is closed")
         if not self._slot.acquire(blocking=False):
@@ -340,16 +345,16 @@ class SandboxExecutor:
                 raise SandboxInfraError("INFRA_ERROR", "Sandbox admission is closed")
             return self._run(
                 ticket, image_id, inputs or {}, session_id, dataset_id, dataset_version,
-                attempt, timeout, cancel, finalize_on_success=finalize_on_success,
+                attempt, timeout, cancel, finalize_on_success=finalize_on_success, run_id=run_id,
             )
         finally:
             self._slot.release()
 
     def _run(
         self, ticket, image_id, inputs, session_id, dataset_id, dataset_version, attempt, timeout, cancel,
-        *, finalize_on_success: bool = True,
+        *, finalize_on_success: bool = True, run_id: str | None = None,
     ):
-        result = RunResult(run_id=uuid4().hex, image_digest=image_id)
+        result = RunResult(run_id=run_id or uuid4().hex, image_digest=image_id)
         mode = ticket.get("mode")
         max_timeout = config.TIMEOUT_PROFILE_SEC if mode == "profile" else config.TIMEOUT_EXEC_SEC
         if timeout is not None and timeout < 0:
@@ -361,7 +366,7 @@ class SandboxExecutor:
             if mode not in ("smoke", "profile", "dsl_run"):
                 raise PolicyDenied("Unknown ticket mode")
             if mode == "dsl_run":
-                run_id = ticket.get("run_id", f"run_{result.run_id}")
+                run_id = run_id or ticket.get("run_id", f"run_{result.run_id}")
                 if not isinstance(run_id, str) or re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", run_id) is None:
                     raise PolicyDenied("DSL ticket requires a valid run ID")
                 result.run_id = run_id

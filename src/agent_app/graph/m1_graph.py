@@ -1,0 +1,343 @@
+"""Run the offline M1 pipeline through five explicit LangGraph nodes."""
+
+import re
+import shutil
+import sqlite3
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from hashlib import sha256
+from pathlib import Path
+from time import monotonic
+from typing import Literal, TypedDict, get_args
+from uuid import uuid4
+
+from langgraph.graph import END, START, StateGraph
+from pydantic import ValidationError
+
+from agent_app import config
+from agent_app.dsl.validator import PlanErrorCode, PlanValidationError, ValidatedPlan, validate_plan
+from agent_app.planner.base import PlannerProvider
+from agent_app.planner.service import safe_plan_feedback
+from agent_app.sandbox.dsl_runner import DslRunOutcome, DslRunnerError, run_dsl_plan
+from agent_app.sandbox.executor import SandboxExecutor
+from agent_app.sandbox.profile_runner import ProfileExecutionError, project_columns_for_plan, run_profile_dataset
+from agent_app.schemas import CompletedAnswer, Context, Failure, FailureCode, PlanIn, PlanOut, ProfileOut
+from agent_app.storage.db import RunStore
+from agent_app.storage.intake import DatasetRecord, IntakeError
+from agent_app.synthesize.templates import synthesize_answer
+from agent_app.verify.verifier import VerificationError, VerifiedBundle, verify_and_publish
+
+from .trace import EventName, EventStatus, StateName, TraceWriter
+
+
+@dataclass(frozen=True)
+class GraphRunOutcome:
+    trace_id: str
+    run_id: str
+    status: Literal["completed", "failed"]
+    plan_retry_count: int
+    heal_count: int
+    dsl_run_count: int
+    container_triggered: bool
+    elapsed_ms: float
+    trace_path: Path
+    bundle: VerifiedBundle | None
+    answer: CompletedAnswer | None
+    failure: Failure | None
+
+
+class _State(TypedDict, total=False):
+    last_node: StateName
+    profiles: dict[str, ProfileOut]
+    plan_in: PlanIn
+    validated_plan: ValidatedPlan
+    plan_retry_count: int
+    pending_retry: bool
+    retry_feedback: str | None
+    retry_code: PlanErrorCode | None
+    dsl_run_count: int
+    container_triggered: bool
+    dsl_outcome: DslRunOutcome
+    bundle: VerifiedBundle | None
+    answer: CompletedAnswer
+    failure: Failure
+
+
+def _failure(state: StateName, code: str, hint: str) -> Failure:
+    if code not in get_args(FailureCode):
+        code = "INFRA_ERROR"
+    return Failure(code=code, hint=hint, digest=sha256(f"{state}:{code}:{hint}".encode("utf-8")).hexdigest())
+
+
+def _budget_failure(state: StateName) -> Failure:
+    return _failure(state, "BUDGET_EXHAUSTED", "Remaining execution time budget is exhausted")
+
+
+def run_m1_graph(
+    *,
+    executor: SandboxExecutor,
+    store: RunStore,
+    image_id: str,
+    planner: PlannerProvider,
+    session_id: str,
+    question: str,
+    dataset_records: Sequence[DatasetRecord],
+    published_root: Path,
+    logs_root: Path,
+    inputs_root: Path | None = None,
+    max_plan_retries: int = 2,
+    global_timeout_ms: int = 180_000,
+    run_id: str | None = None,
+    started_monotonic: float | None = None,
+) -> GraphRunOutcome:
+    started = monotonic() if started_monotonic is None else started_monotonic
+    started_utc = datetime.now(timezone.utc).isoformat()
+    if not 0 <= max_plan_retries <= 2:
+        raise ValueError("max_plan_retries must be between zero and two")
+    if run_id is None:
+        run_id = f"run_{uuid4().hex}"
+    trace = TraceWriter(logs_root, trace_id=f"trace_{uuid4().hex}", run_id=run_id)
+    records = tuple(dataset_records)
+
+    def remaining_ms() -> int:
+        return max(0, int(global_timeout_ms - (monotonic() - started) * 1000))
+
+    def profile(state: _State) -> _State:
+        profiles: dict[str, ProfileOut] = {}
+        updates: _State = {"profiles": profiles}
+        try:
+            budget = remaining_ms()
+            if budget == 0:
+                return {"failure": _budget_failure("PROFILE")}
+            ctx = Context(
+                run_id=run_id, datasets=[record.dataset for record in records], policy_id="m1",
+                remaining_ms=budget, plan_retry_count=state["plan_retry_count"], heal_count=0,
+            )
+            for record in records:
+                budget = remaining_ms()
+                if budget == 0:
+                    return {**updates, "failure": _budget_failure("PROFILE")}
+                result = run_profile_dataset(
+                    executor, store, image_id, session_id=session_id, dataset_id=record.dataset_id,
+                    dataset_version=record.version, inputs_root=inputs_root,
+                    timeout=min(config.TIMEOUT_PROFILE_SEC, budget / 1000),
+                )
+                profiles[record.dataset_id] = result.profile
+                updates["container_triggered"] = updates.get("container_triggered", False) or result.container_triggered
+            budget = remaining_ms()
+            if budget == 0:
+                return {**updates, "failure": _budget_failure("PROFILE")}
+            updates["plan_in"] = PlanIn(
+                ctx=ctx.model_copy(update={"remaining_ms": budget}), question=question, catalog_id="m1",
+                available_columns=project_columns_for_plan(
+                    [column for result in profiles.values() for column in result.columns], question,
+                ),
+            )
+        except (IntakeError, ProfileExecutionError) as exc:
+            if isinstance(exc, ProfileExecutionError) and exc.container_triggered:
+                updates["container_triggered"] = True
+            updates["failure"] = (
+                _budget_failure("PROFILE") if exc.code != "INFRA_ERROR" and remaining_ms() == 0
+                else _failure("PROFILE", exc.code, "Dataset profiling failed")
+            )
+        except ValidationError:
+            updates["failure"] = _failure("PROFILE", "SCHEMA_INVALID", "Profiling input failed validation")
+        except (OSError, sqlite3.Error):
+            updates["failure"] = _failure("PROFILE", "INFRA_ERROR", "Could not access the dataset registration")
+        return updates
+
+    def plan(state: _State) -> _State:
+        budget = remaining_ms()
+        if budget == 0:
+            return {"failure": _budget_failure("PLAN"), "pending_retry": False}
+        count = state["plan_retry_count"]
+        pending_retry = state.get("pending_retry", False)
+        updates: _State = {"pending_retry": False}
+        if pending_retry:
+            count += 1
+        ctx = state["plan_in"].ctx.model_copy(update={"remaining_ms": budget, "plan_retry_count": count})
+        plan_in = state["plan_in"].model_copy(update={"ctx": ctx})
+        if pending_retry:
+            if remaining_ms() == 0:
+                return {"failure": _budget_failure("PLAN"), "pending_retry": False}
+            updates["plan_retry_count"] = count
+            write_event({**state, **updates}, "PLAN", "retry", "retrying", datetime.now(timezone.utc).isoformat(), None)
+        try:
+            proposal = planner.propose_plan(plan_in, retry_feedback=state.get("retry_feedback"), retry_index=count)
+        except PlanValidationError as exc:
+            code = exc.code
+        except ValidationError:
+            code = "SCHEMA_INVALID"
+        except Exception:
+            return {**updates, "failure": _failure("PLAN", "PROVIDER_ERROR", "Planner provider failed")}
+        else:
+            try:
+                proposal = PlanOut.model_validate(proposal.model_dump() if isinstance(proposal, PlanOut) else proposal)
+                validated = validate_plan(proposal, ctx=ctx, profiles=state["profiles"])
+            except PlanValidationError as exc:
+                code = exc.code
+            except ValidationError:
+                code = "SCHEMA_INVALID"
+            else:
+                if remaining_ms() == 0:
+                    return {**updates, "failure": _budget_failure("PLAN")}
+                return {**updates, "validated_plan": validated, "retry_feedback": None, "retry_code": None}
+
+        feedback = safe_plan_feedback(code)
+        if remaining_ms() == 0 or code == "BUDGET_EXHAUSTED":
+            return {**updates, "failure": _budget_failure("PLAN")}
+        if count < max_plan_retries:
+            return {**updates, "pending_retry": True, "retry_feedback": feedback, "retry_code": code}
+        return {**updates, "failure": _failure("PLAN", code, feedback)}
+
+    def dsl_run(state: _State) -> _State:
+        budget = remaining_ms()
+        if budget == 0:
+            return {"failure": _budget_failure("DSL_RUN")}
+        ctx = state["plan_in"].ctx.model_copy(update={
+            "remaining_ms": budget, "plan_retry_count": state["plan_retry_count"],
+        })
+        updates: _State = {}
+        try:
+            updates["dsl_outcome"] = run_dsl_plan(
+                executor, store, image_id, session_id=session_id, ctx=ctx,
+                validated=state["validated_plan"], profiles=state["profiles"], inputs_root=inputs_root,
+            )
+        except DslRunnerError as exc:
+            updates["failure"] = _failure("DSL_RUN", exc.code, "DSL execution failed")
+            if not exc.container_triggered:
+                return updates
+        updates.update(dsl_run_count=state["dsl_run_count"] + 1, container_triggered=True)
+        return updates
+
+    def expire_publication(bundle: VerifiedBundle, node: StateName) -> Failure:
+        failure = _budget_failure(node)
+        try:
+            store.revoke_run_artifacts(bundle.run_id, failure.code, failure.hint)
+            shutil.rmtree(bundle.published_dir)
+        except (OSError, sqlite3.Error, ValueError):
+            return _failure(node, "INFRA_ERROR", "Could not roll back the expired publication")
+        return failure
+
+    def verify(state: _State) -> _State:
+        outcome = state["dsl_outcome"]
+        if outcome.run_id != run_id:
+            return {"failure": _failure("VERIFY", "INVARIANT_VIOLATION", "DSL run identity changed")}
+        if remaining_ms() == 0:
+            failure = _budget_failure("VERIFY")
+            try:
+                store.update_run_outcome(run_id, "FAILED", failure.code, failure.hint, expected_status="RUNNING")
+            except (sqlite3.Error, ValueError):
+                failure = _failure("VERIFY", "INFRA_ERROR", "Could not finalize the expired DSL run")
+            return {"failure": failure}
+
+        def check_budget() -> None:
+            if remaining_ms() == 0:
+                failure = _budget_failure("VERIFY")
+                raise VerificationError(failure.code, failure.hint)
+
+        try:
+            bundle = verify_and_publish(
+                outcome, validated=state["validated_plan"], dataset_records=records,
+                published_root=published_root, store=store, check_budget=check_budget,
+            )
+        except VerificationError as exc:
+            if exc.code == "BUDGET_EXHAUSTED":
+                return {"failure": _budget_failure("VERIFY")}
+            return {"failure": _failure("VERIFY", exc.code, "DSL result verification failed")}
+        if remaining_ms() == 0:
+            return {"failure": expire_publication(bundle, "VERIFY")}
+        return {"bundle": bundle}
+
+    def synthesize(state: _State) -> _State:
+        bundle = state["bundle"]
+        assert bundle is not None
+        if remaining_ms() == 0:
+            return {"failure": expire_publication(bundle, "SYNTHESIZE"), "bundle": None}
+        updates: _State
+        try:
+            updates = {"answer": synthesize_answer(bundle)}
+        except VerificationError as exc:
+            updates = {"failure": _failure("SYNTHESIZE", exc.code, "Published evidence failed verification")}
+        except (OSError, ValueError):
+            updates = {"failure": _failure("SYNTHESIZE", "INFRA_ERROR", "Could not render the verified answer")}
+        if remaining_ms() == 0:
+            return {"failure": expire_publication(bundle, "SYNTHESIZE"), "bundle": None}
+        return updates
+
+    def write_event(
+        state: _State, node: StateName, event: EventName, status: EventStatus,
+        utc: str, duration: float | None,
+    ) -> None:
+        bundle = state.get("bundle")
+        failure = state.get("failure")
+        outcome = state.get("dsl_outcome")
+        triggered = state["container_triggered"]
+        digest = outcome.image_digest if outcome else image_id if triggered else None
+        trace.write(
+            state=node, event=event, status=status, plan_retry_count=state["plan_retry_count"],
+            reason_code=failure.code if failure else state.get("retry_code") if status == "retrying" else None,
+            route="dsl" if "validated_plan" in state else None,
+            verification_level=bundle.published.verification_level if bundle else None,
+            started_at_utc=utc, duration_ms=duration, container_triggered=triggered,
+            image_digest=digest if digest and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) else None,
+        )
+
+    def traced(name: StateName, handler):
+        def node(state: _State) -> _State:
+            start = monotonic()
+            utc = datetime.now(timezone.utc).isoformat()
+            write_event(state, name, "enter", "running", utc, None)
+            updates = handler(state)
+            current = {**state, **updates}
+            retry = name == "PLAN" and bool(updates.get("pending_retry"))
+            duration = (monotonic() - start) * 1000
+            status = "failed" if current.get("failure") else "retrying" if retry else "completed"
+            write_event(current, name, "exit", status, utc, duration)
+            return {**updates, "last_node": name}
+
+        return node
+
+    def after_profile(state: _State) -> Literal["PLAN", "__end__"]:
+        return END if state.get("failure") else "PLAN"
+
+    def after_plan(state: _State) -> Literal["PLAN", "DSL_RUN", "__end__"]:
+        if state.get("failure"):
+            return END
+        return "PLAN" if state.get("pending_retry") else "DSL_RUN"
+
+    def after_dsl(state: _State) -> Literal["VERIFY", "__end__"]:
+        return END if state.get("failure") else "VERIFY"
+
+    def after_verify(state: _State) -> Literal["SYNTHESIZE", "__end__"]:
+        return END if state.get("failure") else "SYNTHESIZE"
+
+    graph = StateGraph(_State)
+    graph.add_node("PROFILE", traced("PROFILE", profile))
+    graph.add_node("PLAN", traced("PLAN", plan))
+    graph.add_node("DSL_RUN", traced("DSL_RUN", dsl_run))
+    graph.add_node("VERIFY", traced("VERIFY", verify))
+    graph.add_node("SYNTHESIZE", traced("SYNTHESIZE", synthesize))
+    graph.add_edge(START, "PROFILE")
+    graph.add_conditional_edges("PROFILE", after_profile)
+    graph.add_conditional_edges("PLAN", after_plan)
+    graph.add_conditional_edges("DSL_RUN", after_dsl)
+    graph.add_conditional_edges("VERIFY", after_verify)
+    graph.add_edge("SYNTHESIZE", END)
+
+    result = graph.compile().invoke({"plan_retry_count": 0, "dsl_run_count": 0, "container_triggered": False})
+    elapsed = (monotonic() - started) * 1000
+    if not result.get("failure") and (bundle := result.get("bundle")) and int(global_timeout_ms - elapsed) <= 0:
+        result["failure"] = expire_publication(bundle, "SYNTHESIZE")
+        result.pop("bundle")
+        result.pop("answer")
+        elapsed = (monotonic() - started) * 1000
+    status = "failed" if result.get("failure") else "completed"
+    write_event(result, result["last_node"], "terminal", status, started_utc, elapsed)
+    return GraphRunOutcome(
+        trace_id=trace.trace_id, run_id=run_id, status=status, plan_retry_count=result["plan_retry_count"],
+        heal_count=0, dsl_run_count=result["dsl_run_count"], container_triggered=result["container_triggered"],
+        elapsed_ms=elapsed, trace_path=trace.path, bundle=result.get("bundle"), answer=result.get("answer"),
+        failure=result.get("failure"),
+    )

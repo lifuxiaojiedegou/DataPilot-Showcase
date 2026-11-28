@@ -3,6 +3,7 @@
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
@@ -26,10 +27,11 @@ class ProfileRunResult:
 
 
 class ProfileExecutionError(RuntimeError):
-    def __init__(self, code: str, hint: str) -> None:
+    def __init__(self, code: str, hint: str, *, container_triggered: bool = False) -> None:
         super().__init__(hint)
         self.code = code
         self.hint = hint
+        self.container_triggered = container_triggered
 
 
 def run_profile_dataset(
@@ -40,10 +42,13 @@ def run_profile_dataset(
     session_id: str,
     dataset_id: str,
     dataset_version: int | None = None,
+    inputs_root: Path | None = None,
+    timeout: float = config.TIMEOUT_PROFILE_SEC,
 ) -> ProfileRunResult:
     started = monotonic()
     record, raw_bytes = load_authorized_dataset_bytes(
         store, session_id=session_id, dataset_id=dataset_id, version=dataset_version,
+        inputs_root=inputs_root,
     )
     cache_key = dict(
         sheet=record.sheet, parser_profile_id=record.parser_profile_id,
@@ -77,7 +82,7 @@ def run_profile_dataset(
             session_id=session_id,
             dataset_id=record.dataset_id,
             dataset_version=record.version,
-            timeout=config.TIMEOUT_PROFILE_SEC,
+            timeout=timeout,
         )
     except SandboxInfraError as exc:
         raise ProfileExecutionError(exc.code, str(exc)) from exc
@@ -85,7 +90,7 @@ def run_profile_dataset(
     def record_failure(code: str, hint: str) -> ProfileExecutionError:
         if result.run_id:
             store.update_run_outcome(result.run_id, "FAILED", code, hint)
-        return ProfileExecutionError(code, hint)
+        return ProfileExecutionError(code, hint, container_triggered=result.container_id is not None)
 
     if result.error_code is not None or result.exit_code != 0:
         code = result.error_code or "INFRA_ERROR"
@@ -102,7 +107,9 @@ def run_profile_dataset(
             or hint != result.error_hint
         ):
             raise record_failure(code, hint or "PROFILE container failed")
-        raise ProfileExecutionError(code, hint or "PROFILE container failed")
+        raise ProfileExecutionError(
+            code, hint or "PROFILE container failed", container_triggered=result.container_id is not None,
+        )
 
     output = result.outputs.get("result.json")
     if output is None:
