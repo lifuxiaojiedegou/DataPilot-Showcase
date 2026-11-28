@@ -1,5 +1,6 @@
 import json
 import runpy
+import shutil
 import struct
 import zlib
 from dataclasses import replace
@@ -216,6 +217,42 @@ def test_graph_budget_covers_intake_through_synthesis(graph_args, monkeypatch, e
         publish.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("damage", "failure_code", "failure_hint"),
+    [
+        ("missing_manifest", "INFRA_ERROR", "Could not render the verified answer"),
+        ("tampered_manifest", "INVARIANT_VIOLATION", "Published evidence failed verification"),
+        ("missing_publication", "INFRA_ERROR", "Could not render the verified answer"),
+    ],
+)
+def test_graph_revokes_publication_on_synthesize_failure(graph_args, monkeypatch, damage, failure_code, failure_hint):
+    store = graph_args["store"]
+    synthesize_answer = m1_graph.synthesize_answer
+
+    def render(bundle):
+        assert store.get_run(bundle.run_id)["status"] == "SUCCEEDED"
+        assert store.list_artifacts(bundle.run_id)
+        manifest = bundle.published_dir / "manifest.json"
+        if damage == "missing_manifest":
+            manifest.unlink()
+        elif damage == "tampered_manifest":
+            manifest.write_bytes(b"tampered")
+        else:
+            shutil.rmtree(bundle.published_dir)
+        return synthesize_answer(bundle)
+
+    monkeypatch.setattr(m1_graph, "synthesize_answer", render)
+    outcome = m1_graph.run_m1_graph(**graph_args)
+
+    assert outcome.status == "failed"
+    assert outcome.bundle is None and outcome.answer is None
+    assert outcome.failure.code == failure_code and outcome.failure.hint == failure_hint
+    run = store.get_run(outcome.run_id)
+    assert run["status"] == "FAILED" and run["error_code"] == failure_code
+    assert store.list_artifacts(outcome.run_id) == []
+    assert not (graph_args["published_root"] / outcome.run_id).exists()
+
+
 def test_graph_does_not_count_undispatched_retry(graph_args, monkeypatch):
     now = 1.0
     monkeypatch.setattr(m1_graph, "monotonic", lambda: now)
@@ -337,12 +374,57 @@ def test_l1_adapter_graded_evidence_and_artifact_integrity(local_runner, tmp_pat
     attempt, = build_run_entry(
         replace(outcome, answer=answer), task_id="L1-01", repeat=1, submission_dir=output,
     )["attempts"]
-    assert attempt["extra_claims"] == [{"claim_id": "extra", "value": "999999"}]
+    assert attempt["extra_claims"] == [
+        {"claim_id": "extra", "reason": "invalid_evidence"},
+        {"claim_id": "extra", "reason": "unbound_or_mismatched_claim", "value": f"{row_count.canonical_value}.0"},
+        {"claim_id": "extra", "reason": "unbound_or_mismatched_claim", "value": "999999"},
+    ]
     grading = grader["grade_attempt"](
         attempt, truth["answers"]["L1-01"], schemas["schemas"]["L1-01"], schemas["$defs"], outcome.run_id, output,
     )
     assert not grading["passed"] and "numeric:extra_claims" in grading["errors"]
     assert grading["bad_numeric_claims"] >= 1
+
+    task_id = "L1-06"
+    outcome = outcomes[task_id]
+    answer = outcome.answer
+    basis, first, second = answer.blocks
+    facts = {fact.metric_id: fact.canonical_value for fact in outcome.bundle.manifest.metrics}
+    first_value = facts[first.evidence[0].entry_id]
+    second_value = facts[second.evidence[0].entry_id]
+    assert first_value != second_value
+    swapped = [
+        first.model_copy(update={"text": first.text.replace(first_value, second_value)}),
+        second.model_copy(update={"text": second.text.replace(second_value, first_value)}),
+    ]
+    assert all(before.text != after.text for before, after in zip((first, second), swapped))
+    wrong_unit = [block.model_copy(update={"text": block.text.replace(" CNY", " USD")}) for block in (first, second)]
+    cases = {
+        "swap and strip evidence": [basis, *(block.model_copy(update={"evidence": []}) for block in swapped)],
+        "swap only": [basis, *swapped],
+        "alter unit": [basis, *wrong_unit],
+        "strip evidence only": [basis, first.model_copy(update={"evidence": []}), second],
+        "forge evidence only": [basis, first.model_copy(update={
+            "evidence": [first.evidence[0].model_copy(update={"entry_id": second.evidence[0].entry_id})],
+        }), second],
+        "alter basis number": [basis.model_copy(update={"text": basis.text.replace(" = 0", " = 1")}), first, second],
+        "strip basis evidence": [basis.model_copy(update={"evidence": []}), first, second],
+        "missing basis": [first, second],
+        "missing summary": [basis, second],
+        "duplicate claim": [basis, first, first, second],
+        "text without numbers": [basis, first.model_copy(update={"text": "Changed label"}), second],
+        "missing answer": None,
+    }
+    for label, blocks in cases.items():
+        mutated = answer.model_copy(update={"blocks": blocks}) if blocks is not None else None
+        attempt, = build_run_entry(
+            replace(outcome, answer=mutated), task_id=task_id, repeat=1, submission_dir=output,
+        )["attempts"]
+        grading = grader["grade_attempt"](
+            attempt, truth["answers"][task_id], schemas["schemas"][task_id], schemas["$defs"], outcome.run_id, output,
+        )
+        assert not grading["passed"] and "numeric:extra_claims" in grading["errors"], (label, grading)
+        assert grading["bad_numeric_claims"] > 0, (label, grading)
 
     for task_id, filename in (("L1-01", "manifest.json"), ("L1-02", "table.json"), ("L1-03", "chart.png")):
         bundle = outcomes[task_id].bundle

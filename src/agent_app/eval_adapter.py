@@ -13,9 +13,10 @@ from uuid import uuid4
 from agent_app.graph.m1_graph import GraphRunOutcome, run_m1_graph
 from agent_app.planner.fixtures import L1FixturePlanner
 from agent_app.sandbox.executor import SandboxExecutor
-from agent_app.schemas import CompletedAnswer, PlanOut, ResultManifest
+from agent_app.schemas import CompletedAnswer, EvidenceRef, PlanOut, ResultManifest
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import ingest_csv
+from agent_app.synthesize.templates import synthesize_answer
 from agent_app.verify.verifier import VerifiedBundle
 
 L1_TASK_IDS = tuple(f"L1-{index:02d}" for index in range(1, 7))
@@ -64,7 +65,13 @@ def numeric_result(result: dict) -> dict[str, int | float | str]:
     return values
 
 
+def _evidence_keys(evidence: Sequence[EvidenceRef]) -> set[tuple[str, str, str, str]]:
+    return {(ref.run_id, ref.artifact_id, ref.artifact_sha256, ref.entry_id) for ref in evidence}
+
+
 def extract_extra_claims(answer: CompletedAnswer, result: dict, bundle: VerifiedBundle) -> list[dict]:
+    expected = synthesize_answer(bundle)
+    expected_blocks = {block.claim_id: block for block in expected.blocks}
     grounded = {Decimal(str(value)) for value in numeric_result(result).values()}
     if result["kind"] == "scalar":
         # The prose retains the verified decimal even when JSON requires a float.
@@ -77,15 +84,38 @@ def extract_extra_claims(answer: CompletedAnswer, result: dict, bundle: Verified
     elif result["kind"] == "chart":
         grounded.add(Decimal(len(result["chart"]["points"])))
 
-    extra = []
+    # Numeric filter operands in the basis come from the verified plan and manifest.
+    basis_tokens = {match["number"] for match in _PROSE_NUMBER.finditer(expected_blocks["basis"].text)}
+    extra: list[dict[str, str]] = []
+    seen: set[str] = set()
     for block in answer.blocks:
-        if block.claim_id == "basis":
-            continue
-        for match in _PROSE_NUMBER.finditer(block.text):
-            token = match["number"]
-            if token is not None and Decimal(token.replace(",", "")) not in grounded:
-                extra.append({"claim_id": block.claim_id, "value": token})
-    return extra
+        claim_id = block.claim_id
+        if claim_id in seen:
+            extra.append({"claim_id": claim_id, "reason": "duplicate_block"})
+        seen.add(claim_id)
+
+        expected_block = expected_blocks.get(claim_id)
+        if (
+            not block.evidence or expected_block is None
+            or _evidence_keys(block.evidence) != _evidence_keys(expected_block.evidence)
+        ):
+            extra.append({"claim_id": claim_id, "reason": "invalid_evidence"})
+
+        text_mismatch = expected_block is None or block.text != expected_block.text
+        tokens = [token for match in _PROSE_NUMBER.finditer(block.text) if (token := match["number"]) is not None]
+        if text_mismatch and not tokens:
+            extra.append({"claim_id": claim_id, "reason": "text_mismatch", "text": block.text})
+        for token in tokens:
+            if text_mismatch or (
+                (claim_id != "basis" or token not in basis_tokens)
+                and Decimal(token.replace(",", "")) not in grounded
+            ):
+                extra.append({"claim_id": claim_id, "reason": "unbound_or_mismatched_claim", "value": token})
+
+    for claim_id in expected_blocks:
+        if claim_id not in seen:
+            extra.append({"claim_id": claim_id, "reason": "missing_block"})
+    return list({tuple(entry.items()): entry for entry in extra}.values())
 
 
 def _read_verified(path: Path, expected_sha256: str) -> bytes:
@@ -168,7 +198,9 @@ def build_run_entry(outcome: GraphRunOutcome, *, task_id: str, repeat: int, subm
         if outcome.run_id != outcome.bundle.run_id:
             raise ValueError("Graph run identity differs from the published bundle")
         attempt = build_attempt_from_bundle(outcome.bundle, task_id=task_id, submission_dir=submission_dir)
-        if outcome.answer is not None:
+        if outcome.answer is None:
+            attempt["extra_claims"] = [{"claim_id": "answer", "reason": "missing_answer"}]
+        else:
             extra = extract_extra_claims(outcome.answer, attempt["result"], outcome.bundle)
             if extra:
                 attempt["extra_claims"] = extra

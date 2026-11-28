@@ -5,15 +5,18 @@ import json
 import shutil
 import sqlite3
 import struct
+from unittest.mock import Mock
 import zlib
 
 import pytest
 
 from agent_app.dsl.validator import validate_plan
+from agent_app.eval_adapter import build_attempt_from_bundle, extract_extra_claims
 from agent_app.runtime_core import dsl_engine
 from agent_app.runtime_core.profile import profile_csv_path
 from agent_app.sandbox.collector import CollectedOutput, collect_outputs
 from agent_app.sandbox.dsl_runner import DslRunOutcome
+from agent_app.sandbox.executor import SandboxExecutor, SandboxInfraError
 from agent_app.schemas import CompletedAnswer, Context, PlanOut, ProfileOut
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import ingest_csv
@@ -263,6 +266,52 @@ def test_publish_rolls_back_files_and_artifact_transaction(executed, monkeypatch
     assert (row["status"], row["error_code"]) == ("FAILED", "INFRA_ERROR")
 
 
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_startup_recovers_crash_after_publication_rename(executed, monkeypatch, tmp_path, cleanup_fails):
+    class PublicationCrash(BaseException):
+        pass
+
+    outcome, options = executed("scalar")
+    store = options["store"]
+    destination = options["published_root"] / outcome.run_id
+    monkeypatch.setattr(store, "publish_run_artifacts", Mock(side_effect=PublicationCrash))
+
+    with pytest.raises(PublicationCrash):
+        verify_and_publish(outcome, **options)
+    assert (destination / "manifest.json").is_file()
+    row = store.get_run(outcome.run_id)
+    assert (row["status"], row["published_dir"]) == ("RUNNING", str(destination))
+    assert store.list_artifacts(outcome.run_id) == []
+
+    stale = destination.parent / ".publish-stale"
+    stale.mkdir()
+    sibling_file = destination.parent / ".publish-file"
+    sibling_file.touch()
+    client = Mock()
+    client.containers.list.return_value = []
+    staging_root = tmp_path / "staging"
+    lock_path = tmp_path / "sandbox.lock"
+    if cleanup_fails:
+        with SandboxExecutor(client, store, staging_root, lock_path=lock_path) as executor:
+            monkeypatch.setattr(executor, "_remove_publication", Mock(side_effect=PermissionError("blocked")))
+            with pytest.raises(SandboxInfraError, match="Startup cleanup failed: blocked"):
+                executor.startup_cleanup(run_preflight=False)
+            assert not executor.admission_open
+            row = store.get_run(outcome.run_id)
+            assert (row["status"], row["published_dir"]) == ("INTERRUPTED", str(destination))
+            assert destination.is_dir() and stale.is_dir()
+
+    with SandboxExecutor(client, store, staging_root, lock_path=lock_path) as executor:
+        executor.startup_cleanup(run_preflight=False)
+        assert executor.admission_open
+    row = store.get_run(outcome.run_id)
+    assert (row["status"], row["published_dir"]) == ("INTERRUPTED", None)
+    assert store.list_artifacts(outcome.run_id) == []
+    assert not destination.exists()
+    assert not stale.exists()
+    assert sibling_file.is_file()
+
+
 def test_rejects_outcome_from_a_different_validated_plan(executed):
     outcome, options = executed("scalar")
     original = options["validated"]
@@ -305,6 +354,8 @@ def test_empty_l1_06_sample_publishes_and_renders_unavailable_mean(executed):
     assert any("row_count 为 0" in block.text for block in answer.blocks)
     ref = answer.blocks[1].evidence[0]
     assert (ref.entry_id, ref.artifact_sha256) == (fact.metric_id, bundle.published.result_sha256)
+    attempt = build_attempt_from_bundle(bundle, task_id="L1-06", submission_dir=bundle.published_dir.parent)
+    assert extract_extra_claims(answer, attempt["result"], bundle) == []
 
 
 def test_count_value_must_match_its_sample_size(executed):

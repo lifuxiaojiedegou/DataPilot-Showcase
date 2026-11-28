@@ -464,8 +464,11 @@ def verify_and_publish(
         bundle = VerifiedBundle(
             run_id, manifest, published, destination, spec.kind, scalar, table, chart, replay, hashes["replay.json"],
         )
+        if _path_exists(destination):
+            raise VerificationError("INFRA_ERROR", "This run already has an immutable publication")
         if check_budget is not None:
             check_budget()
+        store.attach_publication(run_id, destination)
         _publish_files(root, destination, files, check_budget)
         created = True
         if check_budget is not None:

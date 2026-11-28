@@ -211,13 +211,16 @@ def run_m1_graph(
         updates.update(dsl_run_count=state["dsl_run_count"] + 1, container_triggered=True)
         return updates
 
-    def expire_publication(bundle: VerifiedBundle, node: StateName) -> Failure:
-        failure = _budget_failure(node)
+    def revoke_publication(bundle: VerifiedBundle, node: StateName, failure: Failure) -> Failure:
         try:
             store.revoke_run_artifacts(bundle.run_id, failure.code, failure.hint)
-            shutil.rmtree(bundle.published_dir)
+            try:
+                shutil.rmtree(bundle.published_dir)
+            except FileNotFoundError:
+                if bundle.published_dir.exists():
+                    raise
         except (OSError, sqlite3.Error, ValueError):
-            return _failure(node, "INFRA_ERROR", "Could not roll back the expired publication")
+            return _failure(node, "INFRA_ERROR", "Could not roll back the failed publication")
         return failure
 
     def verify(state: _State) -> _State:
@@ -247,14 +250,16 @@ def run_m1_graph(
                 return {"failure": _budget_failure("VERIFY")}
             return {"failure": _failure("VERIFY", exc.code, "DSL result verification failed")}
         if remaining_ms() == 0:
-            return {"failure": expire_publication(bundle, "VERIFY")}
+            failure = revoke_publication(bundle, "VERIFY", _budget_failure("VERIFY"))
+            return {"failure": failure, "bundle": None}
         return {"bundle": bundle}
 
     def synthesize(state: _State) -> _State:
         bundle = state["bundle"]
         assert bundle is not None
         if remaining_ms() == 0:
-            return {"failure": expire_publication(bundle, "SYNTHESIZE"), "bundle": None}
+            failure = revoke_publication(bundle, "SYNTHESIZE", _budget_failure("SYNTHESIZE"))
+            return {"failure": failure, "bundle": None}
         updates: _State
         try:
             updates = {"answer": synthesize_answer(bundle)}
@@ -263,7 +268,9 @@ def run_m1_graph(
         except (OSError, ValueError):
             updates = {"failure": _failure("SYNTHESIZE", "INFRA_ERROR", "Could not render the verified answer")}
         if remaining_ms() == 0:
-            return {"failure": expire_publication(bundle, "SYNTHESIZE"), "bundle": None}
+            updates = {"failure": _budget_failure("SYNTHESIZE")}
+        if failure := updates.get("failure"):
+            return {"failure": revoke_publication(bundle, "SYNTHESIZE", failure), "bundle": None}
         return updates
 
     def write_event(
@@ -329,9 +336,9 @@ def run_m1_graph(
     result = graph.compile().invoke({"plan_retry_count": 0, "dsl_run_count": 0, "container_triggered": False})
     elapsed = (monotonic() - started) * 1000
     if not result.get("failure") and (bundle := result.get("bundle")) and int(global_timeout_ms - elapsed) <= 0:
-        result["failure"] = expire_publication(bundle, "SYNTHESIZE")
-        result.pop("bundle")
-        result.pop("answer")
+        result["failure"] = revoke_publication(bundle, "SYNTHESIZE", _budget_failure("SYNTHESIZE"))
+        result.pop("bundle", None)
+        result.pop("answer", None)
         elapsed = (monotonic() - started) * 1000
     status = "failed" if result.get("failure") else "completed"
     write_event(result, result["last_node"], "terminal", status, started_utc, elapsed)

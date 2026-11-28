@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS runs (
     attempt INTEGER NOT NULL CHECK (attempt > 0),
     container_id TEXT,
     staging_dir TEXT,
+    published_dir TEXT,
     error_code TEXT,
     error_hint TEXT,
     created_at_utc TEXT NOT NULL,
@@ -93,6 +94,9 @@ class RunStore:
             for name, declaration in _DATASET_METADATA.items():
                 if name not in columns:
                     connection.execute(f"ALTER TABLE datasets ADD COLUMN {name} {declaration}")
+            run_columns = {row["name"] for row in connection.execute("PRAGMA table_info(runs)")}
+            if "published_dir" not in run_columns:
+                connection.execute("ALTER TABLE runs ADD COLUMN published_dir TEXT")
 
     def register_dataset(
         self,
@@ -227,6 +231,16 @@ class RunStore:
             )
             if update.rowcount != 1:
                 raise ValueError(f"Run {run_id} cannot attach a container")
+
+    def attach_publication(self, run_id: str, published_dir: str | Path) -> None:
+        with self._connect() as connection:
+            update = connection.execute(
+                """UPDATE runs SET published_dir = ?, updated_at_utc = ?
+                WHERE run_id = ? AND status = 'RUNNING'""",
+                (str(published_dir), _utc_now(), run_id),
+            )
+            if update.rowcount != 1:
+                raise ValueError(f"Run {run_id} cannot attach a publication")
 
     def finish_run(
         self,
@@ -377,6 +391,23 @@ class RunStore:
         with self._connect() as connection:
             connection.executemany(
                 """UPDATE runs SET staging_dir = NULL, updated_at_utc = ?
+                WHERE run_id = ? AND status = 'INTERRUPTED'""",
+                ((now, run_id) for run_id in run_ids),
+            )
+
+    def list_interrupted_publications(self) -> list[sqlite3.Row]:
+        with self._connect() as connection:
+            return connection.execute(
+                """SELECT run_id, published_dir FROM runs
+                WHERE status = 'INTERRUPTED' AND published_dir IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.run_id = runs.run_id)"""
+            ).fetchall()
+
+    def clear_interrupted_publications(self, run_ids: Iterable[str]) -> None:
+        now = _utc_now()
+        with self._connect() as connection:
+            connection.executemany(
+                """UPDATE runs SET published_dir = NULL, updated_at_utc = ?
                 WHERE run_id = ? AND status = 'INTERRUPTED'""",
                 ((now, run_id) for run_id in run_ids),
             )

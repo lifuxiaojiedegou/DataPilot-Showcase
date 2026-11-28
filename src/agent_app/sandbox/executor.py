@@ -55,6 +55,25 @@ def _is_reserved_windows_name(name: str) -> bool:
     return PureWindowsPath(name).is_reserved()
 
 
+def _remove_directory_tree(path: Path) -> None:
+    def retry_readonly(func, entry, exc):
+        if not isinstance(exc, PermissionError):
+            raise exc
+        info = Path(entry).lstat()
+        if is_link_or_reparse(info):
+            raise exc
+        mode = stat.S_IWRITE | stat.S_IREAD
+        if stat.S_ISDIR(info.st_mode):
+            mode |= stat.S_IEXEC
+        os.chmod(entry, mode)
+        func(entry)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=retry_readonly)
+    else:
+        shutil.rmtree(path, onerror=lambda func, entry, info: retry_readonly(func, entry, info[1]))
+
+
 def _is_wait_timeout(exc: BaseException) -> bool:
     seen: set[int] = set()
     stack: list[object] = [exc]
@@ -213,23 +232,47 @@ class SandboxExecutor:
             or path.resolve(strict=True).parent != self.staging_root
         ):
             raise ValueError(f"Unsafe staging directory: {path}")
+        _remove_directory_tree(path)
 
-        def retry_readonly(func, entry, exc):
-            if not isinstance(exc, PermissionError):
-                raise exc
-            info = Path(entry).lstat()
-            if is_link_or_reparse(info):
-                raise exc
-            mode = stat.S_IWRITE | stat.S_IREAD
-            if stat.S_ISDIR(info.st_mode):
-                mode |= stat.S_IEXEC
-            os.chmod(entry, mode)
-            func(entry)
+    def _remove_publication(self, path: Path) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", path.name):
+            raise ValueError(f"Unsafe publication directory: {path}")
+        try:
+            parent = path.parent.resolve(strict=True)
+        except FileNotFoundError:
+            return
 
-        if sys.version_info >= (3, 12):
-            shutil.rmtree(path, onexc=retry_readonly)
-        else:
-            shutil.rmtree(path, onerror=lambda func, entry, info: retry_readonly(func, entry, info[1]))
+        def remove(directory: Path, *, skip_unsafe: bool = False) -> None:
+            try:
+                metadata = directory.lstat()
+                safe = (
+                    stat.S_ISDIR(metadata.st_mode)
+                    and not is_link_or_reparse(metadata)
+                    and directory.resolve(strict=True) == parent / directory.name
+                )
+            except FileNotFoundError:
+                return
+            if safe:
+                try:
+                    _remove_directory_tree(directory)
+                except FileNotFoundError:
+                    try:
+                        directory.lstat()
+                    except FileNotFoundError:
+                        return
+                    raise
+            elif not skip_unsafe:
+                raise ValueError(f"Unsafe publication directory: {directory}")
+
+        remove(path)
+        try:
+            entries = os.scandir(parent)
+        except FileNotFoundError:
+            return
+        with entries:
+            for entry in entries:
+                if entry.name.startswith(".publish-"):
+                    remove(Path(entry.path), skip_unsafe=True)
 
     def startup_cleanup(self, *, image_id: str | None = None, run_preflight: bool = True) -> None:
         if not self._slot.acquire(blocking=False):
@@ -267,6 +310,10 @@ class SandboxExecutor:
             for row in staging:
                 self._remove_staging(Path(row["staging_dir"]))
             self.store.clear_interrupted_staging([row["run_id"] for row in staging])
+            publications = self.store.list_interrupted_publications()
+            for row in publications:
+                self._remove_publication(Path(row["published_dir"]))
+            self.store.clear_interrupted_publications([row["run_id"] for row in publications])
             if run_preflight:
                 if not image_id:
                     raise SandboxInfraError("INFRA_ERROR", "Sandbox startup preflight requires an image ID")
