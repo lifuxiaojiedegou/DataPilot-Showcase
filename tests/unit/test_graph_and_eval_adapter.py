@@ -14,14 +14,15 @@ import pytest
 from agent_app import eval_adapter
 from agent_app.dsl.validator import PlanValidationError
 from agent_app.eval_adapter import (
-    L1_TASK_IDS, build_attempt_from_bundle, build_run_entry, build_submission, extract_extra_claims,
-    numeric_result, run_l1_benchmark,
+    L1_TASK_IDS, M2_TASK_IDS, build_attempt_from_bundle, build_run_entry, build_submission,
+    extract_extra_claims, numeric_result, run_l1_benchmark, run_m2_benchmark,
 )
 from agent_app.graph import m1_graph
 from agent_app.planner.fixtures import L1FixturePlanner
 from agent_app.planner.service import plan_with_retries
 from agent_app.runtime_core import dsl_engine
 from agent_app.runtime_core.profile import profile_csv_path
+from agent_app.sandbox import dsl_runner
 from agent_app.sandbox.collector import collect_outputs
 from agent_app.sandbox.executor import RunResult, SandboxExecutor, SandboxInfraError
 from agent_app.sandbox.profile_runner import ProfileExecutionError, ProfileRunResult
@@ -147,6 +148,11 @@ def test_graph_edges_and_trace(local_runner, tmp_path, mode, retry_count, dsl_ru
         assert outcome.status == terminal["status"] == "failed"
         assert outcome.failure.code == failure_code
         assert outcome.bundle is None and outcome.answer is None
+        run = options["store"].get_run(outcome.run_id)
+        assert run["status"] == "FAILED"
+        assert run["error_code"] == failure_code and run["error_hint"] == outcome.failure.hint
+        assert run["attempt"] == 1 and run["session_id"] == "test"
+        assert run["finished_at_utc"] == run["updated_at_utc"] == run["created_at_utc"]
         entry = build_run_entry(outcome, task_id="L1-01", repeat=1, submission_dir=tmp_path)
         assert entry["attempts"] == [{"result": None, "evidence": None}]
     else:
@@ -235,6 +241,7 @@ def test_graph_and_planner_enforce_period_end_override_authorization(local_runne
 def test_graph_budget_covers_intake_through_synthesis(graph_args, monkeypatch, expired_at):
     now = 181.0 if expired_at == "intake" else 1.0
     monkeypatch.setattr(m1_graph, "monotonic", lambda: now)
+    monkeypatch.setattr(dsl_runner, "monotonic", lambda: now)
 
     def expire_after(operation):
         def call(*args, **kwargs):
@@ -268,11 +275,9 @@ def test_graph_budget_covers_intake_through_synthesis(graph_args, monkeypatch, e
     store = graph_args["store"]
     assert not store.list_artifacts(outcome.run_id)
     run = store.get_run(outcome.run_id)
+    assert run["status"] == "FAILED" and run["error_code"] == "BUDGET_EXHAUSTED"
     if expired_at == "intake":
-        assert run is None
         graph_args["planner"].propose_plan.assert_not_called()
-    else:
-        assert run["status"] == "FAILED" and run["error_code"] == "BUDGET_EXHAUSTED"
     if expired_at == "during_verify":
         publish.assert_not_called()
 
@@ -311,6 +316,36 @@ def test_graph_revokes_publication_on_synthesize_failure(graph_args, monkeypatch
     assert run["status"] == "FAILED" and run["error_code"] == failure_code
     assert store.list_artifacts(outcome.run_id) == []
     assert not (graph_args["published_root"] / outcome.run_id).exists()
+
+
+@pytest.mark.parametrize(
+    ("state", "event", "run_status"),
+    [("VERIFY", "enter", "RUNNING"), ("VERIFY", "exit", "SUCCEEDED"), ("SYNTHESIZE", "terminal", "SUCCEEDED")],
+)
+def test_graph_cleans_up_on_trace_write_error(graph_args, monkeypatch, state, event, run_status):
+    store = graph_args["store"]
+    run_id = graph_args["run_id"]
+    published_dir = graph_args["published_root"] / run_id
+    trace_write = m1_graph.TraceWriter.write
+    error = OSError("Trace write failed")
+
+    def write(self, **kwargs):
+        if (kwargs["state"], kwargs["event"]) == (state, event):
+            assert store.get_run(run_id)["status"] == run_status
+            assert (published_dir / "replay.json").is_file() == (run_status == "SUCCEEDED")
+            raise error
+        trace_write(self, **kwargs)
+
+    monkeypatch.setattr(m1_graph.TraceWriter, "write", write)
+
+    with pytest.raises(OSError) as exc:
+        m1_graph.run_m1_graph(**graph_args)
+
+    assert exc.value is error
+    run = store.get_run(run_id)
+    assert run["status"] == "FAILED" and run["error_code"] == "INFRA_ERROR"
+    assert store.list_artifacts(run_id) == []
+    assert not published_dir.exists()
 
 
 def test_graph_does_not_count_undispatched_retry(graph_args, monkeypatch):
@@ -371,6 +406,8 @@ def test_graph_preserves_profile_infra_error_after_budget_expiry(graph_args, loc
 
     assert outcome.status == "failed" and outcome.failure.code == "INFRA_ERROR"
     assert outcome.elapsed_ms == 181_000 and outcome.dsl_run_count == 0
+    run = graph_args["store"].get_run(outcome.run_id)
+    assert run["status"] == "FAILED" and run["error_code"] == outcome.failure.code
     graph_args["planner"].propose_plan.assert_not_called()
 
 
@@ -503,3 +540,66 @@ def test_numeric_result_escapes_pointers_and_matches_grader():
     assert numeric_result(result) == grader["numeric_result"](result) == {
         "/a~0~1/1": 0, "/a~0~1/2": -1.25, "/a~0~1/3": "-1.20", "/a~0~1/8/units": 3,
     }
+
+
+def test_m2_benchmark_grades_all_tasks_with_recovered_plans(local_runner, tmp_path, monkeypatch):
+    options, _, dsl_mock = local_runner
+    output = tmp_path / "eval-m2"
+    faults = {"L2-01", "L2-06"}
+    intake_batches = []
+
+    def start():
+        intake_batches.append([])
+        return m1_graph.monotonic() - 1.0
+
+    def record_intake(path, *args, **kwargs):
+        intake_batches[-1].append(path.name)
+        return ingest_csv(path, *args, **kwargs)
+
+    monkeypatch.setattr(eval_adapter, "monotonic", start)
+    monkeypatch.setattr(eval_adapter, "ingest_csv", record_intake)
+    submission_path, outcomes = run_m2_benchmark(
+        **options, benchmark_dir=BENCHMARK, output_dir=output, fault_task_ids=faults,
+    )
+
+    grader = runpy.run_path(str(BENCHMARK / "evaluate.py"))
+    tasks, schemas, truth = grader["load_benchmark"](BENCHMARK / "ground_truth.json", BENCHMARK / "data")
+    submission = json.loads(submission_path.read_text(encoding="utf-8"))
+    assert tuple(outcomes) == M2_TASK_IDS
+    assert [run["task_id"] for run in submission["runs"]] == list(M2_TASK_IDS)
+    assert intake_batches == [tasks[task_id]["datasets"] for task_id in M2_TASK_IDS]
+    assert dsl_mock.call_count == 12
+
+    attempts = {}
+    for run in submission["runs"]:
+        task_id = run["task_id"]
+        outcome = outcomes[task_id]
+        assert outcome.status == "completed", (task_id, outcome.failure)
+        assert outcome.elapsed_ms >= 1000
+        assert outcome.dsl_run_count == 1 and outcome.heal_count == 0
+        assert outcome.plan_retry_count == (task_id in faults)
+        events = [json.loads(line) for line in outcome.trace_path.read_text(encoding="utf-8").splitlines()]
+        assert [event["reason_code"] for event in events if event["event"] == "retry"] == (
+            ["COLUMN_MISMATCH"] if task_id in faults else []
+        )
+        attempt, = run["attempts"]
+        assert extract_extra_claims(outcome.answer, attempt["result"], outcome.bundle) == []
+        attempts[task_id] = attempt
+
+    assert attempts["L2-04"]["result"]["units"] == {}
+    assert any(
+        row["quarter"] is None and row["revenue_cny"] is None
+        for row in attempts["L2-06"]["result"]["rows"]
+    )
+    alignment = outcomes["L2-06"]
+    replay = json.loads((alignment.bundle.published_dir / "replay.json").read_text(encoding="utf-8"))
+    align_audit, = [entry for entry in replay["step_audit"] if entry["op"] == "align"]
+    basis = next(block.text for block in alignment.answer.blocks if block.claim_id == "basis")
+    assert f"匹配 {align_audit['matched_rows']}/{align_audit['total_left_rows']}" in basis
+    assert f"覆盖率 {align_audit['match_coverage']}" in basis
+
+    report = grader["evaluate"](submission, tasks, schemas, truth, output)
+    assert report["summary"]["pass_at_1"] == {"passed": 12, "rate": 1.0}, report["runs"]
+    numeric = report["summary"]["numeric_hallucination"]
+    assert numeric["tasks"]["bad"] == numeric["claims"]["bad"] == 0
+    assert all(run["attempts"][0]["bad_numeric_claims"] == 0 for run in report["runs"])

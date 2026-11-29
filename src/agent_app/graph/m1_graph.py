@@ -4,6 +4,7 @@ import re
 import shutil
 import sqlite3
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -100,9 +101,17 @@ def run_m1_graph(
         run_id = f"run_{uuid4().hex}"
     trace = TraceWriter(logs_root, trace_id=f"trace_{uuid4().hex}", run_id=run_id)
     records = tuple(dataset_records)
+    published_bundle: VerifiedBundle | None = None
 
     def remaining_ms() -> int:
         return max(0, int(global_timeout_ms - (monotonic() - started) * 1000))
+
+    def ensure_failed_run_recorded(failure: Failure) -> None:
+        existing = store.get_run(run_id)
+        if existing is None:
+            store.record_failed_run(run_id, session_id=session_id, error_code=failure.code, error_hint=failure.hint)
+        elif existing["status"] == "RUNNING":
+            store.update_run_outcome(run_id, "FAILED", failure.code, failure.hint, expected_status="RUNNING")
 
     def profile(state: _State) -> _State:
         profiles: dict[str, ProfileOut] = {}
@@ -208,6 +217,7 @@ def run_m1_graph(
                 executor, store, image_id, session_id=session_id, ctx=ctx,
                 validated=state["validated_plan"], profiles=state["profiles"], inputs_root=inputs_root,
                 authorized_period_end_overrides=authorized_period_end_overrides,
+                deadline_monotonic=started + global_timeout_ms / 1000,
             )
         except DslRunnerError as exc:
             updates["failure"] = _failure("DSL_RUN", exc.code, "DSL execution failed")
@@ -217,6 +227,7 @@ def run_m1_graph(
         return updates
 
     def revoke_publication(bundle: VerifiedBundle, node: StateName, failure: Failure) -> Failure:
+        nonlocal published_bundle
         try:
             store.revoke_run_artifacts(bundle.run_id, failure.code, failure.hint)
             try:
@@ -226,9 +237,11 @@ def run_m1_graph(
                     raise
         except (OSError, sqlite3.Error, ValueError):
             return _failure(node, "INFRA_ERROR", "Could not roll back the failed publication")
+        published_bundle = None
         return failure
 
     def verify(state: _State) -> _State:
+        nonlocal published_bundle
         outcome = state["dsl_outcome"]
         if outcome.run_id != run_id:
             return {"failure": _failure("VERIFY", "INVARIANT_VIOLATION", "DSL run identity changed")}
@@ -250,6 +263,7 @@ def run_m1_graph(
                 outcome, validated=state["validated_plan"], dataset_records=records,
                 published_root=published_root, store=store, check_budget=check_budget,
             )
+            published_bundle = bundle
         except VerificationError as exc:
             if exc.code == "BUDGET_EXHAUSTED":
                 return {"failure": _budget_failure("VERIFY")}
@@ -338,15 +352,26 @@ def run_m1_graph(
     graph.add_conditional_edges("VERIFY", after_verify)
     graph.add_edge("SYNTHESIZE", END)
 
-    result = graph.compile().invoke({"plan_retry_count": 0, "dsl_run_count": 0, "container_triggered": False})
-    elapsed = (monotonic() - started) * 1000
-    if not result.get("failure") and (bundle := result.get("bundle")) and int(global_timeout_ms - elapsed) <= 0:
-        result["failure"] = revoke_publication(bundle, "SYNTHESIZE", _budget_failure("SYNTHESIZE"))
-        result.pop("bundle", None)
-        result.pop("answer", None)
+    try:
+        result = graph.compile().invoke({"plan_retry_count": 0, "dsl_run_count": 0, "container_triggered": False})
         elapsed = (monotonic() - started) * 1000
-    status = "failed" if result.get("failure") else "completed"
-    write_event(result, result["last_node"], "terminal", status, started_utc, elapsed)
+        if not result.get("failure") and (bundle := result.get("bundle")) and int(global_timeout_ms - elapsed) <= 0:
+            result["failure"] = revoke_publication(bundle, "SYNTHESIZE", _budget_failure("SYNTHESIZE"))
+            result.pop("bundle", None)
+            result.pop("answer", None)
+            elapsed = (monotonic() - started) * 1000
+        status = "failed" if result.get("failure") else "completed"
+        if status == "failed":
+            ensure_failed_run_recorded(result["failure"])
+        write_event(result, result["last_node"], "terminal", status, started_utc, elapsed)
+    except BaseException:
+        with suppress(BaseException):
+            failure = _failure("VERIFY", "INFRA_ERROR", "Graph execution aborted by infrastructure failure")
+            if published_bundle is not None:
+                revoke_publication(published_bundle, "VERIFY", failure)
+            else:
+                ensure_failed_run_recorded(failure)
+        raise
     return GraphRunOutcome(
         trace_id=trace.trace_id, run_id=run_id, status=status, plan_retry_count=result["plan_retry_count"],
         heal_count=0, dsl_run_count=result["dsl_run_count"], container_triggered=result["container_triggered"],

@@ -218,6 +218,19 @@ class RunStore:
                 ),
             )
 
+    def record_failed_run(self, run_id: str, *, session_id: str, error_code: str, error_hint: str) -> None:
+        now = _utc_now()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO runs (
+                    run_id, session_id, status, attempt, error_code, error_hint,
+                    created_at_utc, updated_at_utc, finished_at_utc
+                ) VALUES (?, ?, 'FAILED', 1, ?, ?, ?, ?, ?)
+                """,
+                (run_id, session_id, error_code, error_hint, now, now, now),
+            )
+
     def attach_container(
         self, run_id: str, container_id: str, staging_dir: str | Path
     ) -> None:

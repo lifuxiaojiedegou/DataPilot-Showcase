@@ -9,11 +9,13 @@ from pathlib import Path
 import pytest
 
 from agent_app.dsl.validator import PlanValidationError, validate_plan
+from agent_app.planner.fixtures import M2FixturePlanner
 from agent_app.runtime_core import dsl_engine
 from agent_app.runtime_core.profile import profile_csv_path
 from agent_app.sandbox.collector import collect_outputs
 from agent_app.sandbox.dsl_runner import DslRunOutcome
-from agent_app.schemas import Context, PlanOut, ProfileOut
+from agent_app.sandbox.profile_runner import project_columns_for_plan
+from agent_app.schemas import Context, Dataset, PlanIn, PlanOut, ProfileOut
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import ingest_csv
 from agent_app.synthesize.templates import synthesize_answer
@@ -286,6 +288,38 @@ def test_l2_05_marks_and_publishes_the_exact_nav_spike_rows(m2_run):
                     expected.append({"asset_id": asset, "date": current, "nav": format(candidate, ".6f")})
     assert expected
     assert bundle.table_data["rows"] == expected
+
+
+@pytest.mark.parametrize(("financial_count", "max_columns"), [(12, 24), (7, 30)])
+def test_l2_06_projection_reserves_columns_for_both_datasets(financial_count, max_columns):
+    nav = ProfileOut.model_validate(profile_csv_path(NAV, dataset_id="nav_daily", profile_id="prof_nav"))
+    financials = ProfileOut.model_validate(
+        profile_csv_path(FINANCIALS, dataset_id="corp_financials", profile_id="prof_financials")
+    )
+    nav_columns = nav.columns + [
+        nav.columns[0].model_copy(update={"id": f"c{index:02d}", "label": f"noise_{index}"})
+        for index in range(8, 28)
+    ]
+    financial_columns = financials.columns[:financial_count]
+    projected = project_columns_for_plan(
+        [*nav_columns, *financial_columns], "L2-06", max_columns=max_columns,
+    )
+
+    assert len(nav_columns) == 27
+    assert projected == [*nav_columns[:24 - financial_count], *financial_columns]
+    context = Context(
+        run_id="run_m2", policy_id="m2",
+        datasets=[
+            Dataset(id=profile.dataset_id, sha256="a" * 64, sheet=None, parser_profile_id="csv_utf8_v1")
+            for profile in (nav, financials)
+        ],
+        remaining_ms=100_000, plan_retry_count=0, heal_count=0,
+    )
+    plan = M2FixturePlanner().propose_plan(PlanIn(
+        ctx=context, question="L2-06", available_columns=projected, catalog_id="m1",
+    ))
+    assert plan.steps[0].inputs == ["nav_daily"]
+    assert plan.steps[1].inputs == ["s1", "corp_financials"]
 
 
 def test_l2_06_backward_alignment_publishes_two_dataset_basis_and_nullable_groups(m2_run):

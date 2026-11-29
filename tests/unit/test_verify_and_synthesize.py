@@ -2,6 +2,7 @@ from contextlib import closing
 from dataclasses import replace
 from hashlib import sha256
 import json
+from pathlib import Path
 import shutil
 import sqlite3
 import struct
@@ -12,6 +13,7 @@ import pytest
 
 from agent_app.dsl.validator import validate_plan
 from agent_app.eval_adapter import build_attempt_from_bundle, extract_extra_claims
+from agent_app.planner.fixtures import _nav_financial_asof_plan
 from agent_app.runtime_core import dsl_engine
 from agent_app.runtime_core.profile import profile_csv_path
 from agent_app.sandbox.collector import CollectedOutput, collect_outputs
@@ -450,6 +452,34 @@ def test_rejects_invalid_fillna_audit(executed, fault):
     _replace_json(outcome, "result.json", candidate)
 
     with pytest.raises(VerificationError, match="Step audit evidence") as error:
+        verify_and_publish(outcome, **options)
+    assert error.value.code == "INVARIANT_VIOLATION"
+
+
+@pytest.mark.parametrize("fault", ["zeroed", "wrong_total", "wrong_matched"])
+def test_rejects_asof_audit_that_disagrees_with_l2_06_table(executed, fault):
+    data_dir = Path(__file__).resolve().parents[2] / "benchmark" / "data"
+    csv_inputs = {
+        "data": (data_dir / "nav_daily.csv").read_text(encoding="utf-8"),
+        "financials": (data_dir / "corp_financials.csv").read_text(encoding="utf-8"),
+    }
+
+    def use_l2_06_plan(plan):
+        plan.update(_nav_financial_asof_plan("data", "financials").model_dump(mode="json", exclude_unset=True))
+
+    outcome, options = executed("table", csv_inputs=csv_inputs, edit_plan=use_l2_06_plan)
+    table = outcome.outputs["table.json"].json_value
+    assert table["total_rows"] == 6
+    assert sum(row["matched_trading_days"] for row in table["rows"]) == 256
+    candidate = outcome.outputs["result.json"].json_value
+    audit, = candidate["step_audit"]
+    total = {"zeroed": 0, "wrong_total": 255, "wrong_matched": 256}[fault]
+    matched = audit["matched_rows"] if fault == "wrong_total" else 0
+    audit.update(total_left_rows=total, matched_rows=matched, unmatched_rows=total - matched,
+                 match_coverage=dsl_engine._match_coverage(matched, total))
+    _replace_json(outcome, "result.json", candidate)
+
+    with pytest.raises(VerificationError, match="Step audit counts disagree with the published result") as error:
         verify_and_publish(outcome, **options)
     assert error.value.code == "INVARIANT_VIOLATION"
 

@@ -134,6 +134,7 @@ _QUESTION_TOKEN = re.compile(r"[^\W_]+")
 def project_columns_for_plan(
     columns: Sequence[Column], question: str, *, max_columns: int = 24
 ) -> list[Column]:
+    limit = max(0, min(max_columns, 24))
     question = question.casefold()
     tokens = set(_QUESTION_TOKEN.findall(question))
 
@@ -145,4 +146,26 @@ def project_columns_for_plan(
             or not tokens.isdisjoint(_QUESTION_TOKEN.findall(label))
         )
 
-    return sorted(columns, key=lambda column: not mentions(column))[:max(0, min(max_columns, 24))]
+    by_dataset: dict[str, list[Column]] = {}
+    for column in columns:
+        by_dataset.setdefault(column.dataset_id, []).append(column)
+    if len(by_dataset) <= 1:
+        return sorted(columns, key=lambda column: not mentions(column))[:limit]
+
+    quotas = dict.fromkeys(by_dataset, 0)
+    active = list(by_dataset)
+    remaining = limit
+    while remaining and active:
+        share, extra = divmod(remaining, len(active))
+        for index, dataset_id in enumerate(active):
+            available = len(by_dataset[dataset_id]) - quotas[dataset_id]
+            allocated = min(available, share + (index < extra))
+            quotas[dataset_id] += allocated
+            remaining -= allocated
+        active = [dataset_id for dataset_id in active if quotas[dataset_id] < len(by_dataset[dataset_id])]
+
+    return [
+        column
+        for dataset_id, dataset_columns in by_dataset.items()
+        for column in sorted(dataset_columns, key=lambda column: not mentions(column))[:quotas[dataset_id]]
+    ]

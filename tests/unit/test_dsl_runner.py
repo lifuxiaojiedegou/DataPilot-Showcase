@@ -13,6 +13,7 @@ from agent_app.dsl.validator import validate_plan
 from agent_app import runtime_core
 from agent_app.runtime_core import dsl_engine, profile as core_profile
 from agent_app.runtime_core.profile import profile_csv_path
+from agent_app.sandbox import dsl_runner
 from agent_app.sandbox.dsl_runner import DslRunnerError, _verify_snapshot_profile, run_dsl_plan
 from agent_app.sandbox.executor import RunResult, SandboxExecutor
 from agent_app.schemas import Context, PlanOut, ProfileOut
@@ -100,6 +101,26 @@ def test_dsl_runner_checks_authorization_and_snapshot_before_container(frozen_ru
         run_dsl_plan(executor, store, IMAGE_ID, **args)
 
     assert error.value.code == expected
+    executor.run_container.assert_not_called()
+
+
+def test_dsl_runner_checks_deadline_after_snapshot_verification(frozen_run, monkeypatch):
+    store, _, _, args = frozen_run
+    executor = Mock(spec=SandboxExecutor)
+    clock = Mock(return_value=10.0)
+
+    def verify_snapshot(*snapshot_args):
+        _verify_snapshot_profile(*snapshot_args)
+        clock.return_value = 12.0
+
+    monkeypatch.setattr(dsl_runner, "monotonic", clock)
+    monkeypatch.setattr(dsl_runner, "_verify_snapshot_profile", verify_snapshot)
+
+    with pytest.raises(DslRunnerError, match="Execution budget exhausted before container start") as error:
+        run_dsl_plan(executor, store, IMAGE_ID, deadline_monotonic=11.0, **args)
+
+    assert error.value.code == "BUDGET_EXHAUSTED"
+    assert error.value.container_triggered is False
     executor.run_container.assert_not_called()
 
 

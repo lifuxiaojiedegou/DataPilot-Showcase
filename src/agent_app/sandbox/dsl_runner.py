@@ -89,8 +89,10 @@ def run_dsl_plan(
     profiles: Mapping[str, ProfileOut],
     inputs_root: Path | None = None,
     authorized_period_end_overrides: frozenset[str] = frozenset(),
+    deadline_monotonic: float | None = None,
 ) -> DslRunOutcome:
     started = monotonic()
+    deadline = started + ctx.remaining_ms / 1000 if deadline_monotonic is None else deadline_monotonic
     try:
         plan = validated.plan.model_copy(deep=True)
         current = validate_plan(
@@ -137,12 +139,15 @@ def run_dsl_plan(
         "profiles": {key: profile.model_dump(mode="json") for key, profile in profiles.items()},
     }
     try:
+        remaining_sec = deadline - monotonic()
+        if remaining_sec <= 0:
+            raise DslRunnerError("BUDGET_EXHAUSTED", "Execution budget exhausted before container start")
         result = executor.run_container(
             ticket,
             image_id=image_id,
             inputs=inputs,
             session_id=session_id,
-            timeout=min(config.TIMEOUT_EXEC_SEC, ctx.remaining_ms / 1000),
+            timeout=min(config.TIMEOUT_EXEC_SEC, remaining_sec),
             finalize_on_success=False,
             run_id=ctx.run_id,
         )

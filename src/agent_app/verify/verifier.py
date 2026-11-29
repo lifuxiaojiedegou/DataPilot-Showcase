@@ -25,7 +25,7 @@ from agent_app.runtime_core.dsl_engine import (
 from agent_app.runtime_core.tabular import MAX_ROWS, SUPPORTED_PARSER_PROFILES
 from agent_app.sandbox.collector import CollectedOutput, OutputRejected, _parse_json, _verify_png
 from agent_app.sandbox.dsl_runner import DslRunOutcome
-from agent_app.schemas import ArtifactRecord, Dataset, Kind, OutputSpec, Published, ResultField, ResultManifest
+from agent_app.schemas import ArtifactRecord, Dataset, Kind, OutputSpec, Published, ResultField, ResultManifest, Step
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import DatasetRecord
 
@@ -441,6 +441,73 @@ def _audit_step_evidence(entries: object, validated: ValidatedPlan) -> list[dict
     return entries
 
 
+def _audit_step_audit_consistency(
+    validated: ValidatedPlan, step_audit: list[dict], *, table: dict | None, scalar: dict | None,
+) -> None:
+    if table is None and scalar is None:
+        return
+    spec = validated.plan.result
+    steps = {step.id: step for step in validated.plan.steps}
+    audit_by_step = {entry["step_id"]: entry for entry in step_audit}
+
+    def _trace_row_preserving(step_id: str) -> Step | None:
+        step = steps.get(step_id)
+        while step is not None and _is_row_preserving_post_aggregate(
+            step.op, cleaning_action=step.options.cleaning.action if step.op == "clean" else None,
+        ):
+            step = steps.get(step.inputs[0])
+        return step
+
+    source = _trace_row_preserving(spec.source)
+    agg = source if source is not None and source.op == "aggregate" else None
+    align_step = _trace_row_preserving(agg.inputs[0]) if agg is not None else source
+    if (
+        align_step is None or align_step.op != "align" or align_step.options.alignment.mode != "asof_backward"
+        or align_step.id not in audit_by_step
+    ):
+        return
+
+    audit = audit_by_step[align_step.id]
+    expected_align_rows = audit["total_left_rows" if align_step.options.alignment.keep_unmatched else "matched_rows"]
+    error = VerificationError("INVARIANT_VIOLATION", "Step audit counts disagree with the published result")
+    if table is not None:
+        if agg is None:
+            if table["total_rows"] != expected_align_rows:
+                raise error
+            return
+        if table["total_rows"] > expected_align_rows:
+            raise error
+        if table["truncated"]:
+            return
+    elif agg is None or agg.options.group_by:
+        return
+
+    count_columns = {
+        item.output for item in agg.options.aggregations
+        if item.reducer == "count" and item.count_mode == "rows" and not item.filters
+    }
+    right_group_columns = {column for column in agg.options.group_by if column.startswith("right__")}
+    right_fields = [field.field for field in spec.fields if field.source_field in right_group_columns]
+    for field in spec.fields:
+        if field.source_field not in count_columns:
+            continue
+        if scalar is not None:
+            value = scalar[field.field]["value"]
+            if value is None or Decimal(value) != expected_align_rows:
+                raise error
+        else:
+            values = [row[field.field] for row in table["rows"]]
+            if any(value is None for value in values):
+                raise error
+            counts = [Decimal(value) for value in values]
+            if sum(counts) != expected_align_rows or any(
+                sum(count for count, row in zip(counts, table["rows"]) if row[right_field] is not None)
+                > audit["matched_rows"]
+                for right_field in right_fields
+            ):
+                raise error
+
+
 def _path_exists(path: Path) -> bool:
     return path.exists() or path.is_symlink()
 
@@ -498,6 +565,7 @@ def verify_and_publish(
             table = _audit_table(validated, summary, outputs["table.json"])
         else:
             chart = _audit_chart(validated, summary, outputs, run_id)
+        _audit_step_audit_consistency(validated, step_audit, table=table, scalar=scalar)
 
         files = {name: item.data for name, item in outputs.items() if name != "result.json"}
         files["manifest.json"] = _canonical_json(manifest.model_dump(mode="json"))

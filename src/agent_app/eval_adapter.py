@@ -1,4 +1,4 @@
-"""Build offline L1 evaluation submissions from verified publications."""
+"""Build offline evaluation submissions from verified publications."""
 
 import json
 import math
@@ -11,7 +11,8 @@ from time import monotonic
 from uuid import uuid4
 
 from agent_app.graph.m1_graph import GraphRunOutcome, run_m1_graph
-from agent_app.planner.fixtures import L1FixturePlanner
+from agent_app.planner.base import PlannerProvider
+from agent_app.planner.fixtures import L1FixturePlanner, M2FixturePlanner
 from agent_app.sandbox.executor import SandboxExecutor
 from agent_app.schemas import CompletedAnswer, EvidenceRef, PlanOut, ResultManifest
 from agent_app.storage.db import RunStore
@@ -20,6 +21,8 @@ from agent_app.synthesize.templates import synthesize_answer
 from agent_app.verify.verifier import VerifiedBundle
 
 L1_TASK_IDS = tuple(f"L1-{index:02d}" for index in range(1, 7))
+L2_TASK_IDS = tuple(f"L2-{index:02d}" for index in range(1, 7))
+M2_TASK_IDS = L1_TASK_IDS + L2_TASK_IDS
 _DATASET_NAMES = ("nav_daily.csv", "retail_orders.csv", "corp_financials.csv")
 _DECIMAL = re.compile(r"-?(0|[1-9][0-9]*)([.][0-9]+)?")
 _PROSE_NUMBER = re.compile(
@@ -84,7 +87,7 @@ def extract_extra_claims(answer: CompletedAnswer, result: dict, bundle: Verified
     elif result["kind"] == "chart":
         grounded.add(Decimal(len(result["chart"]["points"])))
 
-    # Numeric filter operands in the basis come from the verified plan and manifest.
+    # The expected basis includes filter operands and audited counts from the replay.
     basis_tokens = {match["number"] for match in _PROSE_NUMBER.finditer(expected_blocks["basis"].text)}
     extra: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -250,13 +253,56 @@ def run_l1_benchmark(
     logs_root: Path,
     fault_task_ids: set[str] | None = None,
 ) -> tuple[Path, dict[str, GraphRunOutcome]]:
+    return run_benchmark_suite(
+        L1_TASK_IDS, L1FixturePlanner(fault_task_ids=fault_task_ids),
+        executor=executor, store=store, image_id=image_id,
+        benchmark_dir=benchmark_dir, output_dir=output_dir, inputs_root=inputs_root,
+        published_root=published_root, logs_root=logs_root,
+    )
+
+
+def run_m2_benchmark(
+    *,
+    executor: SandboxExecutor,
+    store: RunStore,
+    image_id: str,
+    benchmark_dir: Path,
+    output_dir: Path,
+    inputs_root: Path,
+    published_root: Path,
+    logs_root: Path,
+    fault_task_ids: set[str] | None = None,
+) -> tuple[Path, dict[str, GraphRunOutcome]]:
+    return run_benchmark_suite(
+        M2_TASK_IDS, M2FixturePlanner(fault_task_ids=fault_task_ids),
+        executor=executor, store=store, image_id=image_id,
+        benchmark_dir=benchmark_dir, output_dir=output_dir, inputs_root=inputs_root,
+        published_root=published_root, logs_root=logs_root,
+    )
+
+
+def run_benchmark_suite(
+    task_ids: Sequence[str],
+    planner: PlannerProvider,
+    *,
+    executor: SandboxExecutor,
+    store: RunStore,
+    image_id: str,
+    benchmark_dir: Path,
+    output_dir: Path,
+    inputs_root: Path,
+    published_root: Path,
+    logs_root: Path,
+) -> tuple[Path, dict[str, GraphRunOutcome]]:
     tasks, metadata = _benchmark_inputs(benchmark_dir)
-    l1_tasks = {task["id"]: task for task in tasks["tasks"] if task["level"] == "L1"}
-    planner = L1FixturePlanner(fault_task_ids=fault_task_ids)
+    suite_tasks = {
+        task["id"]: task for task in tasks["tasks"]
+        if task["id"] in task_ids and task["level"] == task["id"].partition("-")[0]
+    }
     outcomes = {}
     runs = []
-    for task_id in L1_TASK_IDS:
-        task = l1_tasks[task_id]
+    for task_id in task_ids:
+        task = suite_tasks[task_id]
         session_id = f"{task_id.lower()}_{uuid4().hex}"
         records = []
         started = monotonic()

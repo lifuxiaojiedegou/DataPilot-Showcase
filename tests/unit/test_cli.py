@@ -3,7 +3,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
@@ -204,3 +204,158 @@ def test_eval_l1_default_benchmark_dir_is_repo_anchored(tmp_path, monkeypatch):
 
     assert cli.main() == 0
     assert evaluate.call_args.args[1] == expected
+
+
+@pytest.mark.parametrize("extras", [(), ("corp_financials.csv",)])
+def test_run_cli_selects_m2_planner_and_ingests_each_dataset(
+    extras, tmp_path, monkeypatch, sandbox_cli, capsys,
+):
+    paths = [tmp_path / "nav_daily.csv", *(tmp_path / name for name in extras)]
+    records = [object() for path in paths]
+    ingest = Mock(side_effect=records)
+    graph = Mock(return_value=SimpleNamespace(
+        status="completed", run_id="run_cli", plan_retry_count=0, heal_count=0, dsl_run_count=1,
+        trace_path=tmp_path / "trace.jsonl", bundle=None, answer=None, failure=None,
+    ))
+    monkeypatch.setattr(cli, "ingest_csv", ingest)
+    monkeypatch.setattr(cli, "run_m1_graph", graph)
+    monkeypatch.setattr(cli, "monotonic", lambda: 123.0)
+    monkeypatch.setattr(sys, "argv", [
+        "agent_app", "run", str(paths[0]), "--question", "L2-06" if extras else "L2-04",
+        *(flag for path in paths[1:] for flag in ("--extra-dataset", str(path))),
+    ])
+
+    assert cli.main() == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "completed"
+    graph.assert_called_once()
+    args = graph.call_args.kwargs
+    assert args["dataset_records"] == records
+    assert isinstance(args["planner"], cli.M2FixturePlanner)
+    assert args["started_monotonic"] == 123.0
+    assert ingest.call_args_list == [
+        call(path, args["store"], tmp_path / "inputs", session_id="local") for path in paths
+    ]
+
+
+def test_run_cli_rejects_more_than_two_datasets(monkeypatch, sandbox_cli, capsys):
+    monkeypatch.setattr(sys, "argv", [
+        "agent_app", "run", "nav_daily.csv", "--question", "L2-06",
+        "--extra-dataset", "corp_financials.csv", "--extra-dataset", "retail_orders.csv",
+    ])
+
+    assert cli.main() == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "failed"
+    assert result["failure"]["code"] == "INPUT_INVALID"
+    cli.docker_client.assert_not_called()
+
+
+def test_run_cli_passes_extra_dataset_options(tmp_path, monkeypatch, sandbox_cli):
+    source = tmp_path / "nav_daily.csv"
+    extra = tmp_path / "corp_financials.xlsx"
+    intake = Mock()
+    graph = Mock(return_value=SimpleNamespace(
+        status="completed", run_id="run_cli", plan_retry_count=0, heal_count=0, dsl_run_count=1,
+        trace_path=tmp_path / "trace.jsonl", bundle=None, answer=None, failure=None,
+    ))
+    monkeypatch.setattr(cli, "_intake_dataset", intake)
+    monkeypatch.setattr(cli, "run_m1_graph", graph)
+    monkeypatch.setattr(sys, "argv", [
+        "agent_app", "run", str(source), "--question", "L2-06", "--extra-dataset", str(extra),
+        "--extra-sheet", "Financials", "--extra-parser-profile", "xlsx_ooxml_v1",
+    ])
+
+    assert cli.main() == 0
+    store = graph.call_args.kwargs["store"]
+    assert intake.call_args_list == [
+        call(source, store, tmp_path / "inputs", session_id="local", sheet=None, parser_profile_id=None),
+        call(extra, store, tmp_path / "inputs", session_id="local",
+             sheet="Financials", parser_profile_id="xlsx_ooxml_v1"),
+    ]
+
+
+@pytest.mark.parametrize("flag", ["--extra-sheet", "--extra-parser-profile"])
+def test_run_cli_rejects_extra_options_without_dataset(flag, monkeypatch, sandbox_cli, capsys):
+    monkeypatch.setattr(sys, "argv", [
+        "agent_app", "run", "nav_daily.csv", "--question", "L2-06", flag, "option",
+    ])
+
+    assert cli.main() == 1
+    failure = json.loads(capsys.readouterr().out)["failure"]
+    assert (failure["code"], failure["hint"]) == (
+        "INPUT_INVALID", "Extra dataset options require --extra-dataset",
+    )
+    cli.docker_client.assert_not_called()
+
+
+@pytest.mark.parametrize("expire_after", [1, 2])
+def test_run_cli_stops_when_intake_exhausts_budget(expire_after, monkeypatch, sandbox_cli, capsys):
+    paths = [Path("nav_daily.csv"), Path("corp_financials.csv")]
+    intake = Mock()
+    graph = Mock()
+    monkeypatch.setattr(cli, "_intake_dataset", intake)
+    monkeypatch.setattr(cli, "run_m1_graph", graph)
+    monkeypatch.setattr(cli, "monotonic", Mock(side_effect=[0.0] * expire_after + [180.0]))
+    monkeypatch.setattr(sys, "argv", [
+        "agent_app", "run", str(paths[0]), "--question", "L2-06", "--extra-dataset", str(paths[1]),
+    ])
+
+    assert cli.main() == 1
+    assert json.loads(capsys.readouterr().out)["failure"]["code"] == "BUDGET_EXHAUSTED"
+    assert [entry.args[0] for entry in intake.call_args_list] == paths[:expire_after]
+    graph.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "passed, total, task_bad, claim_bad, exit_code",
+    [(12, 12, 0, 0, 0), (11, 12, 0, 0, 1), (0, 12, 0, 0, 1),
+     (6, 6, 0, 0, 1), (12, 12, 1, 0, 1), (12, 12, 0, 1, 1)],
+)
+def test_eval_m2_cli_requires_all_twelve_and_zero_hallucinations(
+    passed, total, task_bad, claim_bad, exit_code, tmp_path, monkeypatch, sandbox_cli, capsys,
+):
+    output_dir = tmp_path / "eval-m2"
+    output_dir.mkdir()
+    submission_path = output_dir / "submission.json"
+    report_path = output_dir / "report.json"
+    outcomes = {
+        task_id: SimpleNamespace(plan_retry_count=int(task_id == "L2-06"), heal_count=0, dsl_run_count=1)
+        for task_id in cli.M2_TASK_IDS
+    }
+    benchmark = Mock(return_value=(submission_path, outcomes))
+
+    def grade(args, *, check):
+        assert args == [
+            sys.executable, str(cli.DEFAULT_BENCHMARK_DIR / "evaluate.py"),
+            str(submission_path), "--output", str(report_path),
+        ]
+        assert check is True
+        cli.SandboxExecutor.return_value.__exit__.assert_not_called()
+        report_path.write_text(json.dumps({"summary": {
+            "n": total,
+            "pass_at_1": {"passed": passed, "rate": passed / total},
+            "numeric_hallucination": {
+                "tasks": {"bad": task_bad, "total": total, "rate": task_bad / total},
+                "claims": {"bad": claim_bad, "total": 24, "rate": claim_bad / 24},
+            },
+        }}), encoding="utf-8")
+
+    grader = Mock(side_effect=grade)
+    monkeypatch.setattr(cli, "run_m2_benchmark", benchmark)
+    monkeypatch.setattr(cli.subprocess, "run", grader)
+    monkeypatch.setattr(sys, "argv", ["agent_app", "eval-m2", "--inject-plan-retry", "L2-06"])
+
+    assert cli.main() == exit_code
+    assert json.loads(capsys.readouterr().out) == {
+        "passed": passed, "total": total, "pass_at_1": passed / total,
+        "task_hallucination_rate": task_bad / total, "claim_hallucination_rate": claim_bad / 24,
+        "submission_path": str(submission_path), "report_path": str(report_path),
+        "tasks": {task_id: vars(outcome) for task_id, outcome in outcomes.items()},
+    }
+    sandbox_cli.startup_cleanup.assert_called_once_with(image_id="sha256:trusted")
+    benchmark.assert_called_once_with(
+        executor=sandbox_cli, store=benchmark.call_args.kwargs["store"], image_id="sha256:trusted",
+        benchmark_dir=cli.DEFAULT_BENCHMARK_DIR, output_dir=output_dir, inputs_root=tmp_path / "inputs",
+        published_root=tmp_path / "published", logs_root=tmp_path / "logs", fault_task_ids={"L2-06"},
+    )
+    grader.assert_called_once()

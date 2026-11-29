@@ -4,6 +4,7 @@ import argparse
 import json
 import subprocess
 import sys
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
@@ -11,9 +12,9 @@ from time import monotonic
 from uuid import uuid4
 
 from agent_app import config
-from agent_app.eval_adapter import L1_TASK_IDS, run_l1_benchmark
-from agent_app.graph.m1_graph import run_m1_graph
-from agent_app.planner.fixtures import L1FixturePlanner
+from agent_app.eval_adapter import L1_TASK_IDS, M2_TASK_IDS, run_l1_benchmark, run_m2_benchmark
+from agent_app.graph.m1_graph import GraphRunOutcome, run_m1_graph
+from agent_app.planner.fixtures import L1FixturePlanner, M2FixturePlanner
 from agent_app.sandbox.executor import SandboxExecutor, SandboxInfraError
 from agent_app.sandbox.profile_runner import ProfileExecutionError, run_profile_dataset
 from agent_app.sandbox.smoke import SMOKE_GATES, docker_client, resolve_trusted_image
@@ -21,6 +22,7 @@ from agent_app.storage.db import RunStore
 from agent_app.storage.intake import DatasetRecord, IntakeError, ingest_csv, ingest_dataset
 
 DEFAULT_BENCHMARK_DIR = Path(__file__).resolve().parents[2] / "benchmark"
+GLOBAL_TIMEOUT_MS = 180_000
 
 
 def smoke() -> int:
@@ -107,11 +109,22 @@ def run(
     inject_plan_retry: bool,
     sheet: str | None = None,
     parser_profile_id: str | None = None,
+    extra_datasets: Sequence[Path] = (),
+    extra_sheet: str | None = None,
+    extra_parser_profile_id: str | None = None,
 ) -> int:
     root = config.RUNTIME_ROOT
     store = RunStore(root / "db.sqlite")
     run_id = None
     try:
+        if len(extra_datasets) > 1:
+            raise IntakeError("INPUT_INVALID", "A run accepts at most two datasets")
+        if not extra_datasets and (extra_sheet is not None or extra_parser_profile_id is not None):
+            raise IntakeError("INPUT_INVALID", "Extra dataset options require --extra-dataset")
+        if extra_datasets or M2FixturePlanner.matches_l2_question(question):
+            planner = M2FixturePlanner(fault_task_ids=set(M2_TASK_IDS) if inject_plan_retry else None)
+        else:
+            planner = L1FixturePlanner(fault_task_ids=set(L1_TASK_IDS) if inject_plan_retry else None)
         with closing(docker_client()) as client:
             image = resolve_trusted_image(client)
             with SandboxExecutor(client, store, root / "staging") as executor:
@@ -121,11 +134,20 @@ def run(
                     csv_path, store, root / "inputs", session_id=session_id,
                     sheet=sheet, parser_profile_id=parser_profile_id,
                 )
+                if (monotonic() - started) * 1000 >= GLOBAL_TIMEOUT_MS:
+                    raise IntakeError("BUDGET_EXHAUSTED", "Execution budget exhausted during dataset intake")
+                records = [record]
+                for path in extra_datasets:
+                    records.append(_intake_dataset(
+                        path, store, root / "inputs", session_id=session_id,
+                        sheet=extra_sheet, parser_profile_id=extra_parser_profile_id,
+                    ))
+                if (monotonic() - started) * 1000 >= GLOBAL_TIMEOUT_MS:
+                    raise IntakeError("BUDGET_EXHAUSTED", "Execution budget exhausted during dataset intake")
                 run_id = f"run_{uuid4().hex}"
                 outcome = run_m1_graph(
-                    executor=executor, store=store, image_id=image.id,
-                    planner=L1FixturePlanner(fault_task_ids=set(L1_TASK_IDS) if inject_plan_retry else None),
-                    session_id=session_id, question=question, dataset_records=[record],
+                    executor=executor, store=store, image_id=image.id, planner=planner,
+                    session_id=session_id, question=question, dataset_records=records,
                     inputs_root=root / "inputs", published_root=root / "published", logs_root=root / "logs",
                     run_id=run_id, started_monotonic=started,
                 )
@@ -164,6 +186,28 @@ def run(
 
 
 def eval_l1(output_dir: Path, benchmark_dir: Path, *, inject_plan_retry: str | None) -> int:
+    return _eval_benchmark(
+        output_dir, benchmark_dir, inject_plan_retry=inject_plan_retry,
+        command="eval-l1", run_benchmark=run_l1_benchmark,
+    )
+
+
+def eval_m2(output_dir: Path, benchmark_dir: Path, *, inject_plan_retry: str | None) -> int:
+    return _eval_benchmark(
+        output_dir, benchmark_dir, inject_plan_retry=inject_plan_retry,
+        command="eval-m2", run_benchmark=run_m2_benchmark, expected_total=len(M2_TASK_IDS),
+    )
+
+
+def _eval_benchmark(
+    output_dir: Path,
+    benchmark_dir: Path,
+    *,
+    inject_plan_retry: str | None,
+    command: str,
+    run_benchmark: Callable[..., tuple[Path, dict[str, GraphRunOutcome]]],
+    expected_total: int | None = None,
+) -> int:
     root = config.RUNTIME_ROOT
     store = RunStore(root / "db.sqlite")
     report_path = output_dir / "report.json"
@@ -172,7 +216,7 @@ def eval_l1(output_dir: Path, benchmark_dir: Path, *, inject_plan_retry: str | N
             image = resolve_trusted_image(client)
             with SandboxExecutor(client, store, root / "staging") as executor:
                 executor.startup_cleanup(image_id=image.id)
-                submission_path, outcomes = run_l1_benchmark(
+                submission_path, outcomes = run_benchmark(
                     executor=executor, store=store, image_id=image.id, benchmark_dir=benchmark_dir,
                     output_dir=output_dir, inputs_root=root / "inputs", published_root=root / "published",
                     logs_root=root / "logs", fault_task_ids={inject_plan_retry} if inject_plan_retry else None,
@@ -203,11 +247,12 @@ def eval_l1(output_dir: Path, benchmark_dir: Path, *, inject_plan_retry: str | N
             },
         }, ensure_ascii=False, allow_nan=False))
         return int(not (
-            total > 0 and passed == total and numeric["tasks"]["bad"] == 0
+            total > 0 and (expected_total is None or total == expected_total)
+            and passed == total and numeric["tasks"]["bad"] == 0
             and (claims["bad"] == 0 or (claims["total"] == 0 and claims["bad"] is None))
         ))
     except Exception as exc:
-        print(f"FAIL eval-l1 | {exc}", file=sys.stderr)
+        print(f"FAIL {command} | {exc}", file=sys.stderr)
         return 1
 
 
@@ -228,10 +273,14 @@ def main() -> int:
         dataset_parser.add_argument("--parser-profile")
     run_parser.add_argument("--question", required=True)
     run_parser.add_argument("--inject-plan-retry", action="store_true")
-    eval_parser = commands.add_parser("eval-l1")
-    eval_parser.add_argument("--output-dir", type=Path, default=config.RUNTIME_ROOT / "eval-l1")
-    eval_parser.add_argument("--inject-plan-retry", choices=L1_TASK_IDS)
-    eval_parser.add_argument("--benchmark-dir", type=Path, default=DEFAULT_BENCHMARK_DIR)
+    run_parser.add_argument("--extra-dataset", type=Path, action="append", default=[])
+    run_parser.add_argument("--extra-sheet")
+    run_parser.add_argument("--extra-parser-profile")
+    for command, task_ids in (("eval-l1", L1_TASK_IDS), ("eval-m2", M2_TASK_IDS)):
+        eval_parser = commands.add_parser(command)
+        eval_parser.add_argument("--output-dir", type=Path, default=config.RUNTIME_ROOT / command)
+        eval_parser.add_argument("--inject-plan-retry", choices=task_ids)
+        eval_parser.add_argument("--benchmark-dir", type=Path, default=DEFAULT_BENCHMARK_DIR)
     args = parser.parse_args()
     if args.command == "smoke":
         return smoke()
@@ -240,8 +289,11 @@ def main() -> int:
     if args.command == "run":
         return run(
             args.csv_path, args.question, args.session_id, inject_plan_retry=args.inject_plan_retry,
-            sheet=args.sheet, parser_profile_id=args.parser_profile,
+            sheet=args.sheet, parser_profile_id=args.parser_profile, extra_datasets=args.extra_dataset,
+            extra_sheet=args.extra_sheet, extra_parser_profile_id=args.extra_parser_profile,
         )
+    if args.command == "eval-m2":
+        return eval_m2(args.output_dir, args.benchmark_dir, inject_plan_retry=args.inject_plan_retry)
     return eval_l1(args.output_dir, args.benchmark_dir, inject_plan_retry=args.inject_plan_retry)
 
 
