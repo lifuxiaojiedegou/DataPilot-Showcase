@@ -21,19 +21,20 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import ValidationError
 
-from agent_app.config import INPUT_MAX_BYTES
+from agent_app.config import INPUT_MAX_BYTES, TIMEOUT_PROFILE_SEC
 from agent_app.dsl.validator import ValidatedPlan, ValidatedPythonIntent
 from agent_app.runtime_core.dsl_engine import (
     DSL_ENGINE_VERSION, _is_row_preserving_post_aggregate, _match_coverage,
     reachable_source_ids, timestamp_sort_key,
 )
 from agent_app.runtime_core.metrics import METRIC_REGISTRY
-from agent_app.runtime_core.profile import _HEADER_CONTROLS
 from agent_app.runtime_core.tabular import (
-    MAX_ROWS, SUPPORTED_PARSER_PROFILES, TabularInputError, TabularLimitError, iter_tabular_rows,
+    MAX_ROWS, SUPPORTED_PARSER_PROFILES, XLSX_PARSER_PROFILES, TabularInputError, TabularLimitError,
+    iter_tabular_rows, result_key, source_column, source_key, source_value,
 )
 from agent_app.sandbox.collector import CollectedOutput, OutputRejected, _parse_json, _verify_png
 from agent_app.sandbox.dsl_runner import DslRunOutcome
+from agent_app.sandbox.executor import SandboxInfraError
 from agent_app.schemas import (
     ArtifactRecord, BoundaryPair, Dataset, Kind, MetricFact, OutputSpec, Published, ResultField,
     ResultManifest, Step,
@@ -42,6 +43,7 @@ from agent_app.storage.db import RunStore
 from agent_app.storage.intake import DatasetRecord, IntakeError, load_authorized_dataset_bytes
 
 if TYPE_CHECKING:
+    from agent_app.sandbox.executor import SandboxExecutor
     from agent_app.sandbox.python_runner import PythonRunOutcome
 
 _RUN_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
@@ -124,7 +126,11 @@ def _valid_python_cell(value: object, field: ResultField) -> bool:
     if value is None:
         return field.nullable
     if field.type == "array":
-        return isinstance(value, list)
+        return isinstance(value, list) and all(
+            item is None or type(item) in {bool, int, str}
+            or (type(item) is float and math.isfinite(item))
+            for item in value
+        )
     if field.type == "number" and type(value) is int:
         return True
     return _valid_cell(value, field)
@@ -1097,19 +1103,24 @@ def _audit_python_scalar(
     return scalar, facts
 
 
-def _source_column(header: list[str], name: str) -> int | None:
-    for index in range(len(header)):
-        if name == f"c{index + 1:02d}":
-            return index
-    labels = [_HEADER_CONTROLS.sub(" ", label).strip()[:128].casefold() for label in header]
-    matches = [index for index, label in enumerate(labels) if name == label]
-    return matches[0] if len(matches) == 1 else None
-
-
-def _source_value(cells: list, index: int) -> str | None:
-    if index >= len(cells) or cells[index].issue is not None:
-        return None
-    return cells[index].text
+def _frozen_audit_bytes(
+    record: DatasetRecord, *, dataset_bytes: Mapping[str, bytes] | None, inputs_root: Path | None,
+    store: RunStore, session_id: str,
+) -> bytes:
+    raw = None if dataset_bytes is None else dataset_bytes.get(record.dataset_id)
+    if raw is None:
+        try:
+            authorized, raw = load_authorized_dataset_bytes(
+                store, session_id=session_id, dataset_id=record.dataset_id,
+                version=record.version, inputs_root=inputs_root,
+            )
+        except IntakeError as exc:
+            raise VerificationError(exc.code, "Could not read the authorized audit dataset") from exc
+        if authorized != record:
+            raise VerificationError("INFRA_ERROR", "The audit dataset registration changed")
+    if len(raw) != record.byte_size or _sha256(raw) != record.sha256:
+        raise VerificationError("INFRA_ERROR", "The audit dataset does not match its frozen hash")
+    return raw
 
 
 @contextmanager
@@ -1117,17 +1128,12 @@ def _open_audit_source(
     record: DatasetRecord, *, dataset_bytes: Mapping[str, bytes] | None, inputs_root: Path | None,
     store: RunStore, session_id: str,
 ) -> Iterator[Iterator[list]]:
+    if record.parser_profile_id in XLSX_PARSER_PROFILES:
+        raise VerificationError("POLICY_DENIED", "Excel source auditing must run inside the sandbox")
     try:
-        raw = None if dataset_bytes is None else dataset_bytes.get(record.dataset_id)
-        if raw is None:
-            authorized, raw = load_authorized_dataset_bytes(
-                store, session_id=session_id, dataset_id=record.dataset_id,
-                version=record.version, inputs_root=inputs_root,
-            )
-            if authorized != record:
-                raise VerificationError("INFRA_ERROR", "The audit dataset registration changed")
-        if len(raw) != record.byte_size or _sha256(raw) != record.sha256:
-            raise VerificationError("INFRA_ERROR", "The audit dataset does not match its frozen hash")
+        raw = _frozen_audit_bytes(
+            record, dataset_bytes=dataset_bytes, inputs_root=inputs_root, store=store, session_id=session_id,
+        )
         if csv.field_size_limit() < INPUT_MAX_BYTES:
             csv.field_size_limit(INPUT_MAX_BYTES)
         with TemporaryDirectory(prefix="python-audit-") as directory:
@@ -1137,54 +1143,82 @@ def _open_audit_source(
                 path, parser_profile_id=record.parser_profile_id, sheet=record.sheet,
             )) as rows:
                 yield rows
-    except IntakeError as exc:
-        raise VerificationError(exc.code, "Could not read the authorized audit dataset") from exc
     except TabularInputError as exc:
         raise VerificationError("INPUT_INVALID", "Could not parse the frozen audit dataset") from exc
     except TabularLimitError as exc:
         raise VerificationError("RESOURCE_LIMIT", "The audit dataset exceeds parser limits") from exc
 
 
-def _key_token(value: object, field: ResultField) -> object:
-    if value is not None and field.type in _NUMERIC_FIELD_TYPES:
-        return Decimal(str(value))
-    return _comparable(value, field)
-
-
-def _source_key(value: str | None, field: ResultField) -> object:
-    if value is None or not value.strip():
-        return None
-    if field.type == "string":
-        return value
-    if field.type in _NUMERIC_FIELD_TYPES:
-        parsed = Decimal(value)
-        if not parsed.is_finite() or (field.type == "integer" and parsed != parsed.to_integral_value()):
-            raise ValueError("Invalid numeric source key")
-        return parsed
-    if field.type == "boolean" and value.strip().casefold() in {"true", "false"}:
-        return value.strip().casefold() == "true"
-    if field.type == "array":
-        parsed = json.loads(value)
-        if isinstance(parsed, list):
-            return _canonical_json(parsed)
-    raise ValueError("Invalid source key")
+def _run_xlsx_audit(
+    executor: SandboxExecutor, image_id: str, record: DatasetRecord, raw: bytes,
+    session_id: str, deadline_monotonic: float | None, request: dict, target_count: int,
+) -> list[int]:
+    timeout = TIMEOUT_PROFILE_SEC
+    if deadline_monotonic is not None:
+        remaining = deadline_monotonic - time.monotonic()
+        if remaining <= 0:
+            raise VerificationError("BUDGET_EXHAUSTED", "Run budget exhausted during Excel source auditing")
+        timeout = min(timeout, remaining)
+    try:
+        result = executor.run_container(
+            {"mode": "audit_source", "parser_profile_id": record.parser_profile_id,
+             "sheet": record.sheet, **request},
+            image_id=image_id, inputs={"dataset.xlsx": raw}, session_id=session_id,
+            dataset_id=record.dataset_id, dataset_version=record.version,
+            timeout=timeout, finalize_on_success=True,
+        )
+    except SandboxInfraError as exc:
+        raise VerificationError(exc.code, "Excel source audit sandbox failed") from exc
+    if result.error_code is not None or result.exit_code != 0:
+        code = result.error_code or "EXEC_ERROR"
+        if code == "EXEC_ERROR":
+            code = {3: "RESOURCE_LIMIT", 4: "INPUT_INVALID"}.get(result.exit_code, "INFRA_ERROR")
+        raise VerificationError(code, "Excel source audit sandbox failed")
+    output = result.outputs.get("result.json")
+    value = output.json_value if output is not None else None
+    matches = value.get("matched_indices") if isinstance(value, dict) else None
+    if (
+        not isinstance(matches, list)
+        or value.keys() - {"matched_indices", "header_matched"}
+        or ("header_matched" in value and type(value["header_matched"]) is not bool)
+        or (value.get("header_matched") is False and matches)
+        or any(type(index) is not int or not 0 <= index < target_count for index in matches)
+    ):
+        raise VerificationError("INFRA_ERROR", "Excel source audit returned invalid match evidence")
+    return matches
 
 
 def _audit_source_keys(
     spec: OutputSpec, table: dict | None, records: Sequence[DatasetRecord],
-    open_source: Callable, check_budget: Callable[[], None] | None,
+    open_source: Callable, audit_xlsx_source: Callable, check_budget: Callable[[], None] | None,
 ) -> None:
     if table is None:
         raise VerificationError("INVARIANT_VIOLATION", "row_keys_in_source requires a table")
     fields = {field.field: field for field in spec.fields}
     keys = [fields[name] for name in spec.key_columns]
-    remaining = {tuple(_key_token(row[field.field], field) for field in keys) for row in table["rows"]}
+    remaining = {
+        tuple(result_key(row[field.field], field.type) for field in keys): row
+        for row in table["rows"]
+    }
     for record in records:
         if not remaining:
             break
+        if record.parser_profile_id in XLSX_PARSER_PROFILES:
+            targets = list(remaining)
+            matches = audit_xlsx_source(record, {
+                "action": "row_keys",
+                "key_specs": [{"source_field": field.source_field, "type": field.type} for field in keys],
+                "targets": [
+                    _canonical_json([remaining[key][field.field] for field in keys]).decode("utf-8")
+                    for key in targets
+                ],
+            }, len(targets))
+            for index in matches:
+                remaining.pop(targets[index], None)
+            continue
         with open_source(record) as source:
             header = next(source)
-            indices = [_source_column(header, field.source_field) for field in keys]
+            indices = [source_column(header, field.source_field) for field in keys]
             if None in indices:
                 continue
             for index, cells in enumerate(source):
@@ -1192,12 +1226,12 @@ def _audit_source_keys(
                     check_budget()
                 try:
                     key = tuple(
-                        _source_key(_source_value(cells, source_index), field)
+                        source_key(source_value(cells, source_index), field.type)
                         for source_index, field in zip(indices, keys)
                     )
                 except (InvalidOperation, ValueError, RecursionError):
                     continue
-                remaining.discard(key)
+                remaining.pop(key, None)
                 if not remaining:
                     break
     if remaining:
@@ -1210,7 +1244,8 @@ _DISCLOSURE_DATES = ("period_end", "published_at", "as_of_date")
 
 def _audit_disclosures(
     entries: list[dict], validated: ValidatedPythonIntent, table: dict | None,
-    records: Sequence[DatasetRecord], open_source: Callable, check_budget: Callable[[], None] | None,
+    records: Sequence[DatasetRecord], open_source: Callable, audit_xlsx_source: Callable,
+    check_budget: Callable[[], None] | None,
 ) -> None:
     if not entries:
         raise VerificationError("INVARIANT_VIOLATION", "Published alignment requires a disclosure audit")
@@ -1231,20 +1266,43 @@ def _audit_disclosures(
             dates = [entry[key] for key in _DISCLOSURE_DATES]
             if any(not isinstance(value, str) or _DATE.fullmatch(value) is None for value in dates):
                 raise ValueError
-            _, published_at, cutoff = map(date.fromisoformat, dates)
+            period_end, published_at, cutoff = map(date.fromisoformat, dates)
         except ValueError as exc:
             raise VerificationError("INVARIANT_VIOLATION", "A disclosure audit date is invalid") from exc
         days = (cutoff - published_at).days
-        if not overridden and (days < 0 or (tolerance is not None and days > tolerance)):
-            raise VerificationError("INVARIANT_VIOLATION", "A disclosure falls outside the approved time window")
+        if alignment is not None and alignment.mode == "exact":
+            if days != 0:
+                raise VerificationError(
+                    "INVARIANT_VIOLATION", "Exact alignment requires published_at to equal as_of_date",
+                )
+        else:
+            if overridden:
+                days = (cutoff - period_end).days
+            if days < 0 or (tolerance is not None and days > tolerance):
+                raise VerificationError("INVARIANT_VIOLATION", "A disclosure falls outside the approved time window")
         pending.setdefault(entry["source_row_index"], set()).add(tuple(entry[key] for key in _DISCLOSURE_COLUMNS))
 
     for record in records:
         if not pending:
             break
+        if record.parser_profile_id in XLSX_PARSER_PROFILES:
+            targets = [(row, values) for row, items in pending.items() for values in sorted(items)]
+            matches = audit_xlsx_source(record, {
+                "action": "disclosures",
+                "pending": [
+                    {"source_row_index": row, **dict(zip(_DISCLOSURE_COLUMNS, values))}
+                    for row, values in targets
+                ],
+            }, len(targets))
+            for index in set(matches):
+                row, values = targets[index]
+                pending[row].discard(values)
+                if not pending[row]:
+                    del pending[row]
+            continue
         with open_source(record) as source:
             header = next(source)
-            indices = [_source_column(header, name) for name in _DISCLOSURE_COLUMNS]
+            indices = [source_column(header, name) for name in _DISCLOSURE_COLUMNS]
             if None in indices:
                 continue
             last = max(pending)
@@ -1252,7 +1310,7 @@ def _audit_disclosures(
                 if check_budget is not None and index % 1024 == 0:
                     check_budget()
                 if index in pending:
-                    pending[index].discard(tuple(_source_value(cells, column) for column in indices))
+                    pending[index].discard(tuple(source_value(cells, column) for column in indices))
                     if not pending[index]:
                         del pending[index]
                 if index >= last or not pending:
@@ -1292,7 +1350,7 @@ def _sum_is_one(values: Sequence[Decimal]) -> bool:
 def _audit_python_invariants(
     validated: ValidatedPythonIntent, *, scalar: dict | None, table: dict | None, chart: dict | None,
     disclosures: list[dict], records: Sequence[DatasetRecord], open_source: Callable,
-    check_budget: Callable[[], None] | None,
+    check_budget: Callable[[], None] | None, audit_xlsx_source: Callable,
 ) -> None:
     spec = validated.intent.result
     if scalar is not None:
@@ -1303,22 +1361,34 @@ def _audit_python_invariants(
         rows = chart["points"]
     names = [field.field for field in spec.fields if field.type in _NUMERIC_FIELD_TYPES]
     numbers = {name: [Decimal(str(row[name])) for row in rows if row.get(name) is not None] for name in names}
-    all_numbers = [value for column in numbers.values() for value in column]
+    array_series = []
+    for field in spec.fields:
+        if field.type != "array":
+            continue
+        for row in rows:
+            values = [Decimal(str(item)) for item in row.get(field.field) or () if type(item) in {int, float}]
+            if values:
+                array_series.append(values)
+    numeric_cells = [value for column in numbers.values() for value in column]
+    all_numbers = numeric_cells + [value for values in array_series for value in values]
     if chart is not None:
         series = [numbers[chart["y"]]]
     elif table is not None:
         series = [numbers[name] for name in names if name not in spec.key_columns]
     else:
-        series = [all_numbers]
+        series = [numeric_cells] if numeric_cells else []
+    series.extend(array_series)
 
     for name in validated.invariants:
         if check_budget is not None:
             check_budget()
         if name == "row_keys_in_source":
-            _audit_source_keys(spec, table, records, open_source, check_budget)
+            _audit_source_keys(spec, table, records, open_source, audit_xlsx_source, check_budget)
         elif name == "published_at_alignment":
-            _audit_disclosures(disclosures, validated, table, records, open_source, check_budget)
+            _audit_disclosures(disclosures, validated, table, records, open_source, audit_xlsx_source, check_budget)
         else:
+            if name in {"finite_numbers", "non_negative", "bounded_0_1", "bounded_neg1_1"} and not all_numbers:
+                raise VerificationError("INVARIANT_VIOLATION", f"No numeric values available to verify {name}")
             if name == "finite_numbers":
                 valid = all(value.is_finite() for value in all_numbers)
             elif name == "non_negative":
@@ -1328,11 +1398,16 @@ def _audit_python_invariants(
             elif name == "bounded_neg1_1":
                 valid = all(-1 <= value <= 1 for value in all_numbers)
             elif name == "monotonic_non_decreasing":
-                valid = scalar is None and all(
-                    before <= after for values in series for before, after in zip(values, values[1:])
+                sequences = array_series if scalar is not None else series
+                valid = bool(sequences) and all(sequences) and all(
+                    before <= after for values in sequences for before, after in zip(values, values[1:])
                 )
             elif name == "sum_equals_one":
-                valid = bool(series) and all(_sum_is_one(values) for values in series)
+                if table is not None and table["truncated"]:
+                    raise VerificationError(
+                        "INVARIANT_VIOLATION", "sum_equals_one cannot be verified on a truncated table preview",
+                    )
+                valid = bool(series) and all(bool(values) and _sum_is_one(values) for values in series)
             else:
                 valid = False
             if not valid:
@@ -1350,6 +1425,9 @@ def verify_and_publish_python(
     store: RunStore,
     attempt_logs: Sequence[dict[str, object]] = (),
     check_budget: Callable[[], None] | None = None,
+    executor: SandboxExecutor | None = None,
+    image_id: str | None = None,
+    deadline_monotonic: float | None = None,
 ) -> VerifiedBundle:
     run_id = run_outcome.run_id
     try:
@@ -1438,9 +1516,21 @@ def verify_and_publish_python(
                 store=store, session_id=run["session_id"],
             )
 
+        def audit_xlsx_source(record: DatasetRecord, request: dict, target_count: int) -> list[int]:
+            if executor is None or not image_id:
+                raise VerificationError("INFRA_ERROR", "Excel source auditing requires a trusted sandbox executor")
+            raw = _frozen_audit_bytes(
+                record, dataset_bytes=dataset_bytes, inputs_root=inputs_root,
+                store=store, session_id=run["session_id"],
+            )
+            return _run_xlsx_audit(
+                executor, image_id, record, raw, run["session_id"], deadline_monotonic, request, target_count,
+            )
+
         _audit_python_invariants(
             validated, scalar=scalar, table=table, chart=chart, disclosures=disclosures,
             records=dataset_records, open_source=open_source, check_budget=check_budget,
+            audit_xlsx_source=audit_xlsx_source,
         )
         manifest = ResultManifest(
             schema_version="rfc_0_2", run_id=run_id,

@@ -2,6 +2,7 @@
 
 import codecs
 import csv
+import json
 import posixpath
 import re
 import sys
@@ -36,6 +37,8 @@ MAX_XLSX_MEMBERS = 256
 _CHUNK_SIZE = 64 * 1024
 _UNSAFE_XML = re.compile(rb"<!DOCTYPE|<!ENTITY", re.IGNORECASE)
 _CELL_REF = re.compile(r"([A-Z]+)[1-9][0-9]*")
+_HEADER_CONTROLS = re.compile(r"[\x00-\x1f\x7f]")
+NUMERIC_KEY_TYPES = frozenset({"integer", "decimal", "number"})
 _FORMAT_LITERALS = re.compile(r'"[^"]*"|\\.|\[[^\]]*\]|[_*].')
 _DATE_FORMATS = {14, 15, 16, 17, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 50, 51, 52, 53, 54, 55, 56, 57, 58}
 _DATETIME_FORMATS = {18, 19, 20, 21, 22, 45, 46, 47}
@@ -487,3 +490,45 @@ def iter_tabular_rows(
         if sheet is not None:
             raise TabularInputError("CSV inputs do not support worksheet selection")
         yield from _csv_rows(path, parser_profile_id)
+
+
+def source_column(header: list[str], name: str) -> int | None:
+    for index in range(len(header)):
+        if name == f"c{index + 1:02d}":
+            return index
+    labels = [_HEADER_CONTROLS.sub(" ", label).strip()[:128].casefold() for label in header]
+    matches = [index for index, label in enumerate(labels) if name == label]
+    return matches[0] if len(matches) == 1 else None
+
+
+def source_value(cells: list[TabularCell], index: int) -> str | None:
+    if index >= len(cells) or cells[index].issue is not None:
+        return None
+    return cells[index].text
+
+
+def result_key(value: object, field_type: str) -> object:
+    if value is not None and field_type in NUMERIC_KEY_TYPES:
+        return Decimal(str(value))
+    if value is not None and field_type == "array":
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return value
+
+
+def source_key(value: str | None, field_type: str) -> object:
+    if value is None or not value.strip():
+        return None
+    if field_type == "string":
+        return value
+    if field_type in NUMERIC_KEY_TYPES:
+        parsed = Decimal(value)
+        if not parsed.is_finite() or (field_type == "integer" and parsed != parsed.to_integral_value()):
+            raise ValueError("Invalid numeric source key")
+        return parsed
+    if field_type == "boolean" and value.strip().casefold() in {"true", "false"}:
+        return value.strip().casefold() == "true"
+    if field_type == "array":
+        parsed = json.loads(value)
+        if isinstance(parsed, list):
+            return result_key(parsed, field_type)
+    raise ValueError("Invalid source key")

@@ -144,7 +144,12 @@ def run_m1_graph(
                 run_id, session_id=session_id, error_code=failure.code, error_hint=failure.hint,
                 **({"attempt": attempt} if python_route else {}),
             )
-        elif existing["status"] == "RUNNING" and not python_route:
+        elif python_route:
+            if existing["status"] in {"RUNNING", "FAILED"}:
+                store.record_terminal_failure(
+                    run_id, attempt=attempt, error_code=failure.code, error_hint=failure.hint,
+                )
+        elif existing["status"] == "RUNNING":
             store.update_run_outcome(run_id, "FAILED", failure.code, failure.hint, expected_status="RUNNING")
 
     def profile(state: _State) -> _State:
@@ -445,6 +450,19 @@ def run_m1_graph(
         published_bundle = None
         return failure
 
+    def revoke_published_state(state: _State, node: StateName, failure: Failure) -> _State:
+        bundle = state["bundle"]
+        assert bundle is not None
+        failure = revoke_publication(bundle, node, failure)
+        updates: _State = {"failure": failure, "bundle": None}
+        attempts = state["attempts"]
+        if attempts and attempts[-1]["status"] == "succeeded":
+            updates["attempts"] = (*attempts[:-1], {
+                **attempts[-1], "status": "failed", "stage": node,
+                "error_code": failure.code, "error_fingerprint": failure.digest,
+            })
+        return updates
+
     def verify(state: _State) -> _State:
         nonlocal published_bundle
         python = state["route"] == "python"
@@ -478,6 +496,7 @@ def run_m1_graph(
                     outcome, validated=state["validated_intent"], dataset_records=records,
                     inputs_root=inputs_root, published_root=published_root, store=store,
                     attempt_logs=state["attempts"], check_budget=check_budget,
+                    executor=executor, image_id=image_id, deadline_monotonic=started + global_timeout_ms / 1000,
                 )
             else:
                 bundle = verify_and_publish(
@@ -510,8 +529,7 @@ def run_m1_graph(
         bundle = state["bundle"]
         assert bundle is not None
         if remaining_ms() == 0:
-            failure = revoke_publication(bundle, "SYNTHESIZE", _budget_failure("SYNTHESIZE"))
-            return {"failure": failure, "bundle": None}
+            return revoke_published_state(state, "SYNTHESIZE", _budget_failure("SYNTHESIZE"))
         updates: _State
         try:
             updates = {"answer": synthesize_answer(bundle)}
@@ -522,7 +540,7 @@ def run_m1_graph(
         if remaining_ms() == 0:
             updates = {"failure": _budget_failure("SYNTHESIZE")}
         if failure := updates.get("failure"):
-            return {"failure": revoke_publication(bundle, "SYNTHESIZE", failure), "bundle": None}
+            return revoke_published_state(state, "SYNTHESIZE", failure)
         return updates
 
     def write_event(
@@ -624,9 +642,8 @@ def run_m1_graph(
         })
         elapsed = (monotonic() - started) * 1000
         if not result.get("failure") and int(global_timeout_ms - elapsed) <= 0:
-            if bundle := result.get("bundle"):
-                result["failure"] = revoke_publication(bundle, "SYNTHESIZE", _budget_failure("SYNTHESIZE"))
-                result.pop("bundle", None)
+            if result.get("bundle") is not None:
+                result.update(revoke_published_state(result, "SYNTHESIZE", _budget_failure("SYNTHESIZE")))
                 result.pop("answer", None)
             elif decision_recorded:
                 failure = _budget_failure("PLAN")

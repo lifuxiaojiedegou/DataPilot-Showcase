@@ -17,7 +17,7 @@ from agent_app.sandbox.executor import SandboxExecutor
 from agent_app.schemas import BoundaryAnswer, CompletedAnswer, EvidenceRef, PlanOut, PythonIntent, ResultManifest
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import ingest_csv
-from agent_app.synthesize.templates import _scalar_replay_text, synthesize_answer
+from agent_app.synthesize.templates import _number_value, _scalar_replay_text, synthesize_answer
 from agent_app.verify.verifier import VerifiedBundle
 
 L1_TASK_IDS = tuple(f"L1-{index:02d}" for index in range(1, 7))
@@ -159,7 +159,7 @@ def _scalar_fields(bundle: VerifiedBundle, manifest: ResultManifest) -> dict:
                 if field.type == "integer":
                     value = int(value)
                 elif field.type == "number":
-                    value = float(value)
+                    value = _number_value(value)
         entry = {"value": value}
         if field.unit is not None:
             entry["unit"] = field.unit

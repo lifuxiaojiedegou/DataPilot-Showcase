@@ -2,12 +2,14 @@
 
 import json
 import shutil
+import zipfile
 from contextlib import closing
 from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 from docker.errors import NotFound
+from test_docker_m2_formats import _write_xlsx
 
 from agent_app import config
 from agent_app.graph.m1_graph import run_m1_graph
@@ -16,7 +18,7 @@ from agent_app.sandbox.executor import SandboxExecutor
 from agent_app.sandbox.smoke import docker_client, resolve_trusted_image
 from agent_app.schemas import BasisCard, Candidate, OutputSpec, PythonIntent, ResultField
 from agent_app.storage.db import RunStore
-from agent_app.storage.intake import ingest_csv
+from agent_app.storage.intake import ingest_csv, ingest_dataset
 
 
 GOOD = Candidate(python="""\
@@ -143,3 +145,65 @@ def test_live_python_route(sandbox, initial, heals, expected_heals, expected_err
             assert [entry["error_fingerprint"] for entry in outcome.attempts] == [outcome.failure.digest] * 2
         else:
             assert calls[0][1].error_code == "TIMEOUT"
+
+
+def test_live_python_audits_excel_row_keys_inside_sandbox(sandbox, monkeypatch):
+    executor, store, image_id, root = sandbox
+    source = root / "securities.xlsx"
+    _write_xlsx(source)
+
+    def forbid_zip(*args, **kwargs):
+        pytest.fail("The host opened the Excel ZIP")
+
+    monkeypatch.setattr(zipfile, "ZipFile", forbid_zip)
+    session = f"session_{uuid4().hex}"
+    record = ingest_dataset(source, store, root / "inputs", session_id=session, dataset_id="securities", sheet="交易")
+
+    class ExcelPlanner(PythonPlanner):
+        def propose_plan(self, plan_in, **kwargs):
+            plan = super().propose_plan(plan_in, **kwargs)
+            plan.result = OutputSpec(
+                kind="table", source="script", key_columns=["category"], order_by=[], chart=None,
+                fields=[ResultField(field="category", source_field="c01", type="string", unit=None, nullable=False)],
+            )
+            plan.invariants = ["row_keys_in_source"]
+            return plan
+
+    candidate = Candidate(python="""\
+import json
+
+def run(in_dir, out_dir, context):
+    output = {'kind': 'table', 'status': 'ok', 'total_rows': 1, 'truncated': False}
+    table = {'columns': {'category': {'type': 'string'}}, 'key_columns': ['category'],
+             'units': {}, 'total_rows': 1, 'truncated': False, 'rows': [{'category': '股票'}]}
+    (out_dir / 'result.json').write_text(json.dumps({'output': output}), encoding='utf-8')
+    (out_dir / 'table.json').write_text(json.dumps(table), encoding='utf-8')
+""")
+    audits = []
+    run_container = executor.run_container
+
+    def capture(ticket, **kwargs):
+        result = run_container(ticket, **kwargs)
+        if ticket["mode"] == "audit_source":
+            assert ticket["action"] == "row_keys"
+            assert set(kwargs["inputs"]) == {"dataset.xlsx"}
+            audits.append(result)
+        return result
+
+    monkeypatch.setattr(executor, "run_container", capture)
+    outcome = run_m1_graph(
+        executor=executor, store=store, image_id=image_id, planner=ExcelPlanner(),
+        codegen=ScriptedCodegenProvider(candidate, []), session_id=session,
+        question="Verify the category from the workbook", dataset_records=[record],
+        inputs_root=root / "inputs", published_root=root / "published", logs_root=root / "logs",
+        authorized_python_approvals=frozenset({"live_approval"}),
+    )
+
+    assert outcome.status == "completed", outcome.failure
+    assert outcome.python_run_count == 1
+    audit, = audits
+    assert audit.run_id != outcome.run_id and audit.container_id
+    assert store.get_run(audit.run_id)["status"] == "SUCCEEDED"
+    assert audit.outputs["result.json"].json_value == {"header_matched": True, "matched_indices": [0]}
+    with pytest.raises(NotFound):
+        executor.client.containers.get(audit.container_id)

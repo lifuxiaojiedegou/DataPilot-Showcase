@@ -5,6 +5,7 @@ import json
 import runpy
 import struct
 import zlib
+import zipfile
 from collections.abc import Sequence
 from contextlib import redirect_stderr
 from dataclasses import dataclass
@@ -18,10 +19,12 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from agent_app.dsl.validator import PlanValidationError, validate_python_intent
-from agent_app.eval_adapter import build_run_entry
+from agent_app.eval_adapter import build_attempt_from_bundle, build_run_entry
+from agent_app.graph import m1_graph
 from agent_app.graph.m1_graph import run_m1_graph
 from agent_app.planner.python_fixtures import ScriptedCodegenProvider
 from agent_app.runtime_core.profile import PROFILE_VERSION, profile_dataset_path
+from agent_app.runtime_core.tabular import TabularCell
 from agent_app.sandbox.collector import collect_outputs
 from agent_app.sandbox.executor import RunResult
 from agent_app.sandbox.python_check import PythonShapeError, check_python_candidate
@@ -31,7 +34,8 @@ from agent_app.schemas import (
     OutputSpec, PlanDecision, ProfileOut, PythonIntent, ResultField, RunIn,
 )
 from agent_app.storage.db import RunStore
-from agent_app.storage.intake import DatasetRecord, ingest_csv
+from agent_app.storage.intake import DatasetRecord, ingest_csv, ingest_dataset
+from agent_app.verify.verifier import VerificationError, _open_audit_source, verify_and_publish_python
 
 
 IMAGE = "sha256:" + "a" * 64
@@ -343,6 +347,55 @@ def test_sandbox_happy_path_with_audited_evidence(scenario):
     assert (metric.canonical_value, metric.function_version) == ("1", "sandbox_py_v1")
 
 
+def test_eval_preserves_large_integer_number(scenario):
+    plan = intent()
+    plan.result.fields[0] = plan.result.fields[0].model_copy(update={"type": "number"})
+    value = 9007199254740993
+    outcome, _ = scenario.run(plan, first=scalar_candidate(value))
+    assert outcome.status == "completed", outcome.failure
+    attempt = build_attempt_from_bundle(outcome.bundle, task_id="large_integer", submission_dir=scenario.root)
+    actual = attempt["result"]["fields"]["value"]["value"]
+    assert type(actual) is int and actual == value
+    assert attempt["evidence"]["values"]["/fields/value/value"] == value
+
+
+def test_terminal_syntax_error_replaces_container_failure(scenario):
+    outcome, provider = scenario.run(intent(), first=KEY_ERROR, heals=[SYNTAX_BUG], max_heals=1)
+    assert outcome.status == "failed"
+    assert outcome.failure.code == "SYNTAX_ERROR"
+    assert outcome.heal_count == len(provider.heal_calls) == 1
+    assert [(entry["attempt"], entry["error_code"]) for entry in outcome.attempts] == [
+        (1, "COLUMN_MISMATCH"), (2, "SYNTAX_ERROR"),
+    ]
+    assert scenario.executor.attempts == [1]
+    row = scenario.store.get_run(outcome.run_id)
+    assert (row["status"], row["attempt"], row["error_code"], row["error_hint"]) == (
+        "FAILED", 2, "SYNTAX_ERROR", outcome.failure.hint,
+    )
+
+
+def test_synthesis_failure_revokes_publication_and_failed_attempt(scenario, monkeypatch):
+    def render(bundle):
+        assert bundle.published_dir.is_dir()
+        assert scenario.store.list_artifacts(bundle.run_id)
+        raise ValueError("Injected template failure")
+
+    monkeypatch.setattr(m1_graph, "synthesize_answer", render)
+    outcome, _ = scenario.run(intent())
+    assert outcome.status == "failed" and outcome.bundle is None and outcome.answer is None
+    assert outcome.failure.code == "INFRA_ERROR"
+    attempt, = outcome.attempts
+    assert (attempt["status"], attempt["stage"], attempt["error_code"], attempt["error_fingerprint"]) == (
+        "failed", "SYNTHESIZE", outcome.failure.code, outcome.failure.digest,
+    )
+    row = scenario.store.get_run(outcome.run_id)
+    assert (row["status"], row["attempt"], row["error_code"], row["published_dir"]) == (
+        "FAILED", 1, "INFRA_ERROR", None,
+    )
+    assert not scenario.store.list_artifacts(outcome.run_id)
+    assert not (scenario.root / "published" / outcome.run_id).exists()
+
+
 @pytest.mark.parametrize("initial,error,stage,attempts", [
     (SYNTAX_BUG, "SYNTAX_ERROR", "CODEGEN", [2]),
     (KEY_ERROR, "COLUMN_MISMATCH", "SANDBOX_RUN", [1, 2]),
@@ -408,6 +461,56 @@ def test_non_retriable_errors_terminate(scenario, executor_code, expected):
     assert not scenario.store.list_artifacts(outcome.run_id)
 
 
+@pytest.mark.parametrize("errno_name", ["EFBIG", "ENOSPC"])
+def test_candidate_resource_errno_terminates_without_healing(scenario, errno_name):
+    candidate = Candidate(python=(
+        "import errno\n"
+        "def run(in_dir, out_dir, context):\n"
+        f"    raise OSError(errno.{errno_name}, 'private resource details')\n"
+    ))
+    outcome, provider = scenario.run(intent(), first=candidate, heals=[scalar_candidate()])
+    assert outcome.status == "failed" and outcome.failure.code == "RESOURCE_LIMIT"
+    assert outcome.failure.hint == "OSError: Candidate exceeded a sandbox resource limit"
+    assert outcome.heal_count == 0 and not provider.heal_calls and scenario.executor.attempts == [1]
+    assert outcome.attempts[0]["exit_code"] == 3
+
+
+def test_distinct_mapping_keys_can_heal_to_attempt_three(scenario):
+    gross = Candidate(python="def run(in_dir, out_dir, context):\n    {}['gross_total']\n")
+    net = Candidate(python="def run(in_dir, out_dir, context):\n    {}['net_total']\n")
+    plan, healed = intent(), scalar_candidate()
+    outcome, provider = scenario.run(plan, first=gross, heals=[net, healed])
+    assert outcome.heal_count == 2 and outcome.python_run_count == 3
+    failures = [call.failure for call in provider.heal_calls]
+    assert [failure.code for failure in failures] == ["COLUMN_MISMATCH"] * 2
+    assert [failure.hint for failure in failures] == [
+        "KeyError: Required mapping key gross_total is missing",
+        "KeyError: Required mapping key net_total is missing",
+    ]
+    assert failures[0].digest != failures[1].digest
+    assert_published(scenario, outcome, plan, healed, attempt=3)
+
+
+def test_identical_mapping_keys_stop_before_second_heal(scenario):
+    gross = Candidate(python="def run(in_dir, out_dir, context):\n    {}['gross_total']\n")
+    outcome, provider = scenario.run(intent(), first=gross, heals=[gross, scalar_candidate()])
+    assert outcome.status == "failed" and outcome.failure.code == "COLUMN_MISMATCH"
+    assert outcome.heal_count == 1 and len(provider.heal_calls) == 1
+    assert [entry["error_fingerprint"] for entry in outcome.attempts] == [outcome.failure.digest] * 2
+
+
+def test_mapping_key_from_dataset_is_hashed(scenario):
+    candidate = Candidate(python=(
+        "def run(in_dir, out_dir, context):\n"
+        "    key = (in_dir / 'facts.csv').read_text(encoding='utf-8').splitlines()[1].split(',')[0]\n"
+        "    {}[key]\n"
+    ))
+    outcome, _ = scenario.run(intent(), first=candidate, max_heals=0)
+    assert outcome.failure.code == "COLUMN_MISMATCH"
+    tag = sha256(b"str:'A'").hexdigest()[:12]
+    assert outcome.failure.hint == f"KeyError: Required mapping key key#{tag} is missing"
+
+
 def test_max_heals_zero_disables_healing(scenario):
     outcome, provider = scenario.run(intent(), first=KEY_ERROR, heals=[scalar_candidate()], max_heals=0)
     assert outcome.failure.code == "COLUMN_MISMATCH" and outcome.heal_count == 0
@@ -438,6 +541,78 @@ def test_table_invariants(scenario, invariant, bad_rows, good_rows):
     assert outcome.attempts[0]["error_code"] == "INVARIANT_VIOLATION"
     assert_published(scenario, outcome, plan, good, attempt=2)
     assert (outcome.bundle.published_dir / "table.json").is_file()
+
+
+@pytest.mark.parametrize("invariant,invalid,valid", [
+    ("non_negative", [0.5, -0.2], [0.5, 0.2]),
+    ("bounded_0_1", [0.5, -0.2], [0.5, 0.2]),
+    ("monotonic_non_decreasing", [0.5, 0.2], [0.2, None, True, "label", 0.5]),
+    ("sum_equals_one", [0.5, 0.2], [0.5, True, 0.5]),
+])
+def test_array_invariants_inspect_numeric_elements(scenario, invariant, invalid, valid):
+    plan = intent(invariant)
+    plan.result.fields[0] = plan.result.fields[0].model_copy(update={"type": "array", "unit": None})
+
+    def array_candidate(values):
+        return write_candidate({"kind": "scalar", "status": "ok", "fields": {
+            "value": {"value": values, "unit": None, "row_count": 2},
+        }})
+
+    outcome, _ = scenario.run(plan, first=array_candidate(invalid), heals=[array_candidate(valid)])
+    assert outcome.attempts[0]["error_code"] == "INVARIANT_VIOLATION"
+    assert outcome.status == "completed" and outcome.heal_count == 1
+
+
+@pytest.mark.parametrize("value", [[{"bad": 1}], [[0.5], 0.5]])
+def test_array_fields_reject_objects_and_nested_lists(scenario, value):
+    plan = intent("finite_numbers")
+    plan.result.fields[0] = plan.result.fields[0].model_copy(update={"type": "array", "unit": None})
+    candidate = write_candidate({"kind": "scalar", "status": "ok", "fields": {
+        "value": {"value": value, "unit": None, "row_count": 2},
+    }})
+    outcome, _ = scenario.run(plan, first=candidate, max_heals=0)
+    assert outcome.failure.code == "SCHEMA_INVALID"
+
+
+@pytest.mark.parametrize("invariant", [
+    "finite_numbers", "non_negative", "bounded_0_1", "bounded_neg1_1",
+    "monotonic_non_decreasing", "sum_equals_one",
+])
+def test_numeric_invariants_require_numbers_in_text_only_table(scenario, invariant):
+    plan = intent(invariant, table=True)
+    plan.result.fields.pop()
+    candidate = write_candidate(
+        {"kind": "table", "status": "ok", "total_rows": 1, "truncated": False},
+        artifacts={"table.json": {
+            "columns": {"company_id": {"type": "string"}},
+            "key_columns": ["company_id"], "units": {}, "total_rows": 1, "truncated": False,
+            "rows": [{"company_id": "A"}],
+        }},
+    )
+    outcome, _ = scenario.run(plan, first=candidate, max_heals=0)
+    assert outcome.failure.code == "INVARIANT_VIOLATION"
+    if invariant not in {"monotonic_non_decreasing", "sum_equals_one"}:
+        assert outcome.failure.hint == f"No numeric values available to verify {invariant}"
+
+
+@pytest.mark.parametrize("preview_sum", ["0.9", "1"])
+def test_sum_equals_one_rejects_truncated_preview(scenario, preview_sum):
+    candidate = Candidate(python=(
+        "import json\n"
+        "def run(in_dir, out_dir, context):\n"
+        "    result = {'kind': 'table', 'status': 'ok', 'total_rows': 1001, 'truncated': True}\n"
+        "    (out_dir / 'result.json').write_text(json.dumps({'output': result}), encoding='utf-8')\n"
+        "    table = {'total_rows': 1001, 'truncated': True, 'key_columns': ['company_id'],\n"
+        "             'columns': {'company_id': {'type': 'string'},\n"
+        "                         'value': {'type': 'decimal', 'unit': 'count'}},\n"
+        "             'units': {'value': 'count'}}\n"
+        "    table['rows'] = [{'company_id': str(index),\n"
+        f"                      'value': {preview_sum!r} if index == 0 else '0'}} for index in range(1000)]\n"
+        "    (out_dir / 'table.json').write_text(json.dumps(table), encoding='utf-8')\n"
+    ))
+    outcome, _ = scenario.run(intent("sum_equals_one", table=True), first=candidate, max_heals=0)
+    assert outcome.failure.code == "INVARIANT_VIOLATION"
+    assert outcome.failure.hint == "sum_equals_one cannot be verified on a truncated table preview"
 
 
 def test_chart_verifies_units_axes_points_and_png(scenario):
@@ -491,3 +666,92 @@ def test_candidate_cannot_spoof_verified_dsl_metadata(scenario):
     outcome, _ = scenario.run(intent(), first=scalar_candidate(verification_level="verified_dsl"), max_heals=0)
     assert outcome.failure.code == "SCHEMA_INVALID"
     assert outcome.bundle is None and not scenario.store.list_artifacts(outcome.run_id)
+
+
+@pytest.mark.parametrize("as_of_date, succeeds", [("2024-04-17", False), ("2024-04-15", True)])
+def test_exact_disclosure_requires_same_date(scenario, as_of_date, succeeds):
+    policy = alignment().model_copy(update={"mode": "exact", "tolerance_calendar_days": None})
+    plan = intent("published_at_alignment", table=True, alignment=policy)
+    candidate = table_candidate([("A", "1")], audit=[{**DISCLOSURE, "as_of_date": as_of_date}])
+    outcome, _ = scenario.run(plan, first=candidate, max_heals=0)
+    if succeeds:
+        assert outcome.status == "completed"
+    else:
+        assert outcome.failure.code == "INVARIANT_VIOLATION"
+        assert outcome.failure.hint == "Exact alignment requires published_at to equal as_of_date"
+
+
+@pytest.mark.parametrize("with_executor", [True, False])
+def test_excel_source_audits_require_a_trusted_sandbox(scenario, monkeypatch, with_executor):
+    def forbid_zip(*args, **kwargs):
+        pytest.fail("VERIFY tried to open the Excel ZIP on the host")
+
+    monkeypatch.setattr(zipfile, "ZipFile", forbid_zip)
+    source = scenario.root / "facts.xlsx"
+    frozen = b"PK\x03\x04frozen workbook"
+    source.write_bytes(frozen)
+    record = scenario.record = ingest_dataset(
+        source, scenario.store, scenario.root / "inputs", session_id="session", dataset_id="facts",
+        sheet="Disclosures",
+    )
+    scenario.store.put_cached_profile(
+        record.sha256, scenario.profile.model_dump_json(), sheet=record.sheet,
+        parser_profile_id=record.parser_profile_id, profile_version=PROFILE_VERSION,
+    )
+    plan = intent("row_keys_in_source", "published_at_alignment", table=True, alignment=alignment())
+    candidate = table_candidate([("A", "1")], audit=[DISCLOSURE])
+    candidate = Candidate(python=candidate.python.replace("facts.csv", "facts.xlsx"))
+
+    def sandbox_tabular_rows(path, *, parser_profile_id, sheet):
+        assert path.name == "dataset.xlsx" and path.read_bytes() == frozen
+        assert (parser_profile_id, sheet) == (record.parser_profile_id, record.sheet)
+        yield ["company_id", "period_end", "published_at", "units"]
+        yield [TabularCell(value) for value in ("A", "2024-03-31", "2024-04-15", "1")]
+        yield [TabularCell(value) for value in ("B", "2024-03-31", "2024-04-20", "2")]
+
+    audit_calls = []
+    run_container = scenario.executor.run_container
+    entry = scenario.executor.entry
+
+    def capture(ticket, **kwargs):
+        if ticket["mode"] != "audit_source":
+            return run_container(ticket, **kwargs)
+        assert kwargs["inputs"] == {"dataset.xlsx": frozen}
+        assert kwargs["finalize_on_success"] and "run_id" not in kwargs
+        assert 0 < kwargs["timeout"] <= 25
+        audit_calls.append(ticket["action"])
+        staging = scenario.root / f"audit_{ticket['action']}"
+        for name in ("in", "job", "out"):
+            (staging / name).mkdir(parents=True)
+        (staging / "in" / "dataset.xlsx").write_bytes(frozen)
+        (staging / "job" / "ticket.json").write_text(json.dumps(ticket), encoding="utf-8")
+        entry.__globals__.update(
+            IN_DIR=staging / "in", JOB_DIR=staging / "job", OUT_DIR=staging / "out",
+            iter_tabular_rows=sandbox_tabular_rows,
+        )
+        entry()
+        outputs = collect_outputs(staging / "out", staging)
+        assert outputs["result.json"].json_value == {"header_matched": True, "matched_indices": [0]}
+        return RunResult(run_id=uuid4().hex, image_digest=IMAGE, exit_code=0, outputs=outputs)
+
+    monkeypatch.setattr(scenario.executor, "run_container", capture)
+    if not with_executor:
+        def verify_without_executor(run_outcome, *, executor, image_id, deadline_monotonic, **kwargs):
+            return verify_and_publish_python(run_outcome, **kwargs)
+
+        monkeypatch.setattr("agent_app.graph.m1_graph.verify_and_publish_python", verify_without_executor)
+    outcome, _ = scenario.run(plan, first=candidate, max_heals=0)
+    if with_executor:
+        assert outcome.status == "completed", outcome.failure
+        assert audit_calls == ["row_keys", "disclosures"]
+    else:
+        assert outcome.failure.code == "INFRA_ERROR"
+        assert outcome.failure.hint == "Excel source auditing requires a trusted sandbox executor"
+        assert not audit_calls
+
+    with pytest.raises(VerificationError, match="Excel source auditing must run inside the sandbox") as blocked:
+        with _open_audit_source(
+            record, dataset_bytes={"facts": frozen}, inputs_root=None, store=scenario.store, session_id="session",
+        ):
+            pytest.fail("The CSV audit reader accepted an Excel parser profile")
+    assert blocked.value.code == "POLICY_DENIED"

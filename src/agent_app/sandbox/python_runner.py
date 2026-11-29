@@ -54,16 +54,22 @@ _RUN_IDENTIFIER = re.compile(
     r"(?i)\b(?:run_[a-z0-9_-]+|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|[a-f0-9]{16,})\b"
 )
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_MAPPING_KEY_DIAGNOSTIC = re.compile(
+    r"(?:KeyError|Exception): Required mapping key (?:[A-Za-z_][A-Za-z0-9_.-]{0,63}|key#[0-9a-f]{12}) is missing"
+)
 
 
 def sanitize_and_fingerprint_error(code: FailureCode, stage: str, raw_message: str) -> tuple[str, str]:
-    normalized = _QUOTED_VALUE.sub("<value>", raw_message)
-    normalized = _PATH_WITH_EXTENSION.sub("<path>", normalized)
-    normalized = _PATH.sub("<path>", normalized)
-    normalized = _LINE_NUMBER.sub("line <n>", normalized)
-    normalized = _HEX_ADDRESS.sub("<address>", normalized)
-    normalized = _RUN_IDENTIFIER.sub("<id>", normalized)
-    normalized = " ".join(_CONTROL.sub(" ", normalized).split())
+    if code == "COLUMN_MISMATCH" and _MAPPING_KEY_DIAGNOSTIC.fullmatch(raw_message):
+        normalized = raw_message
+    else:
+        normalized = _QUOTED_VALUE.sub("<value>", raw_message)
+        normalized = _PATH_WITH_EXTENSION.sub("<path>", normalized)
+        normalized = _PATH.sub("<path>", normalized)
+        normalized = _LINE_NUMBER.sub("line <n>", normalized)
+        normalized = _HEX_ADDRESS.sub("<address>", normalized)
+        normalized = _RUN_IDENTIFIER.sub("<id>", normalized)
+        normalized = " ".join(_CONTROL.sub(" ", normalized).split())
     digest = sha256(f"{code}|{stage}|{normalized}".encode("utf-8", errors="replace")).hexdigest()
     return normalized[:240], digest
 

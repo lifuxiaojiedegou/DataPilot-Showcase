@@ -406,14 +406,14 @@ class SandboxExecutor:
     ):
         result = RunResult(run_id=run_id or uuid4().hex, image_digest=image_id)
         mode = ticket.get("mode")
-        max_timeout = config.TIMEOUT_PROFILE_SEC if mode == "profile" else config.TIMEOUT_EXEC_SEC
+        max_timeout = config.TIMEOUT_PROFILE_SEC if mode in ("profile", "audit_source") else config.TIMEOUT_EXEC_SEC
         if timeout is not None and timeout < 0:
             raise PolicyDenied("Execution timeout must be non-negative")
         effective_timeout = max_timeout if timeout is None else min(timeout, max_timeout)
         container = reader = None
         creation_requested = started = exited = recorded = False
         try:
-            if mode not in ("smoke", "profile", "dsl_run", "python_run"):
+            if mode not in ("smoke", "profile", "audit_source", "dsl_run", "python_run"):
                 raise PolicyDenied("Unknown ticket mode")
             if mode in ("dsl_run", "python_run"):
                 run_id = run_id or ticket.get("run_id", f"run_{result.run_id}")

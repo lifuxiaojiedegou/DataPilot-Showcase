@@ -1,7 +1,9 @@
 """Render published evidence with fixed answer templates."""
 
 import json
+import re
 from collections import defaultdict
+from decimal import Decimal
 from hashlib import sha256
 from itertools import islice
 from pathlib import Path
@@ -208,6 +210,13 @@ def _scalar_replay_text(name: str, value: object, field_count: int) -> str:
     return _shorten(f"{name} 为 {rendered}", 800 // field_count - 1)
 
 
+def _number_value(raw: str) -> int | float:
+    as_float = float(raw)
+    if re.fullmatch(r"-?(?:0|[1-9][0-9]*)", raw) and Decimal(str(as_float)) != Decimal(raw):
+        return int(raw)
+    return as_float
+
+
 def _scalar_blocks(
     bundle: VerifiedBundle, manifest: ResultManifest, spec: OutputSpec, replay: dict,
 ) -> list[AnswerBlock]:
@@ -273,7 +282,7 @@ def _boundary_answer(
             elif field.type == "integer":
                 value = int(raw)
             elif field.type == "number":
-                value = float(raw)
+                value = _number_value(raw)
             else:
                 value = raw
         observations.append(BoundaryObservation(field=field.field, value=value, unit=field.unit))

@@ -373,6 +373,22 @@ class RunStore:
             if update.rowcount != 1:
                 raise ValueError(f"Run {run_id} is not {expected_status or 'finished'}")
 
+    def record_terminal_failure(
+        self, run_id: str, *, attempt: int, error_code: str, error_hint: str,
+    ) -> None:
+        now = _utc_now()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE runs SET status = 'FAILED', attempt = MAX(attempt, ?),
+                    error_code = ?, error_hint = ?, updated_at_utc = ?,
+                    finished_at_utc = COALESCE(finished_at_utc, ?)
+                WHERE run_id = ? AND status != 'SUCCEEDED'
+                    AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.run_id = runs.run_id)
+                """,
+                (attempt, error_code, error_hint, now, now, run_id),
+            )
+
     def get_run(self, run_id: str) -> sqlite3.Row | None:
         with self._connect() as connection:
             return connection.execute(

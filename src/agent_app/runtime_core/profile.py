@@ -16,12 +16,12 @@ from .tabular import (
     XLSX_PARSER_PROFILES as XLSX_PARSER_PROFILES,
     TabularInputError,
     TabularLimitError,
+    _HEADER_CONTROLS,
     iter_tabular_rows,
 )
 
 PROFILE_VERSION = "v1"
 
-_HEADER_CONTROLS = re.compile(r"[\x00-\x1f\x7f]")
 _INTEGER = re.compile(r"[+-]?(0|[1-9][0-9]*)")
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}")

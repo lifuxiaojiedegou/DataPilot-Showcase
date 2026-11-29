@@ -2,13 +2,17 @@
 
 import builtins
 import csv
+import errno
 import json
 import os
+import re
 import shutil
 import socket
 import sys
 import time
 import warnings
+from contextlib import closing
+from decimal import InvalidOperation
 from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -21,6 +25,17 @@ from runtime_core.profile import (
     ProfileLimitError,
     profile_dataset_path,
 )
+from runtime_core.tabular import (
+    MAX_ROWS,
+    XLSX_PARSER_PROFILES,
+    TabularInputError,
+    TabularLimitError,
+    iter_tabular_rows,
+    result_key,
+    source_column,
+    source_key,
+    source_value,
+)
 
 
 IN_DIR = Path("/in")
@@ -29,6 +44,11 @@ OUT_DIR = Path("/out")
 MPL_CACHE = Path("/tmp/mpl")
 CJK_FONT = "WenQuanYi Zen Hei"
 MIB = 1024**2
+_RESOURCE_ERRNOS = {
+    code
+    for name in ("EFBIG", "ENOSPC", "EMFILE", "ENFILE", "ENOMEM", "EDQUOT")
+    if (code := getattr(errno, name, None)) is not None
+}
 
 
 def write_result(result):
@@ -187,11 +207,12 @@ def python_error(code, status, message):
 def python_run(ticket):
     csv.field_size_limit(64 * MIB)
     candidate_path = IN_DIR / "candidate.py"
+    candidate_source = ""
     try:
         raw = candidate_path.read_bytes()
         if sha256(raw).hexdigest() != ticket["code_sha256"]:
             python_error("POLICY_DENIED", 2, "Candidate hash mismatch")
-        raw.decode("utf-8")
+        candidate_source = raw.decode("utf-8")
         if ticket["intent"]["result"]["kind"] == "chart":
             prepare_matplotlib()
 
@@ -208,16 +229,28 @@ def python_run(ticket):
         finally:
             sys.modules.pop(spec.name, None)
     except Exception as exc:
-        # Exception arguments can contain source cell values. Report only the type
-        # and a fixed diagnostic for the operation that failed.
+        # Exception arguments can contain source cell values. Only expose mapping
+        # keys that also appear in the candidate source.
         if isinstance(exc, (SyntaxError, NameError)):
             code, status, message = "SYNTAX_ERROR", 2, "Invalid syntax or unresolved name"
         elif isinstance(exc, KeyError):
-            code, status, message = "COLUMN_MISMATCH", 2, "Required mapping key is missing"
+            missing_key = exc.args[0] if len(exc.args) == 1 else None
+            if (
+                isinstance(missing_key, str)
+                and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", missing_key)
+                and missing_key in candidate_source
+            ):
+                key_label = missing_key
+            else:
+                key_tag = sha256(
+                    f"{type(missing_key).__name__}:{missing_key!r}".encode("utf-8", errors="replace")
+                ).hexdigest()[:12]
+                key_label = f"key#{key_tag}"
+            code, status, message = "COLUMN_MISMATCH", 2, f"Required mapping key {key_label} is missing"
+        elif isinstance(exc, MemoryError) or (isinstance(exc, OSError) and exc.errno in _RESOURCE_ERRNOS):
+            code, status, message = "RESOURCE_LIMIT", 3, "Candidate exceeded a sandbox resource limit"
         elif isinstance(exc, FileNotFoundError):
             code, status, message = "MISSING_OUTPUT", 5, "Required file is missing"
-        elif isinstance(exc, MemoryError):
-            code, status, message = "RESOURCE_LIMIT", 3, "Candidate exceeded its memory limit"
         else:
             code, status, message = "TYPE_ERROR", 2, "Candidate operation failed"
         exception_type = type(exc).__name__
@@ -226,6 +259,79 @@ def python_run(ticket):
         python_error(code, status, f"{exception_type}: {message}")
     if not (OUT_DIR / "result.json").exists():
         python_error("MISSING_OUTPUT", 5, "Candidate did not write result.json")
+
+
+def _match_source_keys(rows, indices, key_types, targets):
+    pending = {}
+    for index, target in enumerate(targets):
+        key = tuple(result_key(value, kind) for value, kind in zip(json.loads(target), key_types))
+        pending.setdefault(key, []).append(index)
+    for _, cells in rows:
+        if pending:
+            try:
+                key = tuple(
+                    source_key(source_value(cells, column), kind)
+                    for column, kind in zip(indices, key_types)
+                )
+            except (InvalidOperation, ValueError, RecursionError):
+                continue
+            yield from pending.pop(key, ())
+
+
+def _match_disclosures(rows, indices, fields, entries):
+    pending = {}
+    for index, entry in enumerate(entries):
+        values = tuple(entry[name] for name in fields)
+        pending.setdefault(entry["source_row_index"], []).append((index, values))
+    for row_index, cells in rows:
+        expected = pending.get(row_index)
+        if expected:
+            observed = tuple(source_value(cells, column) for column in indices)
+            yield from (index for index, values in expected if values == observed)
+
+
+def _bounded_audit_rows(source):
+    for index, cells in enumerate(source, 1):
+        if index > MAX_ROWS:
+            raise TabularLimitError("Excel audit row limit exceeded")
+        yield index, cells
+
+
+def audit_source(ticket):
+    try:
+        parser_profile_id = ticket.get("parser_profile_id")
+        if parser_profile_id not in XLSX_PARSER_PROFILES:
+            raise TabularInputError("Unsupported Excel parser profile")
+        action = ticket["action"]
+        if action == "row_keys":
+            fields = [spec["source_field"] for spec in ticket["key_specs"]]
+        elif action == "disclosures":
+            fields = ("company_id", "period_end", "published_at")
+        else:
+            raise TabularInputError("Unsupported Excel audit action")
+        with closing(iter_tabular_rows(
+            IN_DIR / "dataset.xlsx", parser_profile_id=parser_profile_id, sheet=ticket.get("sheet"),
+        )) as source:
+            header = next(source)
+            indices = [source_column(header, name) for name in fields]
+            header_matched = None not in indices
+            rows = _bounded_audit_rows(source)
+            if not header_matched:
+                for _ in rows:
+                    pass
+                matched = []
+            elif action == "row_keys":
+                key_types = [spec["type"] for spec in ticket["key_specs"]]
+                matched = sorted(_match_source_keys(rows, indices, key_types, ticket["targets"]))
+            else:
+                matched = sorted(_match_disclosures(rows, indices, fields, ticket["pending"]))
+        write_result({"header_matched": header_matched, "matched_indices": matched})
+    except TabularInputError:
+        print("AUDIT_ERROR:INPUT_INVALID:Could not parse the frozen audit dataset", file=sys.stderr)
+        raise SystemExit(4) from None
+    except TabularLimitError:
+        print("AUDIT_ERROR:RESOURCE_LIMIT:The audit dataset exceeds parser limits", file=sys.stderr)
+        raise SystemExit(3) from None
 
 
 def main():
@@ -261,7 +367,9 @@ def main():
             raise SystemExit(status) from None
         return
 
-    if mode == "smoke":
+    if mode == "audit_source":
+        audit_source(ticket)
+    elif mode == "smoke":
         prepare_matplotlib()
         SMOKE_ACTIONS[ticket["action"]](ticket)
     elif mode == "dsl_run":
