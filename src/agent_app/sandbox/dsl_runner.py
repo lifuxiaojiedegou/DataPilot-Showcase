@@ -1,4 +1,4 @@
-"""Execute a validated M1 plan against authorized, immutable CSV snapshots."""
+"""Execute a validated plan against authorized, immutable dataset snapshots."""
 
 import csv
 import sqlite3
@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from agent_app import config
 from agent_app.dsl.validator import PlanValidationError, ValidatedPlan, validate_plan
 from agent_app.runtime_core.profile import PROFILE_VERSION, _HEADER_CONTROLS
+from agent_app.runtime_core.tabular import SUPPORTED_PARSER_PROFILES, XLSX_PARSER_PROFILES
 from agent_app.schemas import Context, Dataset, ProfileOut
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import IntakeError, load_authorized_dataset_bytes
@@ -58,14 +59,23 @@ def _verify_snapshot_profile(
                 (col.id, col.label, col.kind) for col in cached_profile.columns
             ]:
                 raise DslRunnerError("SCHEMA_INVALID", mismatch)
-        with TextIOWrapper(BytesIO(raw), encoding="utf-8-sig", newline="") as stream:
-            header = next(csv.reader(stream, strict=True), [])
-    except (ValidationError, UnicodeDecodeError, csv.Error) as exc:
+    except ValidationError as exc:
         raise DslRunnerError("SCHEMA_INVALID", mismatch) from exc
-    if [_HEADER_CONTROLS.sub(" ", label).strip()[:128] for label in header] != [
-        column.label for column in profile.columns
-    ]:
-        raise DslRunnerError("SCHEMA_INVALID", mismatch)
+
+    if dataset.parser_profile_id == "csv_utf8_v1":
+        if csv.field_size_limit() < config.INPUT_MAX_BYTES:
+            csv.field_size_limit(config.INPUT_MAX_BYTES)
+        try:
+            with TextIOWrapper(BytesIO(raw), encoding="utf-8-sig", newline="") as stream:
+                header = next(csv.reader(stream, strict=True), [])
+        except (UnicodeDecodeError, csv.Error) as exc:
+            raise DslRunnerError("SCHEMA_INVALID", mismatch) from exc
+        if [_HEADER_CONTROLS.sub(" ", label).strip()[:128] for label in header] != [
+            column.label for column in profile.columns
+        ]:
+            raise DslRunnerError("SCHEMA_INVALID", mismatch)
+    elif dataset.parser_profile_id in XLSX_PARSER_PROFILES and not raw.startswith(b"PK\x03\x04"):
+        raise DslRunnerError("INPUT_INVALID", "Excel (.xlsx) file must start with a ZIP signature")
 
 
 def run_dsl_plan(
@@ -97,11 +107,14 @@ def run_dsl_plan(
             )
             if record.dataset != dataset:
                 raise DslRunnerError("INFRA_ERROR", "Frozen dataset identity changed before execution")
+            if record.parser_profile_id not in SUPPORTED_PARSER_PROFILES:
+                raise DslRunnerError("INPUT_INVALID", "Unsupported parser profile")
             profile = profiles.get(dataset.id)
             if profile is None:
                 raise DslRunnerError("SCHEMA_INVALID", "Profile does not match the frozen dataset header")
             _verify_snapshot_profile(store, dataset, profile, raw)
-            inputs[f"{record.dataset_id}.csv"] = raw
+            extension = ".xlsx" if record.parser_profile_id in XLSX_PARSER_PROFILES else ".csv"
+            inputs[f"{record.dataset_id}{extension}"] = raw
             identities.append((record.dataset, record.version))
 
     except (PlanValidationError, IntakeError) as exc:
@@ -138,11 +151,13 @@ def run_dsl_plan(
         code = result.error_code or "INFRA_ERROR"
         hint = "DSL container failed"
         if result.error_code == "EXEC_ERROR":
-            if result.exit_code == 3:
+            if result.exit_code == 4:
+                code, hint = "INPUT_INVALID", "DSL input could not be decoded or parsed"
+            elif result.exit_code == 3:
                 code, hint = "RESOURCE_LIMIT", "DSL execution exceeded a resource limit"
             elif result.exit_code == 2:
                 hint = "DSL execution failed"
-            if result.exit_code in (2, 3):
+            if result.exit_code in (2, 3, 4):
                 try:
                     store.update_run_outcome(result.run_id, "FAILED", code, hint)
                 except (sqlite3.Error, ValueError) as exc:

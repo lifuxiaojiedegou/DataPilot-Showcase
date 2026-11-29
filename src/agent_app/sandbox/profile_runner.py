@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from agent_app import config
 from agent_app.runtime_core.profile import PROFILE_VERSION
+from agent_app.runtime_core.tabular import XLSX_PARSER_PROFILES
 from agent_app.sandbox.executor import SandboxExecutor, SandboxInfraError
 from agent_app.schemas import Column, ProfileOut
 from agent_app.storage.db import RunStore
@@ -69,16 +70,19 @@ def run_profile_dataset(
         })
         return ProfileRunResult(profile, True, None, False, (monotonic() - started) * 1000)
 
+    input_name = "dataset.xlsx" if record.parser_profile_id in XLSX_PARSER_PROFILES else "dataset.csv"
     try:
         result = executor.run_container(
             {
                 "mode": "profile",
                 "dataset_id": record.dataset_id,
                 "profile_id": f"prof_{uuid4().hex[:12]}",
+                "input_name": input_name,
                 "parser_profile_id": record.parser_profile_id,
+                "sheet": record.sheet,
             },
             image_id=image_id,
-            inputs={"dataset.csv": raw_bytes},
+            inputs={input_name: raw_bytes},
             session_id=session_id,
             dataset_id=record.dataset_id,
             dataset_version=record.version,

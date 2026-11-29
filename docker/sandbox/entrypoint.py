@@ -11,12 +11,12 @@ import warnings
 from pathlib import Path
 
 from runtime_core import PROXY_ENV_KEYS
-from runtime_core.dsl_engine import DslExecutionError, DslLimitError, execute_dsl_job
+from runtime_core.dsl_engine import DslExecutionError, DslInputError, DslLimitError, execute_dsl_job
 from runtime_core.profile import (
     SUPPORTED_PARSER_PROFILES,
     ProfileInputError,
     ProfileLimitError,
-    profile_csv_path,
+    profile_dataset_path,
 )
 
 
@@ -189,10 +189,15 @@ def main():
                 or parser_profile_id not in SUPPORTED_PARSER_PROFILES
             ):
                 raise ProfileInputError("Unsupported parser profile")
-            write_result(profile_csv_path(
-                IN_DIR / "dataset.csv",
+            input_name = ticket.get("input_name", "dataset.csv")
+            if input_name not in ("dataset.csv", "dataset.xlsx"):
+                raise ProfileInputError("Unsupported input filename")
+            write_result(profile_dataset_path(
+                IN_DIR / input_name,
                 dataset_id=ticket["dataset_id"],
                 profile_id=ticket["profile_id"],
+                parser_profile_id=parser_profile_id,
+                sheet=ticket.get("sheet"),
             ))
         except (ProfileInputError, ProfileLimitError) as exc:
             code, status = (
@@ -210,14 +215,22 @@ def main():
     elif mode == "dsl_run":
         csv.field_size_limit(64 * MIB)
         try:
-            if any(dataset.get("parser_profile_id") != "csv_utf8_v1" for dataset in ticket["datasets"]):
-                raise DslExecutionError("Unsupported parser profile")
+            for dataset in ticket["datasets"]:
+                parser_profile_id = dataset.get("parser_profile_id")
+                if (
+                    not isinstance(parser_profile_id, str)
+                    or parser_profile_id not in SUPPORTED_PARSER_PROFILES
+                ):
+                    raise DslExecutionError("Unsupported parser profile")
             if ticket["plan"]["result"]["kind"] == "chart":
                 prepare_matplotlib()
             execute_dsl_job(ticket, IN_DIR, OUT_DIR)
         except DslLimitError as exc:
             print(f"DSL_ERROR:RESOURCE_LIMIT:{exc}", file=sys.stderr)
             raise SystemExit(3) from None
+        except DslInputError as exc:
+            print(f"DSL_ERROR:INPUT_INVALID:{exc}", file=sys.stderr)
+            raise SystemExit(4) from None
         except DslExecutionError as exc:
             print(f"DSL_ERROR:EXEC_ERROR:{exc}", file=sys.stderr)
             raise SystemExit(2) from None

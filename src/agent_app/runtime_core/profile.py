@@ -1,17 +1,25 @@
-"""Bounded CSV profiling shared by the sandbox image and host tests."""
+"""Bounded tabular profiling shared by the sandbox image and host tests."""
 
-import csv
 import re
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from .tabular import (
+    CSV_PARSER_PROFILES as CSV_PARSER_PROFILES,
+    MAX_CELLS as MAX_CELLS,
+    MAX_COLUMNS as MAX_COLUMNS,
+    MAX_ROWS as MAX_ROWS,
+    SUPPORTED_PARSER_PROFILES as SUPPORTED_PARSER_PROFILES,
+    XLSX_PARSER_PROFILES as XLSX_PARSER_PROFILES,
+    TabularInputError,
+    TabularLimitError,
+    iter_tabular_rows,
+)
+
 PROFILE_VERSION = "v1"
-SUPPORTED_PARSER_PROFILES = frozenset({"csv_utf8_v1"})
-MAX_ROWS = 200_000
-MAX_COLUMNS = 50
-MAX_CELLS = 2_000_000
 
 _HEADER_CONTROLS = re.compile(r"[\x00-\x1f\x7f]")
 _INTEGER = re.compile(r"[+-]?(0|[1-9][0-9]*)")
@@ -21,11 +29,11 @@ _NUMERIC_KINDS = {"integer", "decimal"}
 
 
 class ProfileInputError(ValueError):
-    """The input could not be parsed as a UTF-8 CSV."""
+    """The tabular input could not be parsed."""
 
 
 class ProfileLimitError(ValueError):
-    """The CSV exceeded a profiling limit."""
+    """The input exceeded a profiling limit."""
 
 
 def _classify_cell(cell: str) -> tuple[str, str | None]:
@@ -77,13 +85,19 @@ class _ColumnStats:
             self.kind = "text"
 
 
-def profile_csv_path(csv_path: Path, *, dataset_id: str, profile_id: str) -> dict:
+def profile_dataset_path(
+    path: Path,
+    *,
+    dataset_id: str,
+    profile_id: str,
+    parser_profile_id: str = "csv_utf8_v1",
+    sheet: str | None = None,
+) -> dict:
     issues: set[str] = set()
     row_count = 0
     total_cells = 0
     try:
-        with csv_path.open(encoding="utf-8-sig", newline="") as stream:
-            reader = csv.reader(stream, strict=True)
+        with closing(iter_tabular_rows(path, parser_profile_id=parser_profile_id, sheet=sheet)) as reader:
             header = next(reader, None)
             if not header:
                 raise ProfileInputError("CSV header is missing or empty")
@@ -113,16 +127,22 @@ def profile_csv_path(csv_path: Path, *, dataset_id: str, profile_id: str) -> dic
                     issues.add("ragged_rows")
                     if field_count > col_count:
                         columns[-1].parse_errors += field_count - col_count
+                        issues.update(cell.issue for cell in row[col_count:] if cell.issue is not None)
                     else:
                         for column in columns[field_count:]:
                             column.null_count += 1
                             column.parse_errors += 1
                 for column, cell in zip(columns, row):
-                    column.add(cell, issues)
-    except UnicodeDecodeError:
-        raise ProfileInputError("CSV is not valid UTF-8") from None
-    except csv.Error:
-        raise ProfileInputError("CSV could not be parsed") from None
+                    if cell.issue is None:
+                        column.add(cell.text, issues)
+                    else:
+                        column.null_count += 1
+                        column.parse_errors += 1
+                        issues.add(cell.issue)
+    except TabularInputError as exc:
+        raise ProfileInputError(str(exc)) from exc
+    except TabularLimitError as exc:
+        raise ProfileLimitError(str(exc)) from exc
 
     if row_count == 0:
         issues.add("empty_dataset")
@@ -144,3 +164,9 @@ def profile_csv_path(csv_path: Path, *, dataset_id: str, profile_id: str) -> dic
         ],
         "issue_codes": sorted(issues)[:32],
     }
+
+
+def profile_csv_path(csv_path: Path, *, dataset_id: str, profile_id: str) -> dict:
+    return profile_dataset_path(
+        csv_path, dataset_id=dataset_id, profile_id=profile_id, parser_profile_id="csv_utf8_v1",
+    )

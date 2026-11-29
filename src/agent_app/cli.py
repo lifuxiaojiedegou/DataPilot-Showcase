@@ -18,7 +18,7 @@ from agent_app.sandbox.executor import SandboxExecutor, SandboxInfraError
 from agent_app.sandbox.profile_runner import ProfileExecutionError, run_profile_dataset
 from agent_app.sandbox.smoke import SMOKE_GATES, docker_client, resolve_trusted_image
 from agent_app.storage.db import RunStore
-from agent_app.storage.intake import IntakeError, ingest_csv
+from agent_app.storage.intake import DatasetRecord, IntakeError, ingest_csv, ingest_dataset
 
 DEFAULT_BENCHMARK_DIR = Path(__file__).resolve().parents[2] / "benchmark"
 
@@ -49,7 +49,26 @@ def smoke() -> int:
         return 1
 
 
-def profile(csv_path: Path, session_id: str) -> int:
+def _intake_dataset(
+    source_path: Path,
+    store: RunStore,
+    inputs_root: Path,
+    *,
+    session_id: str,
+    sheet: str | None,
+    parser_profile_id: str | None,
+) -> DatasetRecord:
+    if Path(source_path).suffix.lower() == ".csv" and sheet is None and parser_profile_id is None:
+        return ingest_csv(source_path, store, inputs_root, session_id=session_id)
+    return ingest_dataset(
+        source_path, store, inputs_root, session_id=session_id,
+        sheet=sheet, parser_profile_id=parser_profile_id,
+    )
+
+
+def profile(
+    csv_path: Path, session_id: str, *, sheet: str | None = None, parser_profile_id: str | None = None,
+) -> int:
     root = config.RUNTIME_ROOT
     store = RunStore(root / "db.sqlite")
     try:
@@ -57,7 +76,10 @@ def profile(csv_path: Path, session_id: str) -> int:
             image = resolve_trusted_image(client)
             with SandboxExecutor(client, store, root / "staging") as executor:
                 executor.startup_cleanup(image_id=image.id)
-                record = ingest_csv(csv_path, store, root / "inputs", session_id=session_id)
+                record = _intake_dataset(
+                    csv_path, store, root / "inputs", session_id=session_id,
+                    sheet=sheet, parser_profile_id=parser_profile_id,
+                )
                 result = run_profile_dataset(
                     executor, store, image.id, session_id=session_id,
                     dataset_id=record.dataset_id, dataset_version=record.version,
@@ -77,7 +99,15 @@ def profile(csv_path: Path, session_id: str) -> int:
     return 1
 
 
-def run(csv_path: Path, question: str, session_id: str, *, inject_plan_retry: bool) -> int:
+def run(
+    csv_path: Path,
+    question: str,
+    session_id: str,
+    *,
+    inject_plan_retry: bool,
+    sheet: str | None = None,
+    parser_profile_id: str | None = None,
+) -> int:
     root = config.RUNTIME_ROOT
     store = RunStore(root / "db.sqlite")
     run_id = None
@@ -87,7 +117,10 @@ def run(csv_path: Path, question: str, session_id: str, *, inject_plan_retry: bo
             with SandboxExecutor(client, store, root / "staging") as executor:
                 executor.startup_cleanup(image_id=image.id)
                 started = monotonic()
-                record = ingest_csv(csv_path, store, root / "inputs", session_id=session_id)
+                record = _intake_dataset(
+                    csv_path, store, root / "inputs", session_id=session_id,
+                    sheet=sheet, parser_profile_id=parser_profile_id,
+                )
                 run_id = f"run_{uuid4().hex}"
                 outcome = run_m1_graph(
                     executor=executor, store=store, image_id=image.id,
@@ -187,12 +220,13 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("smoke")
     profile_parser = commands.add_parser("profile")
-    profile_parser.add_argument("csv_path", type=Path)
-    profile_parser.add_argument("--session-id", default="local")
     run_parser = commands.add_parser("run")
-    run_parser.add_argument("csv_path", type=Path)
+    for dataset_parser in (profile_parser, run_parser):
+        dataset_parser.add_argument("csv_path", type=Path, metavar="dataset_path")
+        dataset_parser.add_argument("--session-id", default="local")
+        dataset_parser.add_argument("--sheet")
+        dataset_parser.add_argument("--parser-profile")
     run_parser.add_argument("--question", required=True)
-    run_parser.add_argument("--session-id", default="local")
     run_parser.add_argument("--inject-plan-retry", action="store_true")
     eval_parser = commands.add_parser("eval-l1")
     eval_parser.add_argument("--output-dir", type=Path, default=config.RUNTIME_ROOT / "eval-l1")
@@ -202,9 +236,12 @@ def main() -> int:
     if args.command == "smoke":
         return smoke()
     if args.command == "profile":
-        return profile(args.csv_path, args.session_id)
+        return profile(args.csv_path, args.session_id, sheet=args.sheet, parser_profile_id=args.parser_profile)
     if args.command == "run":
-        return run(args.csv_path, args.question, args.session_id, inject_plan_retry=args.inject_plan_retry)
+        return run(
+            args.csv_path, args.question, args.session_id, inject_plan_retry=args.inject_plan_retry,
+            sheet=args.sheet, parser_profile_id=args.parser_profile,
+        )
     return eval_l1(args.output_dir, args.benchmark_dir, inject_plan_retry=args.inject_plan_retry)
 
 

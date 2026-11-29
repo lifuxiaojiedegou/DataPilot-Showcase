@@ -19,6 +19,7 @@ from pydantic import ValidationError
 
 from agent_app.dsl.validator import ValidatedPlan
 from agent_app.runtime_core.dsl_engine import DSL_ENGINE_VERSION, timestamp_sort_key
+from agent_app.runtime_core.tabular import SUPPORTED_PARSER_PROFILES
 from agent_app.sandbox.collector import CollectedOutput, OutputRejected, _parse_json, _verify_png
 from agent_app.sandbox.dsl_runner import DslRunOutcome
 from agent_app.schemas import ArtifactRecord, Dataset, Kind, OutputSpec, Published, ResultField, ResultManifest
@@ -288,7 +289,7 @@ def _frozen_datasets(
         or len(reported) != len(records)
         or executed != reported
         or not executed.keys() >= set(validated.used_dataset_ids)
-        or any(dataset.parser_profile_id != "csv_utf8_v1" for dataset, _ in frozen)
+        or any(dataset.parser_profile_id not in SUPPORTED_PARSER_PROFILES for dataset, _ in frozen)
     ):
         raise VerificationError("INVARIANT_VIOLATION", "Frozen dataset records do not cover the approved plan")
     return frozen

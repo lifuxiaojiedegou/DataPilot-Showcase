@@ -1,0 +1,489 @@
+"""Stream CSV and OOXML tabular data inside the sandbox."""
+
+import codecs
+import csv
+import posixpath
+import re
+import sys
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
+from collections.abc import Iterator
+from copy import copy
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import (
+    Decimal,
+    DecimalException,
+    InvalidOperation,
+    ROUND_FLOOR,
+    ROUND_HALF_UP,
+    localcontext,
+)
+from itertools import chain
+from pathlib import Path
+from typing import BinaryIO
+
+CSV_PARSER_PROFILES = frozenset({"csv_utf8_v1", "csv_gb18030_v1", "csv_auto_v1"})
+XLSX_PARSER_PROFILES = frozenset({"xlsx_ooxml_v1"})
+SUPPORTED_PARSER_PROFILES = CSV_PARSER_PROFILES | XLSX_PARSER_PROFILES
+MAX_ROWS = 200_000
+MAX_COLUMNS = 50
+MAX_CELLS = 2_000_000
+MAX_XLSX_UNCOMPRESSED_BYTES = 48 * 1024 * 1024
+MAX_XLSX_MEMBERS = 256
+
+_CHUNK_SIZE = 64 * 1024
+_UNSAFE_XML = re.compile(rb"<!DOCTYPE|<!ENTITY", re.IGNORECASE)
+_CELL_REF = re.compile(r"([A-Z]+)[1-9][0-9]*")
+_FORMAT_LITERALS = re.compile(r'"[^"]*"|\\.|\[[^\]]*\]|[_*].')
+_DATE_FORMATS = {14, 15, 16, 17, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 50, 51, 52, 53, 54, 55, 56, 57, 58}
+_DATETIME_FORMATS = {18, 19, 20, 21, 22, 45, 46, 47}
+_UTF8_TWO_BYTE = re.compile(r"[\u0080-\u07ff]")
+_GB18030_CJK_OR_FULLWIDTH = re.compile(r"[\u3000-\u9fff\uff00-\uffef]")
+
+
+class TabularInputError(ValueError):
+    """The dataset is malformed, unsafe, or unreadable."""
+
+
+class TabularLimitError(ValueError):
+    """The dataset exceeded a parsing limit."""
+
+
+@dataclass(frozen=True, slots=True)
+class TabularCell:
+    text: str
+    issue: str | None = None
+
+
+_EMPTY_CELL = TabularCell("")
+
+
+def _detect_csv_encoding(path: Path) -> str:
+    with path.open("rb") as stream:
+        has_bom = stream.read(len(codecs.BOM_UTF8)) == codecs.BOM_UTF8
+        stream.seek(0)
+        utf8 = "utf-8-sig" if has_bom else "utf-8"
+        patterns = {utf8: _UTF8_TWO_BYTE, "gb18030": _GB18030_CJK_OR_FULLWIDTH}
+        decoders = {encoding: codecs.getincrementaldecoder(encoding)() for encoding in patterns}
+        matched = set()
+        has_non_ascii = False
+        chunks = iter(lambda: stream.read(_CHUNK_SIZE), b"")
+        for chunk in chain(chunks, (b"",)):
+            if chunk and not chunk.isascii():
+                has_non_ascii = True
+            for encoding, pattern in patterns.items():
+                decoder = decoders.get(encoding)
+                if decoder is None:
+                    continue
+                try:
+                    decoded = decoder.decode(chunk, final=not chunk)
+                except UnicodeDecodeError:
+                    del decoders[encoding]
+                    continue
+                if encoding not in matched and pattern.search(decoded):
+                    matched.add(encoding)
+            if not decoders:
+                raise TabularInputError("CSV encoding is invalid or corrupted")
+
+    if not has_non_ascii or (has_bom and utf8 in decoders):
+        return "utf-8-sig"
+    if utf8 not in decoders:
+        return "gb18030"
+    if "gb18030" in decoders and matched == patterns.keys():
+        raise TabularInputError(
+            "CSV encoding is ambiguous between UTF-8 and GB18030; "
+            "specify csv_utf8_v1 or csv_gb18030_v1 explicitly"
+        )
+    return "utf-8-sig"
+
+
+def resolve_csv_format(path: Path, parser_profile_id: str) -> tuple[str, str]:
+    if parser_profile_id == "csv_utf8_v1":
+        return "utf-8-sig", ","
+    if parser_profile_id == "csv_gb18030_v1":
+        return "gb18030", ","
+    if parser_profile_id != "csv_auto_v1":
+        raise TabularInputError("Unsupported CSV parser profile")
+
+    encoding = _detect_csv_encoding(path)
+    best_delimiter, best_score = ",", 0
+    for delimiter in (",", ";", "\t"):
+        widths = []
+        try:
+            with path.open(encoding=encoding, newline="") as stream:
+                for row in csv.reader(stream, delimiter=delimiter, strict=True):
+                    if any(cell.strip() for cell in row):
+                        widths.append(len(row))
+                        if len(widths) == 20:
+                            break
+        except csv.Error:
+            continue
+        if widths and widths[0] >= 2:
+            score = widths.count(widths[0])
+            if score > best_score:
+                best_delimiter, best_score = delimiter, score
+    return encoding, best_delimiter
+
+
+def _csv_rows(path: Path, parser_profile_id: str) -> Iterator[list[str] | list[TabularCell]]:
+    encoding = None
+    try:
+        encoding, delimiter = resolve_csv_format(path, parser_profile_id)
+        with path.open(encoding=encoding, newline="") as stream:
+            reader = csv.reader(stream, delimiter=delimiter, strict=True)
+            header = next(reader, None)
+            if not header:
+                raise TabularInputError("CSV header is missing or empty")
+            yield header
+            for row in reader:
+                yield [TabularCell(text) for text in row]
+    except UnicodeDecodeError:
+        if encoding == "utf-8-sig":
+            raise TabularInputError("CSV is not valid UTF-8") from None
+        if encoding == "gb18030":
+            raise TabularInputError("CSV is not valid GB18030") from None
+        raise TabularInputError("CSV encoding is invalid or corrupted") from None
+    except csv.Error:
+        raise TabularInputError("CSV could not be parsed") from None
+
+
+class _XmlReader:
+    def __init__(self, stream: BinaryIO, budget: "_WorkbookZip", expected_size: int):
+        self.stream = stream
+        self.budget = budget
+        self.expected_size = expected_size
+        self.size = 0
+        self.tail = b""
+
+    def read(self, size: int) -> bytes:
+        chunk = self.stream.read(min(size, _CHUNK_SIZE))
+        self.size += len(chunk)
+        self.budget.total_uncompressed += len(chunk)
+        if self.budget.total_uncompressed > MAX_XLSX_UNCOMPRESSED_BYTES:
+            raise TabularLimitError("Excel uncompressed size exceeds 48 MiB")
+        if not chunk and self.size != self.expected_size:
+            raise TabularInputError("Excel ZIP member size does not match its contents")
+
+        # Removing NUL padding also catches the ASCII markers in UTF-16/32 XML.
+        scanned = self.tail + chunk.replace(b"\x00", b"")
+        if _UNSAFE_XML.search(scanned):
+            raise TabularInputError("Unsafe XML declaration in workbook")
+        self.tail = scanned[-8:]
+        return chunk
+
+
+class _WorkbookZip:
+    def __init__(self, archive: zipfile.ZipFile):
+        self.archive = archive
+        self.members: dict[str, zipfile.ZipInfo] = {}
+        self.total_uncompressed = 0
+        infos = archive.infolist()
+        if len(infos) > MAX_XLSX_MEMBERS:
+            raise TabularLimitError(f"Excel ZIP member count exceeds {MAX_XLSX_MEMBERS}")
+        for info in infos:
+            name = info.orig_filename
+            if info.flag_bits & 1:
+                raise TabularInputError("Encrypted ZIP member in workbook")
+            if (
+                name.startswith("/")
+                or "\\" in name
+                or ":" in name
+                or "\x00" in name
+                or ".." in name.split("/")
+                or (info.external_attr >> 16) & 0o170000 == 0o120000
+            ):
+                raise TabularInputError("Unsafe ZIP member in workbook")
+            if name in self.members:
+                raise TabularInputError("Duplicate ZIP member in workbook")
+            self.members[name] = info
+
+    def elements(self, name: str, *paths: tuple[str, ...]) -> Iterator[ET.Element]:
+        info = self.members.get(name)
+        if info is None:
+            raise TabularInputError(f"Missing workbook member: {name}")
+        if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise TabularInputError("Unsupported ZIP compression in workbook")
+
+        # ZipExtFile truncates at the declared size. Let it read through to the
+        # compressed stream's end, while _XmlReader enforces the actual budget.
+        readable_info = copy(info)
+        readable_info.file_size = sys.maxsize
+        with self.archive.open(readable_info) as stream:
+            reader = _XmlReader(stream, self, info.file_size)
+            yield from _xml_elements(reader, paths)
+
+
+def _local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _xml_elements(
+    reader: _XmlReader, paths: tuple[tuple[str, ...], ...]
+) -> Iterator[ET.Element]:
+    """Keep only the matched subtree and the open ancestors in memory."""
+    stack: list[ET.Element] = []
+    names: list[str] = []
+    depths = {len(path) for path in paths}
+    selected_depth = 0
+    try:
+        for event, element in ET.iterparse(reader, events=("start", "end")):
+            if event == "start":
+                stack.append(element)
+                names.append(_local_name(element.tag))
+                if len(stack) == 1 and names[0] != paths[0][0]:
+                    raise TabularInputError("Unexpected XML root in workbook")
+                if not selected_depth and len(stack) in depths and tuple(names) in paths:
+                    selected_depth = len(stack)
+                continue
+
+            if len(stack) == selected_depth:
+                yield element
+                selected_depth = 0
+            stack.pop()
+            names.pop()
+            if not selected_depth:
+                element.clear()
+                if stack:
+                    stack[-1].remove(element)
+    except (TabularInputError, TabularLimitError):
+        raise
+    except (ET.ParseError, LookupError, ValueError):
+        raise TabularInputError("Workbook XML could not be parsed") from None
+
+
+def _worksheet(workbook: _WorkbookZip, sheet: str | None) -> tuple[str, bool]:
+    selected = None
+    date1904 = False
+    for element in workbook.elements(
+        "xl/workbook.xml", ("workbook", "workbookPr"), ("workbook", "sheets", "sheet")
+    ):
+        if _local_name(element.tag) == "workbookPr":
+            date1904 = element.get("date1904") in {"1", "true"}
+        elif selected is None and (sheet is None or element.get("name") == sheet):
+            selected = dict(element.attrib)
+    if selected is None:
+        if sheet is not None:
+            raise TabularInputError(f"Worksheet not found: {sheet}")
+        raise TabularInputError("Workbook has no worksheets")
+    relation_id = next(
+        (value for key, value in selected.items() if _local_name(key) == "id"), None
+    )
+    target = None
+    for relation in workbook.elements(
+        "xl/_rels/workbook.xml.rels", ("Relationships", "Relationship")
+    ):
+        if relation_id is None or relation.get("Id") != relation_id:
+            continue
+        target = relation.get("Target")
+        if not target or relation.get("TargetMode") == "External" or "\\" in target or ":" in target:
+            raise TabularInputError("Unsafe worksheet relationship target")
+    if target is None:
+        raise TabularInputError("Worksheet relationship is missing")
+    name = posixpath.normpath(target[1:] if target.startswith("/") else f"xl/{target}")
+    if not name.startswith("xl/"):
+        raise TabularInputError("Unsafe worksheet relationship target")
+    if name not in workbook.members:
+        raise TabularInputError("Worksheet ZIP member is missing")
+    return name, date1904
+
+
+def _rich_text(element: ET.Element | None) -> str:
+    if element is None:
+        return ""
+    parts = []
+    for child in element:
+        name = _local_name(child.tag)
+        if name == "t":
+            parts.append(child.text or "")
+        elif name == "r":
+            parts.extend(node.text or "" for node in child if _local_name(node.tag) == "t")
+    return "".join(parts)
+
+
+def _date_styles(workbook: _WorkbookZip) -> dict[int, bool]:
+    if "xl/styles.xml" not in workbook.members:
+        return {}
+    formats: dict[int, bool] = {}
+    xfs = []
+    for element in workbook.elements(
+        "xl/styles.xml",
+        ("styleSheet", "numFmts", "numFmt"),
+        ("styleSheet", "cellXfs", "xf"),
+    ):
+        try:
+            fmt_id = int(element.get("numFmtId", "0"))
+        except ValueError:
+            raise TabularInputError("Invalid workbook number format ID") from None
+        if _local_name(element.tag) == "xf":
+            xfs.append(fmt_id)
+        else:
+            cleaned = _FORMAT_LITERALS.sub("", element.get("formatCode", "")).lower()
+            if re.search("[ymdhs]", cleaned):
+                formats[fmt_id] = bool(re.search("[hs]", cleaned))
+    formats.update(dict.fromkeys(_DATE_FORMATS, False))
+    formats.update(dict.fromkeys(_DATETIME_FORMATS, True))
+    return {index: formats[fmt] for index, fmt in enumerate(xfs) if fmt in formats}
+
+
+def format_timestamp(value: datetime) -> str:
+    if value.microsecond == 0:
+        return value.isoformat(timespec="seconds")
+    if value.microsecond % 1000 == 0:
+        return value.isoformat(timespec="milliseconds")
+    return value.isoformat(timespec="microseconds")
+
+
+def _excel_datetime(value: Decimal, raw: str, *, date1904: bool, has_time: bool) -> str:
+    try:
+        with localcontext() as context:
+            context.prec = max(context.prec, len(value.as_tuple().digits) + 8)
+            days = value.to_integral_value(rounding=ROUND_FLOOR)
+            # Bound the integer conversion before datetime checks its year range.
+            if not -4_000_000 <= days <= 4_000_000:
+                return raw
+            fraction = value - days
+            microseconds = int((fraction * 86_400_000_000).to_integral_value(rounding=ROUND_HALF_UP))
+        if date1904:
+            epoch = datetime(1904, 1, 1)
+        elif days == 60:
+            return "1900-02-29"
+        else:
+            epoch = datetime(1899, 12, 31 if days < 60 else 30)
+        result = epoch + timedelta(days=int(days), microseconds=microseconds)
+    except (DecimalException, OverflowError):
+        return raw
+    if not has_time and fraction == 0:
+        return result.date().isoformat()
+    return format_timestamp(result)
+
+
+def _xlsx_cell(
+    element: ET.Element, strings: list[str], date_styles: dict[int, bool], date1904: bool
+) -> TabularCell:
+    kind = element.get("t", "n")
+    children = {_local_name(child.tag): child for child in element}
+    cached = children.get("v")
+    raw = (cached.text or "") if cached is not None else ""
+    if "f" in children and (cached is None or (kind != "str" and not raw)):
+        return TabularCell("", "excel_formula_cache_missing")
+    if kind == "e":
+        return TabularCell("", "excel_formula_error")
+    if kind == "s":
+        try:
+            index = int(raw)
+            if index < 0:
+                raise IndexError
+            return TabularCell(strings[index])
+        except (ValueError, IndexError):
+            raise TabularInputError("Invalid workbook shared string index") from None
+    if kind == "inlineStr":
+        return TabularCell(_rich_text(children.get("is")))
+    if kind == "b":
+        if raw in {"1", "true"}:
+            return TabularCell("true")
+        if raw in {"0", "false"}:
+            return TabularCell("false")
+        raise TabularInputError("Invalid workbook boolean value")
+    if kind != "n" or not raw:
+        return TabularCell(raw)
+
+    try:
+        value = Decimal(raw)
+    except InvalidOperation:
+        return TabularCell(raw)
+    if not value.is_finite():
+        return TabularCell(raw)
+    try:
+        style = int(element.get("s", "0"))
+    except ValueError:
+        raise TabularInputError("Invalid worksheet cell style index") from None
+    if style in date_styles:
+        return TabularCell(_excel_datetime(value, raw, date1904=date1904, has_time=date_styles[style]))
+
+    # Compact exponents must not cause unbounded allocation during expansion.
+    exponent = value.as_tuple().exponent
+    if max(value.adjusted() + 1, -exponent) > max(400, len(raw)):
+        raise TabularLimitError("Excel number exceeds the decimal expansion limit")
+    return TabularCell(format(value, "f"))
+
+
+def _xlsx_cells(
+    row: ET.Element, strings: list[str], date_styles: dict[int, bool], date1904: bool
+) -> dict[int, TabularCell]:
+    cells = {}
+    column = -1
+    for element in row:
+        if _local_name(element.tag) != "c":
+            continue
+        reference = element.get("r")
+        if reference is None:
+            column += 1
+        else:
+            match = _CELL_REF.fullmatch(reference)
+            if not match:
+                raise TabularInputError("Invalid worksheet cell reference")
+            letters = match[1]
+            if len(letters) > 2:
+                raise TabularLimitError(f"Column count exceeds {MAX_COLUMNS}")
+            column = 0
+            for letter in letters:
+                column = 26 * column + ord(letter) - ord("A") + 1
+            column -= 1
+        if column >= MAX_COLUMNS:
+            raise TabularLimitError(f"Column count exceeds {MAX_COLUMNS}")
+        if column in cells:
+            raise TabularInputError("Duplicate worksheet cell reference")
+        cells[column] = _xlsx_cell(element, strings, date_styles, date1904)
+    return cells
+
+
+def _xlsx_rows(path: Path, sheet: str | None) -> Iterator[list[str] | list[TabularCell]]:
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            workbook = _WorkbookZip(archive)
+            sheet_name, date1904 = _worksheet(workbook, sheet)
+            strings = []
+            if "xl/sharedStrings.xml" in workbook.members:
+                strings = [
+                    _rich_text(item)
+                    for item in workbook.elements("xl/sharedStrings.xml", ("sst", "si"))
+                ]
+            date_styles = _date_styles(workbook)
+
+            width = 0
+            for element in workbook.elements(sheet_name, ("worksheet", "sheetData", "row")):
+                cells = _xlsx_cells(element, strings, date_styles, date1904)
+                element.clear()
+                if not width:
+                    if not any(cell.text or cell.issue for cell in cells.values()):
+                        continue
+                    if any(cell.issue is not None for cell in cells.values()):
+                        raise TabularInputError("Worksheet header contains an uncached or error formula")
+                    width = 1 + max(index for index, cell in cells.items() if cell.text)
+                    yield [cells.get(index, _EMPTY_CELL).text for index in range(width)]
+                else:
+                    last = max(
+                        (index for index, cell in cells.items() if cell.text or cell.issue), default=-1
+                    )
+                    if last >= 0:
+                        yield [cells.get(index, _EMPTY_CELL) for index in range(max(width, last + 1))]
+            if not width:
+                raise TabularInputError("Worksheet header is missing or empty")
+    except (zipfile.BadZipFile, OSError, EOFError, NotImplementedError, zlib.error):
+        raise TabularInputError("Excel ZIP could not be read") from None
+
+
+def iter_tabular_rows(
+    path: Path, *, parser_profile_id: str, sheet: str | None = None
+) -> Iterator[list[str] | list[TabularCell]]:
+    """Yield the header first, followed by the decoded data rows."""
+    if not isinstance(parser_profile_id, str) or parser_profile_id not in SUPPORTED_PARSER_PROFILES:
+        raise TabularInputError("Unsupported parser profile")
+    if parser_profile_id in XLSX_PARSER_PROFILES:
+        yield from _xlsx_rows(path, sheet)
+    else:
+        if sheet is not None:
+            raise TabularInputError("CSV inputs do not support worksheet selection")
+        yield from _csv_rows(path, parser_profile_id)

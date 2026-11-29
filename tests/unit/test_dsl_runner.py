@@ -1,12 +1,19 @@
+import csv
+import json
+import sys
 from hashlib import sha256
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
 from agent_app import config
 from agent_app.dsl.validator import validate_plan
+from agent_app import runtime_core
+from agent_app.runtime_core import dsl_engine, profile as core_profile
 from agent_app.runtime_core.profile import profile_csv_path
-from agent_app.sandbox.dsl_runner import DslRunnerError, run_dsl_plan
+from agent_app.sandbox.dsl_runner import DslRunnerError, _verify_snapshot_profile, run_dsl_plan
 from agent_app.sandbox.executor import RunResult, SandboxExecutor
 from agent_app.schemas import Context, PlanOut, ProfileOut
 from agent_app.storage.db import RunStore
@@ -125,6 +132,20 @@ def test_dsl_runner_rejects_kind_mismatch_with_cached_profile(frozen_run):
     executor.run_container.assert_not_called()
 
 
+def test_dsl_runner_preflights_header_larger_than_default_csv_field_limit(frozen_run):
+    store, _, record, args = frozen_run
+    long_header = "n" * 131_073
+    raw = f"{long_header},amount\natlas,1\n".encode()
+    profile = args["profiles"]["tiny"]
+    profile.columns[0].label = long_header[:128]
+    previous_limit = csv.field_size_limit(131_072)
+    try:
+        _verify_snapshot_profile(store, record.dataset, profile, raw)
+        assert csv.field_size_limit() >= config.INPUT_MAX_BYTES
+    finally:
+        csv.field_size_limit(previous_limit)
+
+
 @pytest.mark.parametrize(
     ("exit_code", "error_code", "expected"),
     [(2, "EXEC_ERROR", "EXEC_ERROR"), (3, "EXEC_ERROR", "RESOURCE_LIMIT"), (3, "TIMEOUT", "TIMEOUT")],
@@ -142,3 +163,55 @@ def test_dsl_runner_maps_interpreter_exits_only_after_exec_error(frozen_run, exi
 
     assert error.value.code == expected
     assert store.get_run(run_id)["error_code"] == expected
+
+
+def test_dsl_runner_records_corrupt_gb18030_as_input_invalid(frozen_run, tmp_path, monkeypatch, capsys):
+    store, source, _, args = frozen_run
+    source.write_bytes(b"name,amount\natlas,\xff\n")
+    record = ingest_csv(
+        source, store, args["inputs_root"], session_id="alice", dataset_id="tiny",
+        parser_profile_id="csv_gb18030_v1",
+    )
+    ctx = args["ctx"].model_copy(update={"datasets": [record.dataset]})
+    args.update(ctx=ctx, validated=validate_plan(args["validated"].plan, ctx=ctx, profiles=args["profiles"]))
+
+    monkeypatch.setitem(sys.modules, "runtime_core", runtime_core)
+    monkeypatch.setitem(sys.modules, "runtime_core.dsl_engine", dsl_engine)
+    monkeypatch.setitem(sys.modules, "runtime_core.profile", core_profile)
+    entrypoint_path = Path(__file__).resolve().parents[2] / "docker" / "sandbox" / "entrypoint.py"
+    spec = spec_from_file_location("sandbox_entrypoint", entrypoint_path)
+    entrypoint = module_from_spec(spec)
+    spec.loader.exec_module(entrypoint)
+    sandbox_dir = tmp_path / "sandbox"
+    sandbox_dir.mkdir()
+    for name in ("JOB_DIR", "IN_DIR", "OUT_DIR"):
+        monkeypatch.setattr(entrypoint, name, sandbox_dir)
+
+    def run_entrypoint(ticket, *, inputs, run_id, **_):
+        for name, raw in inputs.items():
+            (sandbox_dir / name).write_bytes(raw)
+        (sandbox_dir / "ticket.json").write_text(json.dumps(ticket), encoding="utf-8")
+        with pytest.raises(dsl_engine.DslInputError, match="CSV is not valid GB18030"):
+            dsl_engine.execute_dsl_job(ticket, sandbox_dir, sandbox_dir)
+        previous_limit = csv.field_size_limit()
+        try:
+            with pytest.raises(SystemExit) as status:
+                entrypoint.main()
+        finally:
+            csv.field_size_limit(previous_limit)
+        assert status.value.code == 4
+        assert capsys.readouterr().err == "DSL_ERROR:INPUT_INVALID:CSV is not valid GB18030\n"
+        store.create_run(run_id, session_id="alice")
+        store.finish_run(run_id, "FAILED", "EXEC_ERROR")
+        return RunResult(run_id, IMAGE_ID, exit_code=status.value.code, error_code="EXEC_ERROR")
+
+    executor = Mock(spec=SandboxExecutor)
+    executor.run_container.side_effect = run_entrypoint
+    hint = "DSL input could not be decoded or parsed"
+    with pytest.raises(DslRunnerError, match=hint) as error:
+        run_dsl_plan(executor, store, IMAGE_ID, **args)
+
+    assert error.value.code == "INPUT_INVALID"
+    assert error.value.container_triggered
+    run = store.get_run(ctx.run_id)
+    assert (run["status"], run["error_code"], run["error_hint"]) == ("FAILED", "INPUT_INVALID", hint)

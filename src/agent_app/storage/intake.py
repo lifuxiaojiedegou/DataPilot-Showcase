@@ -1,4 +1,4 @@
-"""Content-addressed CSV snapshots and session-scoped access."""
+"""Content-addressed dataset snapshots and session-scoped access."""
 
 import os
 import stat
@@ -13,12 +13,13 @@ from tempfile import NamedTemporaryFile
 from pydantic import ValidationError
 
 from agent_app import config
-from agent_app.runtime_core.profile import SUPPORTED_PARSER_PROFILES
+from agent_app.runtime_core.tabular import CSV_PARSER_PROFILES, XLSX_PARSER_PROFILES
 from agent_app.sandbox.collector import is_link_or_reparse
 from agent_app.schemas import Dataset, FailureCode
 from agent_app.storage.db import RunStore
 
 _CHUNK_SIZE = 64 * 1024
+_XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 _BINARY_SIGNATURES = (
     b"\x7fELF", b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff",
     b"GIF87a", b"GIF89a", b"%PDF-", b"PK\x03\x04", b"PK\x05\x06",
@@ -105,6 +106,41 @@ def _read_snapshot(
     return raw
 
 
+def ingest_dataset(
+    source_path: str | Path,
+    store: RunStore,
+    inputs_root: str | Path,
+    *,
+    session_id: str,
+    dataset_id: str | None = None,
+    parser_profile_id: str | None = None,
+    sheet: str | None = None,
+) -> DatasetRecord:
+    source_path = Path(source_path)
+    extension = source_path.suffix.lower()
+    if extension == ".csv":
+        profiles, default_profile = CSV_PARSER_PROFILES, "csv_utf8_v1"
+        if sheet is not None:
+            raise IntakeError("INPUT_INVALID", "CSV does not support sheet selection")
+    elif extension == ".xlsx":
+        profiles, default_profile = XLSX_PARSER_PROFILES, "xlsx_ooxml_v1"
+        if sheet is not None and (
+            not isinstance(sheet, str) or not 1 <= len(sheet) <= 128
+            or any(ord(char) < 32 or char == "\x7f" for char in sheet)
+        ):
+            raise IntakeError("INPUT_INVALID", "Invalid worksheet name")
+    else:
+        raise IntakeError("INPUT_INVALID", "Input file must have a .csv or .xlsx extension")
+    if parser_profile_id is None:
+        parser_profile_id = default_profile
+    if not isinstance(parser_profile_id, str) or parser_profile_id not in profiles:
+        raise IntakeError("INPUT_INVALID", "Unsupported parser profile ID for input format")
+    return _ingest_snapshot(
+        source_path, store, inputs_root, session_id=session_id, dataset_id=dataset_id,
+        parser_profile_id=parser_profile_id, sheet=sheet,
+    )
+
+
 def ingest_csv(
     source_path: str | Path,
     store: RunStore,
@@ -114,12 +150,37 @@ def ingest_csv(
     dataset_id: str | None = None,
     parser_profile_id: str = "csv_utf8_v1",
 ) -> DatasetRecord:
-    if not isinstance(parser_profile_id, str) or parser_profile_id not in SUPPORTED_PARSER_PROFILES:
+    if not isinstance(parser_profile_id, str) or parser_profile_id not in CSV_PARSER_PROFILES:
         raise IntakeError("INPUT_INVALID", "Unsupported parser profile ID")
     source_path = Path(source_path)
-    if source_path.suffix.lower() == ".xlsx":
+    extension = source_path.suffix.lower()
+    if extension == ".xlsx":
         raise IntakeError("INPUT_INVALID", "Excel (.xlsx) intake is scheduled for M2")
+    if extension == ".csv":
+        return ingest_dataset(
+            source_path, store, inputs_root, session_id=session_id, dataset_id=dataset_id,
+            parser_profile_id=parser_profile_id,
+        )
+    # M1 callers could pass CSV content under a different filename.
+    return _ingest_snapshot(
+        source_path, store, inputs_root, session_id=session_id, dataset_id=dataset_id,
+        parser_profile_id=parser_profile_id, sheet=None,
+    )
 
+
+def _ingest_snapshot(
+    source_path: Path,
+    store: RunStore,
+    inputs_root: str | Path,
+    *,
+    session_id: str,
+    dataset_id: str | None,
+    parser_profile_id: str,
+    sheet: str | None,
+) -> DatasetRecord:
+    is_xlsx = parser_profile_id in XLSX_PARSER_PROFILES
+    extension = ".xlsx" if is_xlsx else ".csv"
+    media_type = _XLSX_MEDIA_TYPE if is_xlsx else "text/csv"
     inputs_root = Path(inputs_root).absolute()
     digest = sha256()
     byte_size = 0
@@ -132,9 +193,13 @@ def ingest_csv(
             except OSError as exc:
                 raise IntakeError("INPUT_INVALID", "Could not open input as a regular file") from exc
             chunk = source.read(_CHUNK_SIZE)
-            if not chunk:
-                raise IntakeError("INPUT_INVALID", "Input file is empty")
-            _check_header(chunk[:512])
+            if is_xlsx:
+                if chunk[:4] != b"PK\x03\x04":
+                    raise IntakeError("INPUT_INVALID", "Excel (.xlsx) file must start with a ZIP signature")
+            else:
+                if not chunk:
+                    raise IntakeError("INPUT_INVALID", "Input file is empty")
+                _check_header(chunk[:512])
 
             inputs_root.mkdir(parents=True, exist_ok=True)
             _check_inputs_root(inputs_root)
@@ -153,13 +218,13 @@ def ingest_csv(
             dataset = Dataset(
                 id=f"ds_{checksum[:12]}" if dataset_id is None else dataset_id,
                 sha256=checksum,
-                sheet=None,
+                sheet=sheet,
                 parser_profile_id=parser_profile_id,
             )
         except ValidationError as exc:
             raise IntakeError("INPUT_INVALID", "Invalid dataset ID or parser profile ID") from exc
 
-        stored_path = inputs_root / f"{checksum}.csv"
+        stored_path = inputs_root / f"{checksum}{extension}"
         # A hard link publishes the completed file atomically without replacing another snapshot.
         try:
             os.link(temp_path, stored_path)
@@ -172,7 +237,7 @@ def ingest_csv(
         try:
             version = store.register_dataset(
                 session_id, dataset.id, checksum, stored_path, byte_size, source_path.name,
-                parser_profile_id=parser_profile_id,
+                parser_profile_id=parser_profile_id, sheet=sheet, media_type=media_type,
             )
         except BaseException:
             if created_snapshot:

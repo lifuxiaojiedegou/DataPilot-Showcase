@@ -1,6 +1,5 @@
-"""Deterministic CSV execution for the audited M1 operations."""
+"""Deterministic tabular execution for the audited M1 operations."""
 
-import csv
 import json
 import math
 import operator
@@ -8,13 +7,25 @@ import re
 import warnings
 from collections import Counter
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
 from hashlib import sha256
 from pathlib import Path
 
-from .profile import MAX_CELLS, MAX_ROWS, _HEADER_CONTROLS, _INTEGER, _classify_cell
+from .profile import _HEADER_CONTROLS, _INTEGER, _classify_cell
+from .tabular import (
+    MAX_CELLS,
+    MAX_COLUMNS,
+    MAX_ROWS,
+    XLSX_PARSER_PROFILES,
+    TabularCell,
+    TabularInputError,
+    TabularLimitError,
+    format_timestamp,
+    iter_tabular_rows,
+)
 
 
 DSL_ENGINE_VERSION = "dsl_m1_v1"
@@ -34,8 +45,18 @@ class DslExecutionError(ValueError):
     """The ticket or source data could not be executed."""
 
 
+class DslInputError(DslExecutionError):
+    """The input dataset could not be decoded or parsed."""
+
+
 class DslLimitError(DslExecutionError):
     """Execution exceeded an audited limit."""
+
+
+class _ExcelTimestamp(datetime):
+    """A datetime that retains the source format for output serialization."""
+
+    __slots__ = ()
 
 
 @dataclass(slots=True)
@@ -50,7 +71,7 @@ class _Table:
     rows: list[_Row]
 
 
-def _parse_cell(cell: str, kind: str) -> Cell:
+def _parse_cell(cell: str, kind: str, *, is_xlsx: bool = False) -> Cell:
     stripped = cell.strip()
     if not stripped or kind == "unknown":
         return None
@@ -69,7 +90,8 @@ def _parse_cell(cell: str, kind: str) -> Cell:
             if value.isoformat() == stripped:
                 return value
         if kind == "timestamp":
-            return datetime.fromisoformat(stripped)
+            timestamp_type = _ExcelTimestamp if is_xlsx else datetime
+            return timestamp_type.fromisoformat(stripped)
     except ValueError:
         return None
     if kind == "boolean" and stripped.lower() in {"true", "false"}:
@@ -78,35 +100,57 @@ def _parse_cell(cell: str, kind: str) -> Cell:
         return None
     if kind == "text":
         return cell
-    raise DslExecutionError("CSV cell does not match its frozen kind")
+    raise DslExecutionError("Input cell does not match its frozen kind")
 
 
-def _load_csv(in_dir: Path, dataset_id: str, profile: dict) -> _Table:
+def _load_dataset(
+    in_dir: Path, dataset: dict, profile: dict, *, cell_budget_remaining: int,
+) -> tuple[_Table, int]:
+    dataset_id = dataset["id"]
     if not _DATASET_ID.fullmatch(dataset_id) or profile["dataset_id"] != dataset_id:
         raise DslExecutionError("Invalid frozen dataset identifier")
     kinds = {item["id"]: item["kind"] for item in profile["columns"]}
     if list(kinds) != [f"c{index:02d}" for index in range(1, len(kinds) + 1)]:
         raise DslExecutionError("Frozen profile column positions are invalid")
+    parser_profile_id = dataset["parser_profile_id"]
+    is_xlsx = parser_profile_id in XLSX_PARSER_PROFILES
+    extension = "xlsx" if is_xlsx else "csv"
+    source_name = "Worksheet" if is_xlsx else "CSV"
     rows = []
-    with (in_dir / f"{dataset_id}.csv").open(encoding="utf-8-sig", newline="") as stream:
-        reader = csv.reader(stream, strict=True)
-        header = next(reader, None)
-        labels = [_HEADER_CONTROLS.sub(" ", label).strip()[:128] for label in header or ()]
-        if not header or labels != [column["label"] for column in profile["columns"]]:
-            raise DslExecutionError("CSV header does not match the frozen profile")
-        for cells in reader:
-            if len(rows) >= MAX_ROWS or (len(rows) + 1) * len(kinds) > MAX_CELLS:
-                raise DslLimitError("CSV exceeds the execution row or cell limit")
-            if len(cells) > len(kinds):
-                raise DslExecutionError("CSV row does not match the frozen profile width")
-            cells.extend([""] * (len(kinds) - len(cells)))
-            rows.append(_Row({
-                column: _parse_cell(cell, kind)
-                for (column, kind), cell in zip(kinds.items(), cells)
-            }))
+    cells_consumed = 0
+    try:
+        reader = iter_tabular_rows(
+            in_dir / f"{dataset_id}.{extension}",
+            parser_profile_id=parser_profile_id,
+            sheet=dataset.get("sheet"),
+        )
+        with closing(reader):
+            header = next(reader, None)
+            if header and len(header) > MAX_COLUMNS:
+                raise DslLimitError(f"Column count exceeds {MAX_COLUMNS}")
+            labels = [_HEADER_CONTROLS.sub(" ", label).strip()[:128] for label in header or ()]
+            if not header or labels != [column["label"] for column in profile["columns"]]:
+                raise DslExecutionError(f"{source_name} header does not match the frozen profile")
+            for cells in reader:
+                cells_consumed += max(len(kinds), len(cells))
+                if len(rows) >= MAX_ROWS or cells_consumed > cell_budget_remaining:
+                    raise DslLimitError(f"{source_name} exceeds the execution row or cell limit")
+                if len(cells) > MAX_COLUMNS:
+                    raise DslLimitError(f"Row field count exceeds {MAX_COLUMNS}")
+                if len(cells) > len(kinds):
+                    raise DslExecutionError(f"{source_name} row does not match the frozen profile width")
+                cells.extend([TabularCell("")] * (len(kinds) - len(cells)))
+                rows.append(_Row({
+                    column: _parse_cell(cell.text, kind, is_xlsx=is_xlsx) if cell.issue is None else None
+                    for (column, kind), cell in zip(kinds.items(), cells)
+                }))
+    except TabularInputError as exc:
+        raise DslInputError(str(exc)) from exc
+    except TabularLimitError as exc:
+        raise DslLimitError(str(exc)) from exc
     if len(rows) != profile["row_count"]:
-        raise DslExecutionError("CSV row count does not match the frozen profile")
-    return _Table(kinds, rows)
+        raise DslExecutionError(f"{source_name} row count does not match the frozen profile")
+    return _Table(kinds, rows), cells_consumed
 
 
 def _operand(value, kind: str):
@@ -294,6 +338,8 @@ def _field_value(value: Cell, field: dict):
     if kind == "string":
         if isinstance(value, str):
             return value
+        if isinstance(value, _ExcelTimestamp):
+            return format_timestamp(value)
         if isinstance(value, date):
             return value.isoformat()
     if kind == "boolean" and type(value) is bool:
@@ -442,14 +488,19 @@ def execute_dsl_job(ticket: dict, in_dir: Path, out_dir: Path) -> None:
     """Execute the frozen ticket. The host independently audits all output artifacts."""
     try:
         plan = ticket["plan"]
-        datasets = {dataset["id"] for dataset in ticket["datasets"]}
         remaining = Counter(step["inputs"][0] for step in plan["steps"])
         remaining[plan["result"]["source"]] += 1
         tables = {}
+        cell_budget_remaining = MAX_CELLS
+        for dataset in ticket["datasets"]:
+            dataset_id = dataset["id"]
+            tables[dataset_id], cells_consumed = _load_dataset(
+                in_dir, dataset, ticket["profiles"][dataset_id],
+                cell_budget_remaining=cell_budget_remaining,
+            )
+            cell_budget_remaining -= cells_consumed
         for step in plan["steps"]:
             source, = step["inputs"]
-            if source in datasets and source not in tables:
-                tables[source] = _load_csv(in_dir, source, ticket["profiles"][source])
             result = _run_step(tables[source], step)
             if remaining[step["id"]]:
                 tables[step["id"]] = result
@@ -459,5 +510,5 @@ def execute_dsl_job(ticket: dict, in_dir: Path, out_dir: Path) -> None:
         _write_outputs(ticket, plan["result"], tables[plan["result"]["source"]], out_dir)
     except DslExecutionError:
         raise
-    except (ArithmeticError, csv.Error, ImportError, KeyError, OSError, StopIteration, TypeError, ValueError):
-        raise DslExecutionError("Frozen ticket, CSV data or result could not be processed") from None
+    except (ArithmeticError, ImportError, KeyError, OSError, StopIteration, TypeError, ValueError):
+        raise DslExecutionError("Frozen ticket, tabular data or result could not be processed") from None
