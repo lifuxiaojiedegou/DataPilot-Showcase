@@ -9,6 +9,7 @@ from datetime import date, datetime
 from math import isfinite
 from typing import Literal
 
+from agent_app.runtime_core.metrics import METRIC_REGISTRY, metric_output_kind
 from agent_app.schemas import (
     Alignment, BasisCard, Calendar, Context, Filter, Kind, OutputSpec, PerItemFilter, PlanOut,
     ProfileOut, Step,
@@ -36,14 +37,15 @@ _OPTIONS_BY_OP = {
     "calendar_diff": {"calendar", "date_column", "group_by"},
     "clean": {"cleaning"},
     "align": {"alignment"},
-    "metric": {"metrics"},
+    "metric": {"metrics", "calendar", "date_column", "group_by"},
+    "period_shift": {"period_shift"},
 }
 SUPPORTED_OPS = M2_SUPPORTED_OPS = M1_SUPPORTED_OPS = frozenset(_OPTIONS_BY_OP)
 
 PlanErrorCode = Literal["SCHEMA_INVALID", "COLUMN_MISMATCH", "TYPE_ERROR", "POLICY_DENIED", "BUDGET_EXHAUSTED"]
 ColumnRef = tuple[str, str]
 ColumnOrigin = ColumnRef | None
-_DIFFERENCE_UNIT_ERROR = "Difference operands and output must have compatible units"
+UnitCheck = tuple[Literal["difference", "relative_change"], ColumnRef, ColumnRef, ColumnRef]
 
 
 class PlanValidationError(ValueError):
@@ -103,7 +105,7 @@ def _validate_filters(filters: Sequence[Filter], schema: Mapping[str, Kind]) -> 
 
 
 def _calendar(step: Step) -> Calendar | None:
-    if step.op == "calendar_diff":
+    if step.op in {"calendar_diff", "metric"}:
         return step.options.calendar
     if step.op == "clean" and step.options.cleaning.clean_rule == "calendar_neighbor_spike":
         return step.options.cleaning.calendar
@@ -174,6 +176,61 @@ def _align_schema(step: Step, left_schema: dict[str, Kind], right_schema: dict[s
     return result
 
 
+def _metric_schema(step: Step, schema: Mapping[str, Kind], calendar_schema: Mapping[str, Kind]) -> dict[str, Kind]:
+    options = step.options
+    if any(call.name not in METRIC_REGISTRY for call in options.metrics):
+        raise PlanValidationError("POLICY_DENIED", "The metric is outside the audited financial metric registry")
+    specs = [METRIC_REGISTRY[call.name] for call in options.metrics]
+    mode = specs[0].mode
+    if any(spec.mode != mode for spec in specs):
+        raise PlanValidationError("SCHEMA_INVALID", "A metric step cannot mix row and series metrics")
+    if mode == "series" and step.columns:
+        raise PlanValidationError("SCHEMA_INVALID", "Series metric steps must use empty step columns")
+    group_by = options.group_by or []
+    if len(group_by) > 4 or len(set(group_by)) != len(group_by):
+        raise PlanValidationError("SCHEMA_INVALID", "Metric grouping allows up to four distinct columns")
+    if options.date_column is not None and _column(schema, options.date_column) != "date":
+        raise PlanValidationError("TYPE_ERROR", "Metric date columns must have date kind")
+    if options.calendar is not None and _column(calendar_schema, options.calendar.date_column) != "date":
+        raise PlanValidationError("TYPE_ERROR", "Calendar date columns must have date kind")
+    group_kinds = {column_id: _column(schema, column_id) for column_id in group_by}
+    result = group_kinds if mode == "series" else {column_id: schema[column_id] for column_id in step.columns}
+    for call, spec in zip(options.metrics, specs):
+        if (
+            (spec.requires_calendar and options.calendar is None)
+            or (not spec.allows_calendar and options.calendar is not None)
+            or spec.requires_date_column != (options.date_column is not None)
+            or (not spec.allows_group_by and options.group_by is not None)
+            or spec.requires_frequency != (call.frequency is not None)
+            or spec.requires_periods_per_year != (call.periods_per_year is not None)
+            or spec.requires_risk_free != (call.risk_free is not None)
+            or len(call.fields) != spec.field_count
+            or not spec.accepts_auxiliary_count(len(call.auxiliary_outputs))
+        ):
+            raise PlanValidationError("SCHEMA_INVALID", f"Metric options do not match {call.name} requirements")
+        risk_free = call.risk_free
+        if group_by and (
+            options.date_column in group_by
+            or set(group_by).intersection(call.fields)
+            or (risk_free is not None and risk_free.column in group_by)
+        ):
+            raise PlanValidationError("SCHEMA_INVALID", "Metric group columns must be distinct from date, value, and risk-free columns")
+        kinds = [_column(schema, column_id) for column_id in call.fields]
+        if any(kind not in _NUMERIC_KINDS for kind in kinds):
+            raise PlanValidationError("TYPE_ERROR", "Financial metrics require numeric input fields")
+        if risk_free is not None:
+            if (risk_free.method == "explicit_zero") != (risk_free.column is None):
+                raise PlanValidationError("SCHEMA_INVALID", "Only explicit_zero requires a null risk-free column")
+            if risk_free.column is not None and _column(schema, risk_free.column) not in _NUMERIC_KINDS:
+                raise PlanValidationError("TYPE_ERROR", "Risk-free rates require a numeric input field")
+        outputs = [call.output, *call.auxiliary_outputs]
+        if len(set(outputs)) != len(outputs) or any(output in result for output in outputs):
+            raise PlanValidationError("COLUMN_MISMATCH", "Metric output columns must be unique")
+        result[call.output] = metric_output_kind(call.name, kinds)
+        result.update(zip(call.auxiliary_outputs, spec.aux_kinds))
+    return result
+
+
 def _step_schema(step: Step, schema: dict[str, Kind], calendar_schema: Mapping[str, Kind]) -> dict[str, Kind]:
     options = step.options
     if step.op == "select":
@@ -207,6 +264,18 @@ def _step_schema(step: Step, schema: dict[str, Kind], calendar_schema: Mapping[s
             if not _compatible_operand(rule.value, kind) or (kind == "integer" and type(rule.value) is not int):
                 raise PlanValidationError("TYPE_ERROR", "A fill value does not match its column kind")
         return schema.copy()
+    if step.op == "period_shift":
+        shift = options.period_shift
+        period_kinds = {"date", "text", "integer"} if shift.unit == "year" else {"date", "text"}
+        if _column(schema, shift.period_column) not in period_kinds:
+            raise PlanValidationError("TYPE_ERROR", "The period column kind does not match the shift unit")
+        if len(set(shift.group_keys)) != len(shift.group_keys) or shift.period_column in shift.group_keys:
+            raise PlanValidationError("SCHEMA_INVALID", "Period shift group keys must be distinct from each other and the period")
+        for column_id in shift.group_keys:
+            _column(schema, column_id)
+        if len(set(shift.aliases)) != len(shift.aliases) or any(alias in schema for alias in shift.aliases):
+            raise PlanValidationError("COLUMN_MISMATCH", "Period shift aliases must be unique and new to the schema")
+        return {**schema, **{alias: _column(schema, column_id) for column_id, alias in zip(shift.columns, shift.aliases)}}
     if step.op == "calendar_diff":
         group_kinds = _calendar_groups(
             schema, calendar_schema, options.calendar, options.date_column, options.group_by,
@@ -228,20 +297,7 @@ def _step_schema(step: Step, schema: dict[str, Kind], calendar_schema: Mapping[s
             return {**schema, "is_spike": "boolean"}
         return schema.copy()
     if step.op == "metric":
-        result = {column_id: schema[column_id] for column_id in step.columns}
-        for call in options.metrics:
-            if call.name != "difference":
-                raise PlanValidationError("POLICY_DENIED", "The metric is outside the M2 allowlist")
-            if (len(call.fields) != 2 or call.auxiliary_outputs or call.frequency is not None
-                    or call.periods_per_year is not None or call.risk_free is not None):
-                raise PlanValidationError("SCHEMA_INVALID", "Difference requires exactly two fields and no additional parameters")
-            if call.output in result:
-                raise PlanValidationError("COLUMN_MISMATCH", "Metric output columns must be unique")
-            kinds = {_column(schema, column_id) for column_id in call.fields}
-            if not kinds <= _NUMERIC_KINDS:
-                raise PlanValidationError("TYPE_ERROR", "Difference requires numeric fields")
-            result[call.output] = "decimal" if "decimal" in kinds else "integer"
-        return result
+        return _metric_schema(step, schema, calendar_schema)
 
     result = {column_id: _column(schema, column_id) for column_id in options.group_by}
     for item in options.aggregations:
@@ -266,7 +322,7 @@ def _step_schema(step: Step, schema: dict[str, Kind], calendar_schema: Mapping[s
 
 def _validate_result(
     result: OutputSpec, schemas: Mapping[str, dict[str, Kind]], result_refs: Mapping[str, ColumnRef],
-    differences: Sequence[tuple[ColumnRef, ColumnRef, ColumnRef]], count_refs: set[ColumnRef],
+    unit_checks: Sequence[UnitCheck], count_refs: set[ColumnRef],
 ) -> None:
     if result.kind == "decision":
         raise PlanValidationError("POLICY_DENIED", "Decision results are outside M2")
@@ -282,16 +338,19 @@ def _validate_result(
     for item in result.fields:
         if item.type not in _OUTPUT_TYPES[_column(schema, item.source_field)]:
             raise PlanValidationError("TYPE_ERROR", "An output field type does not match its source column kind")
-        if result.kind == "scalar" and item.type not in _NUMERIC_FIELD_TYPES:
-            raise PlanValidationError("TYPE_ERROR", "Scalar fields must be representable as numeric metric facts")
+        if result.kind == "scalar" and item.type not in _NUMERIC_FIELD_TYPES and item.unit is not None:
+            raise PlanValidationError("TYPE_ERROR", "Non-numeric scalar fields must have no unit")
         if item.unit is not None:
             declared_units.setdefault(result_refs[item.source_field], set()).add(item.unit)
-    for left, right, output in differences:
-        operand_units = [declared_units[ref] for ref in {left, right, output} if ref in declared_units]
-        if (left in count_refs) != (right in count_refs) or (
-            len(operand_units) > 1 and len(set().union(*operand_units)) > 1
-        ):
-            raise PlanValidationError("TYPE_ERROR", _DIFFERENCE_UNIT_ERROR)
+    for name, left, right, output in unit_checks:
+        refs = {left, right, output} if name == "difference" else {left, right}
+        operand_units = [declared_units[ref] for ref in refs if ref in declared_units]
+        left_count = left in count_refs or "count" in declared_units.get(left, ())
+        right_count = right in count_refs or "count" in declared_units.get(right, ())
+        if left_count != right_count or len(set().union(*operand_units)) > 1:
+            hint = ("Difference operands and output must have compatible units" if name == "difference"
+                    else "Relative change operands must have compatible units")
+            raise PlanValidationError("TYPE_ERROR", hint)
     if not fields.issuperset(result.key_columns) or any(key.column_id not in fields for key in result.order_by):
         raise PlanValidationError("COLUMN_MISMATCH", "Result keys and order must refer to output field names")
     if result.kind == "table" and not result.key_columns:
@@ -330,7 +389,8 @@ def _output_provenance(
             origins[item.output] = input_origins[item.column] if item.reducer in {"min", "max"} else None
     elif step.op == "metric":
         for call in step.options.metrics:
-            origins[call.output] = None
+            for column_id in (call.output, *call.auxiliary_outputs):
+                origins[column_id] = None
     elif step.op == "calendar_diff":
         origins[step.options.date_column] = calendar_origins[step.options.calendar.date_column]
     return origins
@@ -363,13 +423,28 @@ def _basis_card(plan: PlanOut, reachable_steps: Sequence[Step]) -> BasisCard:
     if len(deduplications) > 1 or len(alignments) > 1:
         raise PlanValidationError("SCHEMA_INVALID", "BasisCard allows at most one reachable deduplication and alignment")
     alignment = alignments[0] if alignments else None
+    calls = [call for step in reachable_steps if step.op == "metric" for call in step.options.metrics]
+    annualization_values = {call.periods_per_year for call in calls if call.periods_per_year is not None}
+    if len(annualization_values) > 1:
+        raise PlanValidationError("SCHEMA_INVALID", "Reachable metrics must have the same periods_per_year")
+    labels = [METRIC_REGISTRY[call.name].denominator_label for call in calls]
+    if any(item.reducer == "mean" for item in items):
+        labels.append("valid_non_null_rows")
+    denominators = []
+    for label in dict.fromkeys(label for label in labels if label is not None):
+        if len(", ".join([*denominators, label])) > 128:
+            break
+        denominators.append(label)
+    warnings = ["look_ahead_override"] if alignment and alignment.period_end_override_id is not None else []
+    if any(call.name == "sharpe" and call.risk_free.method == "explicit_zero" for call in calls):
+        warnings.append("explicit_zero_risk_free")
     return BasisCard(
         filters=filters,
         deduplication=deduplications[0] if deduplications else None,
         alignment=alignment,
-        denominator="valid_non_null_rows" if any(item.reducer == "mean" for item in items) else None,
-        annualization_k=None,
-        warning_codes=["look_ahead_override"] if alignment and alignment.period_end_override_id is not None else [],
+        denominator=", ".join(denominators) or None,
+        annualization_k=next(iter(annualization_values), None),
+        warning_codes=warnings,
         step_id=plan.result.source,
         **({"per_item_filters": per_item} if per_item else {}),
     )
@@ -393,7 +468,7 @@ def validate_plan(
     # Distinguish derived columns from reused names when comparing declared units.
     column_refs: dict[str, dict[str, ColumnRef]] = {}
     count_refs: set[ColumnRef] = set()
-    differences: list[tuple[ColumnRef, ColumnRef, ColumnRef]] = []
+    unit_checks: list[UnitCheck] = []
     reachable_steps = _reachable_steps(plan)
     reachable_ids = {step.id for step in reachable_steps}
     dataset_schemas = {dataset_id: {column.id: column.kind for column in profile.columns}
@@ -426,11 +501,17 @@ def validate_plan(
 
     for step in plan.steps:
         if step.op not in SUPPORTED_OPS:
-            raise PlanValidationError("POLICY_DENIED", "The operation is outside the M2 allowlist")
+            raise PlanValidationError("POLICY_DENIED", "The operation is outside the DSL allowlist")
         expected_inputs = 2 if step.op == "align" else 1
         if len(step.inputs) != expected_inputs:
             raise PlanValidationError("SCHEMA_INVALID", "Step input count does not match the operation")
-        if step.options.model_fields_set != _OPTIONS_BY_OP[step.op]:
+        present_options = step.options.model_fields_set
+        allowed_options = _OPTIONS_BY_OP[step.op]
+        if step.op == "metric":
+            options_match = "metrics" in present_options and present_options <= allowed_options
+        else:
+            options_match = present_options == allowed_options
+        if not options_match:
             raise PlanValidationError("SCHEMA_INVALID", "Step options do not match the operation")
 
         source = step.inputs[0]
@@ -469,12 +550,22 @@ def validate_plan(
                         count_refs.add(ref)
             elif step.op == "metric":
                 for call in step.options.metrics:
-                    left, right = (input_refs[column_id] for column_id in call.fields)
                     output = refs[call.output] = (step.id, call.output)
-                    if left in count_refs and right in count_refs:
-                        count_refs.add(output)
-                    if step.id in reachable_ids:
-                        differences.append((left, right, output))
+                    for alias, kind in zip(call.auxiliary_outputs, METRIC_REGISTRY[call.name].aux_kinds):
+                        refs[alias] = (step.id, alias)
+                        if kind == "integer":
+                            count_refs.add(refs[alias])
+                    if call.name in {"difference", "relative_change"}:
+                        left, right = (input_refs[column_id] for column_id in call.fields)
+                        if call.name == "difference" and left in count_refs and right in count_refs:
+                            count_refs.add(output)
+                        if step.id in reachable_ids:
+                            unit_checks.append((call.name, left, right, output))
+            elif step.op == "period_shift":
+                shift = step.options.period_shift
+                for column_id, alias in zip(shift.columns, shift.aliases):
+                    if input_refs[column_id] in count_refs:
+                        count_refs.add(refs[alias])
             elif step.op == "calendar_diff":
                 date_column = step.options.date_column
                 refs[date_column] = (step.id, date_column)
@@ -482,14 +573,17 @@ def validate_plan(
         step_provenance[step.id] = origins
         step_datasets[step.id] = datasets
         column_refs[step.id] = refs
-        if (step.op == "aggregate" and not step.options.group_by) or (
-            step.op in {"select", "sort", "metric"} and source in single_row_steps
-        ):
+        mode = METRIC_REGISTRY[step.options.metrics[0].name].mode if step.op == "metric" else None
+        whole_table = (step.op == "aggregate" or mode == "series") and not step.options.group_by
+        preserves_rows = step.op in {"select", "sort"} or mode == "row" or (
+            step.op == "period_shift" and step.options.period_shift.keep_unmatched
+        )
+        if whole_table or (preserves_rows and source in single_row_steps):
             single_row_steps.add(step.id)
 
-    _validate_result(plan.result, step_schemas, column_refs.get(plan.result.source, {}), differences, count_refs)
+    _validate_result(plan.result, step_schemas, column_refs.get(plan.result.source, {}), unit_checks, count_refs)
     if plan.result.kind == "scalar" and plan.result.source not in single_row_steps:
-        raise PlanValidationError("SCHEMA_INVALID", "Scalar output requires a whole-table aggregate without group_by")
+        raise PlanValidationError("SCHEMA_INVALID", "Scalar output requires a whole-table aggregate or metric without group_by")
     basis_card = _basis_card(plan, reachable_steps)
     canonical_plan = json.dumps(plan.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return ValidatedPlan(plan, hashlib.sha256(canonical_plan.encode("utf-8")).hexdigest(),

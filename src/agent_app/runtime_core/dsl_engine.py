@@ -16,6 +16,14 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TypeVar
 
+from .metrics import (
+    DSL_ENGINE_VERSION as DSL_ENGINE_VERSION,
+    METRIC_REGISTRY,
+    MetricPrecisionError,
+    calculate_row,
+    calculate_series,
+    metric_output_kind,
+)
 from .profile import _HEADER_CONTROLS, _INTEGER, _classify_cell
 from .tabular import (
     MAX_CELLS,
@@ -30,10 +38,14 @@ from .tabular import (
 )
 
 
-DSL_ENGINE_VERSION = "dsl_m2_v1"
 MAX_OUTPUT_ROWS = 1_000
 CJK_FONT = "WenQuanYi Zen Hei"
 _DATASET_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+_PERIOD_PATTERNS = {
+    "quarter": re.compile(r"([0-9]{4})-?Q([1-4])"),
+    "month": re.compile(r"([0-9]{4})-(0[1-9]|1[0-2])"),
+    "year": re.compile(r"([0-9]{4})"),
+}
 _COMPARISONS = {
     "eq": operator.eq, "ne": operator.ne, "lt": operator.lt,
     "lte": operator.le, "gt": operator.gt, "gte": operator.ge,
@@ -67,12 +79,14 @@ class _Row:
     cells: dict[str, Cell]
     sample_sizes: dict[str, int] | None = None
     source_key: tuple[str, int] | None = None
+    reason_codes: dict[str, str] | None = None
 
 
 @dataclass(slots=True)
 class _Table:
     kinds: dict[str, str]
     rows: list[_Row]
+    removed_rows: tuple[_Row, ...] = ()
 
 
 def _parse_cell(cell: str, kind: str, *, is_xlsx: bool = False) -> Cell:
@@ -211,6 +225,26 @@ def _format_decimal(value: Decimal) -> str:
     if size > 64:
         raise DslLimitError("Plain decimal exceeds 64 characters")
     return format(value, "f")
+
+
+def _canonical_decimal_for_metric(value: Decimal) -> str:
+    if not value.is_finite():
+        raise DslExecutionError("Cannot encode a non-finite decimal")
+    if value.is_zero():
+        return "0"
+    whole_digits = max(1, value.adjusted() + 1)
+    fractional_limit = 64 - whole_digits - value.is_signed() - 1
+    if whole_digits + value.is_signed() > 64:
+        raise DslLimitError("Plain decimal exceeds 64 characters")
+    exponent = value.as_tuple().exponent
+    if exponent < 0 and -exponent > fractional_limit:
+        fractional_digits = max(0, fractional_limit)
+        with localcontext(Context(prec=65, rounding=ROUND_HALF_EVEN)):
+            value = value.quantize(Decimal(1).scaleb(-fractional_digits)).normalize()
+            # Rounding may carry into the integer part.
+            if not value.is_zero() and value.adjusted() + 1 > whole_digits:
+                value = value.quantize(Decimal(1).scaleb(-max(0, fractional_digits - 1))).normalize()
+    return "0" if value.is_zero() else _format_decimal(value)
 
 
 def _decimal_reduce(values: list[Cell], reducer: str, quantile: float | None) -> Decimal:
@@ -356,8 +390,72 @@ def _fillna(table: _Table, rules: list[dict]) -> tuple[_Table, int, dict[str, in
                 per_column_filled[column] += 1
                 affected = True
         affected_rows += affected
-        rows.append(_Row(cells, row.sample_sizes, row.source_key))
+        reasons = {column: reason for column, reason in (row.reason_codes or {}).items() if cells[column] is None}
+        rows.append(_Row(cells, row.sample_sizes, row.source_key, reasons or None))
     return _Table(table.kinds, rows), affected_rows, per_column_filled
+
+
+def _period_index(value: Cell, unit: str) -> int:
+    if type(value) is date:
+        year, month = value.year, value.month
+        if unit == "quarter":
+            return year * 4 + (month - 1) // 3
+        if unit == "month":
+            return year * 12 + month - 1
+        return year
+    if type(value) is int and unit == "year" and 1 <= value <= 9999:
+        return value
+    if isinstance(value, str) and (match := _PERIOD_PATTERNS[unit].fullmatch(value)):
+        year = int(match[1])
+        if unit == "year":
+            return year
+        return year * (4 if unit == "quarter" else 12) + int(match[2]) - 1
+    raise DslExecutionError("Invalid period format for period_shift")
+
+
+def _group_key(row: _Row, columns: list[str]) -> tuple[Cell, ...]:
+    return tuple(row.cells[column] for column in columns)
+
+
+def _append_aliases(row: _Row, prior: _Row | None, aliases: dict[str, str]) -> _Row:
+    cells = {**row.cells, **{alias: prior.cells[column] if prior else None for alias, column in aliases.items()}}
+    sizes = dict(row.sample_sizes or {})
+    reasons = dict(row.reason_codes or {})
+    if prior is not None:
+        prior_sizes, prior_reasons = prior.sample_sizes or {}, prior.reason_codes or {}
+        sizes.update({alias: prior_sizes[column] for alias, column in aliases.items() if column in prior_sizes})
+        reasons.update({alias: prior_reasons[column] for alias, column in aliases.items() if column in prior_reasons})
+    return _Row(cells, sizes or None, row.source_key, reasons or None)
+
+
+def _period_shift(table: _Table, options: dict) -> _Table:
+    period_column, unit = options["period_column"], options["unit"]
+    group_keys, offset = options["group_keys"], options["offset"]
+    index, keys = {}, []
+    for row in table.rows:
+        value = row.cells[period_column]
+        period = _period_index(value, unit) if value is not None else None
+        group = _group_key(row, group_keys)
+        if period is None or None in group:
+            keys.append(None)
+            continue
+        key = group, period
+        if key in index:
+            raise DslExecutionError("Duplicate group and period in period_shift")
+        index[key] = row
+        keys.append(key)
+
+    aliases = dict(zip(options["aliases"], options["columns"]))
+    kinds = {**table.kinds, **{alias: table.kinds[column] for alias, column in aliases.items()}}
+    row_limit = min(MAX_ROWS, MAX_CELLS // len(kinds))
+    rows = []
+    for row, key in zip(table.rows, keys):
+        prior = index.get((key[0], key[1] - offset)) if key is not None else None
+        if prior is not None or options["keep_unmatched"]:
+            if len(rows) >= row_limit:
+                raise DslLimitError("Period shift exceeds the execution row or cell limit")
+            rows.append(_append_aliases(row, prior, aliases))
+    return _Table(kinds, rows)
 
 
 def _calendar_dates(calendar: dict, tables: dict[str, _Table]) -> list[date]:
@@ -420,7 +518,7 @@ def _clean(
         group[position] = context.multiply(observed, multiplier)
     mark = options["action"] == "mark"
     rows = []
-    removed_count = 0
+    removed = []
     removed_row_keys = []
     for row in table.rows:
         position = positions.get(row.cells[date_column])
@@ -433,9 +531,9 @@ def _clean(
             observed = Decimal(value)
             is_spike = previous is not None and following is not None and observed > previous and observed > following
         if mark:
-            rows.append(_Row({**row.cells, "is_spike": is_spike}, row.sample_sizes, row.source_key))
+            rows.append(_Row({**row.cells, "is_spike": is_spike}, row.sample_sizes, row.source_key, row.reason_codes))
         elif is_spike:
-            removed_count += 1
+            removed.append(row)
             if len(removed_row_keys) < 100:
                 removed_row_keys.append({
                     **{column: _serialize_audit_value(row.cells[column]) for column in group_by},
@@ -445,7 +543,13 @@ def _clean(
         else:
             rows.append(row)
     kinds = {**table.kinds, "is_spike": "boolean"} if mark else table.kinds
-    return _Table(kinds, rows), removed_count, removed_row_keys
+    removed_rows = table.removed_rows + tuple(removed)
+    if mark:
+        removed_rows = tuple(
+            _Row({**row.cells, "is_spike": None}, row.sample_sizes, row.source_key, row.reason_codes)
+            for row in removed_rows
+        )
+    return _Table(kinds, rows, removed_rows), len(removed), removed_row_keys
 
 
 def _join_key(row: _Row, keys: list[str], time: str) -> tuple[tuple[Cell, ...], date] | None:
@@ -485,7 +589,7 @@ def _align(left: _Table, right: _Table, columns: list[str], options: dict) -> tu
         tolerance = options["tolerance_calendar_days"]
 
     left_keys, left_time = options["left_keys"], options["left_time"]
-    unmatched_cells = dict.fromkeys(right_columns.values())
+    aliases = {target: source for source, target in right_columns.items()}
     rows = []
     matched_rows = 0
     for left_row in left.rows:
@@ -512,17 +616,7 @@ def _align(left: _Table, right: _Table, columns: list[str], options: dict) -> tu
             continue
         if len(rows) >= row_limit:
             raise DslLimitError("Alignment exceeds the execution row or cell limit")
-        right_cells = unmatched_cells if right_row is None else {
-            target: right_row.cells[source] for source, target in right_columns.items()
-        }
-        sizes = left_row.sample_sizes
-        if right_row is not None and right_row.sample_sizes:
-            sizes = {
-                **(sizes or {}),
-                **{target: right_row.sample_sizes[source] for source, target in right_columns.items()
-                   if source in right_row.sample_sizes},
-            }
-        rows.append(_Row({**left_row.cells, **right_cells}, sizes, left_row.source_key))
+        rows.append(_append_aliases(left_row, right_row, aliases))
     return _Table(kinds, rows), matched_rows
 
 
@@ -534,39 +628,118 @@ def _match_coverage(matched_rows: int, total_left_rows: int) -> str:
         return _format_decimal(coverage.quantize(Decimal("0.000000000001")).normalize())
 
 
-def _difference(left: Cell, right: Cell, kind: str) -> int | Decimal:
-    if kind == "integer":
-        return int(left) - int(right)
-    a, b = Decimal(left), Decimal(right)
-    precision = max(a.adjusted(), b.adjusted()) - min(a.as_tuple().exponent, b.as_tuple().exponent) + 2
-    if precision > 4096:
-        raise DslLimitError("Decimal precision exceeds the execution limit")
-    return Context(prec=precision, Emax=MAX_EMAX, Emin=MIN_EMIN).subtract(a, b)
+def _dated_rows(rows: list[_Row], date_column: str, positions: dict | None) -> dict[date, _Row]:
+    observations = {}
+    for row in rows:
+        day = row.cells[date_column]
+        if day is None:
+            continue
+        if positions is not None and day not in positions:
+            raise DslExecutionError("Observation date is outside the metric calendar")
+        if day in observations:
+            raise DslExecutionError("Duplicate observations for the same group and date in metric")
+        observations[day] = row
+    return observations
 
 
-def _metrics(table: _Table, columns: list[str], calls: list[dict]) -> _Table:
-    kinds = {column: table.kinds[column] for column in columns}
-    differences = []
-    for call in calls:
-        output = call["output"]
-        left, right = call["fields"]
-        kind = "integer" if table.kinds[left] == table.kinds[right] == "integer" else "decimal"
-        kinds[output] = kind
-        differences.append((output, left, right, kind))
-    rows = []
-    for row in table.rows:
+def _write_metric_cells(cells, sizes, reasons, call, result, samples) -> None:
+    output = call["output"]
+    cells[output], sizes[output] = result.value, samples
+    if result.reason is not None:
+        reasons[output] = result.reason
+    for alias, value in zip(call["auxiliary_outputs"], result.auxiliary):
+        cells[alias] = value
+
+
+def _row_metrics(table, columns, calls, kinds, group_by, date_column, dates, positions) -> _Table:
+    if len(table.rows) * len(kinds) > MAX_CELLS:
+        raise DslLimitError("Row metrics exceed the execution cell limit")
+    groups = {}
+    if date_column:
+        grouped_rows = {}
+        for row in table.rows:
+            grouped_rows.setdefault(_group_key(row, group_by), []).append(row)
+        groups = {key: _dated_rows(rows, date_column, positions) for key, rows in grouped_rows.items()}
+
+    def project(row: _Row) -> _Row:
         cells = {column: row.cells[column] for column in columns}
-        input_sizes = row.sample_sizes or {}
+        input_sizes, input_reasons = row.sample_sizes or {}, row.reason_codes or {}
         sizes = {column: input_sizes[column] for column in columns if column in input_sizes}
-        for output, left, right, kind in differences:
-            a, b = row.cells[left], row.cells[right]
-            if a is None or b is None:
-                cells[output], sizes[output] = None, 0
+        reasons = {column: input_reasons[column] for column in columns if column in input_reasons}
+        for call in calls:
+            name, fields = call["name"], call["fields"]
+            values = tuple(row.cells[column] for column in fields)
+            if name == "period_return":
+                day = row.cells[date_column]
+                position = positions.get(day)
+                observations = groups.get(_group_key(row, group_by), {})
+                prior = observations.get(dates[position - 1]) if position else None
+                values = (values[0] if day is not None else None, prior.cells[fields[0]] if prior else None)
+            result = calculate_row(name, values)
+            samples = max(input_sizes.get(column, 1) for column in fields) if result.value is not None else 0
+            _write_metric_cells(cells, sizes, reasons, call, result, samples)
+        return _Row(cells, sizes, row.source_key, reasons or None)
+
+    return _Table(kinds, [project(row) for row in table.rows], tuple(map(project, table.removed_rows)))
+
+
+def _series_metrics(table, calls, kinds, group_by, date_column, dates, positions, group_limit) -> _Table:
+    group_limit = min(group_limit, MAX_CELLS // len(kinds))
+    groups = {} if group_by else {(): []}
+    for row in table.rows:
+        groups.setdefault(_group_key(row, group_by), []).append(row)
+        if len(groups) > group_limit:
+            raise DslLimitError(f"Series metric exceeds {group_limit} groups")
+
+    removed_groups = {}
+    if date_column and any(call["name"] in {"cumulative_return", "annualized_return"} for call in calls):
+        for row in table.removed_rows:
+            removed_groups.setdefault(_group_key(row, group_by), []).append(row)
+    output = []
+    for key, rows in groups.items():
+        cells, sizes, reasons = dict(zip(group_by, key)), {}, {}
+        observations = _dated_rows(rows, date_column, positions) if date_column else {}
+        removed = removed_groups.get(key, ())
+        removed_dates = {row.cells[date_column] for row in removed}
+        for call in calls:
+            name, fields = call["name"], call["fields"]
+            if name == "pearson_correlation":
+                x, y = fields
+                result = calculate_series(name, pairs=((row.cells[x], row.cells[y]) for row in rows))
             else:
-                cells[output] = _difference(a, b, kind)
-                sizes[output] = max(input_sizes.get(left, 1), input_sizes.get(right, 1))
-        rows.append(_Row(cells, sizes, row.source_key))
-    return _Table(kinds, rows)
+                column = fields[0]
+                risk_free = call.get("risk_free")
+                rate_column = risk_free["column"] if risk_free is not None else None
+                result = calculate_series(
+                    name, observations={day: row.cells[column] for day, row in observations.items()},
+                    dates=dates, positions=positions, removed_dates=removed_dates, removed_count=len(removed),
+                    k=call.get("periods_per_year"), risk_free=risk_free["method"] if risk_free else None,
+                    rates={day: row.cells[rate_column] for day, row in observations.items()} if rate_column else None,
+                    nonpositive=any(row.cells[column] is not None and row.cells[column] <= 0 for row in rows),
+                )
+            _write_metric_cells(cells, sizes, reasons, call, result, result.samples)
+        output.append(_Row(cells, sizes, reason_codes=reasons or None))
+    return _Table(kinds, output)
+
+
+def _metrics(table: _Table, columns: list[str], options: dict, tables: dict[str, _Table], *, group_limit: int) -> _Table:
+    calls = options["metrics"]
+    mode = METRIC_REGISTRY[calls[0]["name"]].mode
+    group_by, date_column = options.get("group_by", []), options.get("date_column")
+    calendar = options.get("calendar")
+    dates = _calendar_dates(calendar, tables) if calendar is not None else []
+    positions = {day: position for position, day in enumerate(dates)} if calendar is not None else None
+    kinds = {column: table.kinds[column] for column in (columns if mode == "row" else group_by)}
+    for call in calls:
+        name = call["name"]
+        kinds[call["output"]] = metric_output_kind(name, (table.kinds[column] for column in call["fields"]))
+        kinds.update(zip(call["auxiliary_outputs"], METRIC_REGISTRY[name].aux_kinds))
+    try:
+        if mode == "row":
+            return _row_metrics(table, columns, calls, kinds, group_by, date_column, dates, positions)
+        return _series_metrics(table, calls, kinds, group_by, date_column, dates, positions, group_limit)
+    except MetricPrecisionError as exc:
+        raise DslLimitError(str(exc)) from exc
 
 
 def _run_step(
@@ -576,22 +749,33 @@ def _run_step(
     table = tables[step["inputs"][0]]
     if op == "filter":
         predicates = _predicates(options["filters"], table.kinds)
-        return _Table(table.kinds, [row for row in table.rows if _matches(row, predicates)])
+        return _Table(
+            table.kinds, [row for row in table.rows if _matches(row, predicates)],
+            tuple(row for row in table.removed_rows if _matches(row, predicates)),
+        )
     if op == "select":
         columns = step["columns"]
+
+        def project(row: _Row) -> _Row:
+            sizes = {column: size for column, size in (row.sample_sizes or {}).items() if column in kinds}
+            reasons = {column: reason for column, reason in (row.reason_codes or {}).items() if column in kinds}
+            return _Row({column: row.cells[column] for column in columns}, sizes or None, row.source_key, reasons or None)
+
+        kinds = {column: table.kinds[column] for column in columns}
         return _Table(
-            {column: table.kinds[column] for column in columns},
-            [
-                _Row({column: row.cells[column] for column in columns}, row.sample_sizes, row.source_key)
-                for row in table.rows
-            ],
+            kinds, [project(row) for row in table.rows], tuple(map(project, table.removed_rows)),
         )
     if op == "sort":
-        return _Table(table.kinds, _sort_rows(table.rows, options["order_by"], lambda row, column: row.cells[column]))
+        return _Table(
+            table.kinds, _sort_rows(table.rows, options["order_by"], lambda row, column: row.cells[column]),
+            table.removed_rows,
+        )
     if op == "aggregate":
         return _aggregate(table, options, group_limit=aggregate_group_limit)
     if op == "deduplicate":
         return _deduplicate(table, options["deduplicate"])
+    if op == "period_shift":
+        return _period_shift(table, options["period_shift"])
     if op == "fillna":
         result, affected_rows, per_column_filled = _fillna(table, options["fill"])
         if step_audit is not None:
@@ -624,11 +808,11 @@ def _run_step(
             })
         return result
     if op == "metric":
-        return _metrics(table, step["columns"], options["metrics"])
+        return _metrics(table, step["columns"], options, tables, group_limit=aggregate_group_limit)
     raise DslExecutionError("Unsupported DSL operation")
 
 
-def _field_value(value: Cell, field: dict):
+def _field_value(value: Cell, field: dict, *, canonical: str | None = None):
     if value is None:
         if not field["nullable"]:
             raise DslExecutionError("Non-nullable output field has no value")
@@ -637,9 +821,9 @@ def _field_value(value: Cell, field: dict):
     if kind == "integer" and type(value) is int:
         return value
     if kind == "decimal" and type(value) in {int, Decimal}:
-        return _format_decimal(Decimal(value))
+        return canonical if canonical is not None else _format_decimal(Decimal(value))
     if kind == "number" and type(value) in {int, Decimal}:
-        number = float(value)
+        number = float(canonical) if canonical is not None else float(value)
         if math.isfinite(number):
             return number
     if kind == "string":
@@ -675,13 +859,13 @@ def _metric(row: _Row, field: dict, source: str) -> dict:
     unit = field["unit"]
     return {
         "metric_id": field["field"], "function_version": DSL_ENGINE_VERSION,
-        "canonical_value": None if value is None else _format_decimal(Decimal(value)),
+        "canonical_value": None if value is None else _canonical_decimal_for_metric(Decimal(value)),
         "unit": "unitless" if unit is None else unit.lower(),
         "currency": "CNY" if unit == "CNY" else None, "period": None,
         "row_count": (row.sample_sizes or {}).get(column, int(value is not None)),
         "basis_id": "basis", "source_step_id": source,
         "status": "unavailable" if value is None else "ok",
-        "reason_code": "no_valid_rows" if value is None else None,
+        "reason_code": (row.reason_codes or {}).get(column, "no_valid_rows") if value is None else None,
     }
 
 
@@ -730,14 +914,20 @@ def _write_outputs(ticket: dict, result: dict, table: _Table, out_dir: Path, ste
         if total != 1:
             raise DslExecutionError("Scalar result requires exactly one row")
         row = rows[0]
-        metrics = [_metric(row, field, source) for field in fields]
-        output["fields"] = {
-            field["field"]: {
-                "value": _field_value(row.cells[field["source_field"]], field),
-                "unit": field["unit"], "row_count": metric["row_count"],
+        scalar = {}
+        for field in fields:
+            column = field["source_field"]
+            value = row.cells[column]
+            canonical = None
+            row_count = (row.sample_sizes or {}).get(column, int(value is not None))
+            if field["type"] in {"integer", "decimal", "number"}:
+                fact = _metric(row, field, source)
+                metrics.append(fact)
+                canonical = fact["canonical_value"]
+            scalar[field["field"]] = {
+                "value": _field_value(value, field, canonical=canonical), "unit": field["unit"], "row_count": row_count,
             }
-            for field, metric in zip(fields, metrics)
-        }
+        output["fields"] = scalar
     elif kind == "table":
         output.update(total_rows=total, truncated=total > MAX_OUTPUT_ROWS)
         path = out_dir / "table.json"
@@ -794,7 +984,7 @@ def _write_outputs(ticket: dict, result: dict, table: _Table, out_dir: Path, ste
 
 def _step_sources(step: dict) -> list[str]:
     sources = list(step["inputs"])
-    if step["op"] == "calendar_diff":
+    if step["op"] == "calendar_diff" or (step["op"] == "metric" and "calendar" in step["options"]):
         sources.append(step["options"]["calendar"]["source_step"])
     elif step["op"] == "clean":
         sources.append(step["options"]["cleaning"]["calendar"]["source_step"])
@@ -809,8 +999,13 @@ def reachable_source_ids(plan: dict) -> set[str]:
     return sources
 
 
-def _is_row_preserving_post_aggregate(op: str, *, cleaning_action: str | None = None) -> bool:
-    return op in {"select", "sort", "metric", "fillna"} or (op == "clean" and cleaning_action == "mark")
+def _is_row_preserving_post_aggregate(step: dict) -> bool:
+    op, options = step["op"], step["options"]
+    if op == "metric":
+        return METRIC_REGISTRY[options["metrics"][0]["name"]].mode == "row"
+    if op == "period_shift":
+        return options["period_shift"]["keep_unmatched"]
+    return op in {"select", "sort", "fillna"} or (op == "clean" and options["cleaning"]["action"] == "mark")
 
 
 def _published_source(plan: dict) -> str | None:
@@ -820,9 +1015,7 @@ def _published_source(plan: dict) -> str | None:
     source = result["source"]
     for step in reversed(plan["steps"]):
         if step["id"] == source:
-            op = step["op"]
-            cleaning_action = step["options"]["cleaning"]["action"] if op == "clean" else None
-            if not _is_row_preserving_post_aggregate(op, cleaning_action=cleaning_action):
+            if not _is_row_preserving_post_aggregate(step):
                 break
             source = step["inputs"][0]
     return source

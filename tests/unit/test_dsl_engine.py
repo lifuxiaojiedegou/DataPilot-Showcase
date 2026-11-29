@@ -49,7 +49,7 @@ def _execute(plan, context, profile, in_dir, out_dir):
 
 
 @pytest.mark.parametrize("task_id", [f"L1-{number:02d}" for number in range(1, 7)])
-def test_l1_engine_matches_reference(task_id, tmp_path, monkeypatch):
+def test_l1_engine_matches_csv_expectations(task_id, tmp_path, monkeypatch, public_benchmark_tasks, l1_csv_expectations):
     rendered = []
 
     def capture_render(plot_data, image_path):
@@ -58,9 +58,8 @@ def test_l1_engine_matches_reference(task_id, tmp_path, monkeypatch):
 
     # Matplotlib and the CJK font are installed in the sandbox image.
     monkeypatch.setattr(dsl_engine, "_render_bar", capture_render)
-    expected = _read_json(BENCHMARK / "ground_truth.json")["answers"][task_id]
-    tasks = _read_json(BENCHMARK / "tasks.json")["tasks"]
-    task = next(task for task in tasks if task["id"] == task_id)
+    expected = l1_csv_expectations[task_id]
+    task = public_benchmark_tasks[task_id]
     csv_path = BENCHMARK / "data" / task["datasets"][0]
     context, profile = _plan_context(csv_path)
     plan = L1FixturePlanner().propose_plan(PlanIn(
@@ -80,9 +79,9 @@ def test_l1_engine_matches_reference(task_id, tmp_path, monkeypatch):
             assert actual["row_count"] == metric.row_count
             assert metric.unit == wanted["unit"].lower()
             assert metric.currency == (wanted["unit"] if wanted["unit"] == "CNY" else None)
-            if "abs_tol" in wanted:
+            if field == "average_amount_cny":
                 assert type(actual["value"]) is float
-                assert actual["value"] == pytest.approx(wanted["value"], abs=wanted["abs_tol"], rel=0)
+                assert actual["value"] == pytest.approx(wanted["value"], abs=1e-4, rel=0)
                 assert float(Decimal(metric.canonical_value)) == actual["value"]
                 assert metric.row_count == result["fields"]["row_count"]["value"]
             else:

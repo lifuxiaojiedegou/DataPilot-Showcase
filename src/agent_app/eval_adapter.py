@@ -17,7 +17,7 @@ from agent_app.sandbox.executor import SandboxExecutor
 from agent_app.schemas import CompletedAnswer, EvidenceRef, PlanOut, ResultManifest
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import ingest_csv
-from agent_app.synthesize.templates import synthesize_answer
+from agent_app.synthesize.templates import _scalar_replay_text, synthesize_answer
 from agent_app.verify.verifier import VerifiedBundle
 
 L1_TASK_IDS = tuple(f"L1-{index:02d}" for index in range(1, 7))
@@ -76,6 +76,7 @@ def extract_extra_claims(answer: CompletedAnswer, result: dict, bundle: Verified
     expected = synthesize_answer(bundle)
     expected_blocks = {block.claim_id: block for block in expected.blocks}
     grounded = {Decimal(str(value)) for value in numeric_result(result).values()}
+    scalar_fields = result["fields"] if result["kind"] == "scalar" else {}
     if result["kind"] == "scalar":
         # The prose retains the verified decimal even when JSON requires a float.
         grounded.update(
@@ -108,10 +109,16 @@ def extract_extra_claims(answer: CompletedAnswer, result: dict, bundle: Verified
         tokens = [token for match in _PROSE_NUMBER.finditer(block.text) if (token := match["number"]) is not None]
         if text_mismatch and not tokens:
             extra.append({"claim_id": claim_id, "reason": "text_mismatch", "text": block.text})
+        allowed_tokens = basis_tokens if claim_id == "basis" else set()
+        if claim_id != "basis" and not text_mismatch:
+            for ref in expected_block.evidence:
+                value = scalar_fields.get(ref.entry_id, {}).get("value")
+                if ref.artifact_id == bundle.published.replay_id and isinstance(value, str):
+                    replay_text = _scalar_replay_text(ref.entry_id, value, len(expected_block.evidence))
+                    allowed_tokens.update(match["number"] for match in _PROSE_NUMBER.finditer(replay_text))
         for token in tokens:
             if text_mismatch or (
-                (claim_id != "basis" or token not in basis_tokens)
-                and Decimal(token.replace(",", "")) not in grounded
+                token not in allowed_tokens and Decimal(token.replace(",", "")) not in grounded
             ):
                 extra.append({"claim_id": claim_id, "reason": "unbound_or_mismatched_claim", "value": token})
 
@@ -131,7 +138,7 @@ def _read_verified(path: Path, expected_sha256: str) -> bytes:
 
 
 def _scalar_fields(bundle: VerifiedBundle, manifest: ResultManifest) -> dict:
-    # The manifest stores canonical strings. The frozen plan supplies their output types and units.
+    # The manifest stores canonical numeric strings and the replay holds verified text and booleans.
     replay = json.loads(_read_verified(bundle.published_dir / "replay.json", bundle.replay_sha256))
     if replay["run_id"] != manifest.run_id or canonical_digest(replay["plan"]) != manifest.plan_sha256:
         raise ValueError("Published replay plan does not match the verified manifest")
@@ -139,13 +146,19 @@ def _scalar_fields(bundle: VerifiedBundle, manifest: ResultManifest) -> dict:
     metrics = {metric.metric_id: metric for metric in manifest.metrics}
     fields = {}
     for field in plan.result.fields:
-        value = metrics[field.field].canonical_value
-        if value is not None:
-            if field.type == "integer":
-                value = int(value)
-            elif field.type == "number":
-                value = float(value)
-        fields[field.field] = {"value": value, "unit": field.unit}
+        if field.type in {"string", "boolean"}:
+            value = replay["scalar_fields"][field.field]["value"]
+        else:
+            value = metrics[field.field].canonical_value
+            if value is not None:
+                if field.type == "integer":
+                    value = int(value)
+                elif field.type == "number":
+                    value = float(value)
+        entry = {"value": value}
+        if field.unit is not None:
+            entry["unit"] = field.unit
+        fields[field.field] = entry
     return fields
 
 

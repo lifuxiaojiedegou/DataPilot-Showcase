@@ -1,4 +1,3 @@
-import json
 import shutil
 import struct
 from contextlib import closing
@@ -43,18 +42,10 @@ def sandbox():
                     shutil.rmtree(root)
 
 
-@pytest.fixture(scope="module")
-def benchmark():
-    tasks = json.loads((BENCHMARK / "tasks.json").read_text(encoding="utf-8"))["tasks"]
-    answers = json.loads((BENCHMARK / "ground_truth.json").read_text(encoding="utf-8"))["answers"]
-    return {task["id"]: task for task in tasks}, answers
-
-
 @pytest.mark.parametrize("task_id", [f"L1-{index:02d}" for index in range(1, 7)])
-def test_live_docker_dsl_l1(sandbox, benchmark, task_id):
+def test_live_docker_dsl_l1(sandbox, public_benchmark_tasks, l1_csv_expectations, task_id):
     executor, image_id, store, root = sandbox
-    tasks, answers = benchmark
-    task, expected = tasks[task_id], answers[task_id]
+    task, expected = public_benchmark_tasks[task_id], l1_csv_expectations[task_id]
     session_id = task_id.lower()
     filename, = task["datasets"]
     record = ingest_csv(

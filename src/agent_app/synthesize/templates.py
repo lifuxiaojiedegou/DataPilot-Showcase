@@ -73,15 +73,22 @@ def _basis_block(
             groups.append("、".join(step.options.group_by))
         elif step.op == "clean":
             groups.append("、".join(step.options.cleaning.group_by))
+        elif step.op == "metric" and step.options.group_by:
+            groups.append("、".join(step.options.group_by))
 
     multiple_datasets = len(reachable) - len(steps) > 1
     conditions = _basis_conditions(steps, multiple_datasets=multiple_datasets)
     grouping = " → ".join(groups) or "无"
     condition_hint = "…（完整条件见口径卡）"
     group_hint = "…（完整分组见复现清单）"
-    condition_limit = 399 + len(condition_hint) if len(conditions) > 400 else len(conditions)
-    group_limit = 229 + len(group_hint) if len(grouping) > 230 else len(grouping)
-    denominator = "。均值以有效非空行计数为分母" if basis.denominator == "valid_non_null_rows" else ""
+    condition_limit = min(len(conditions), 400)
+    group_limit = min(len(grouping), 230)
+    denominator = ""
+    if basis.denominator == "valid_non_null_rows":
+        denominator = "。均值以有效非空行计数为分母"
+    elif basis.denominator is not None:
+        denominator = f"。分母为 {basis.denominator}"
+    annualization = f"。年化期数 K = {basis.annualization_k}" if basis.annualization_k is not None else ""
     details = []
     if deduplication := basis.deduplication:
         keys = _shorten("、".join(deduplication.keys), 80)
@@ -110,19 +117,18 @@ def _basis_block(
             details.append(f"。填补影响 {entry['affected_rows']} 行")
         elif entry is not None and step.op == "clean":
             details.append(f"。剔除尖峰 {entry['removed_count']} 行")
-    if basis.warning_codes:
-        details.append("。警告：" + "、".join(basis.warning_codes))
-    suffix = denominator + "".join(details) + "。"
+    warnings = "。警告：" + "、".join(basis.warning_codes) if basis.warning_codes else ""
     prefix = f"验证级别 {manifest.verification_level}。筛选条件为 "
     group_label = "。分组为 "
-    if details:
-        available = 799 - len(prefix + group_label + suffix)
-        group_limit = min(group_limit, max(available - condition_limit, available // 2))
-        condition_limit = min(condition_limit, available - group_limit)
-    if len(conditions) > 400 or len(conditions) > condition_limit:
-        conditions = conditions[:condition_limit - len(condition_hint)] + condition_hint
-    if len(grouping) > 230 or len(grouping) > group_limit:
-        grouping = grouping[:group_limit - len(group_hint)] + group_hint
+    available = 798 - len(prefix + group_label + denominator + annualization + warnings)
+    details_limit = available - min(condition_limit, 100) - min(group_limit, 60)
+    rendered_details = _shorten("".join(details), details_limit)
+    suffix = denominator + annualization + rendered_details + warnings + "。"
+    available -= len(rendered_details)
+    group_limit = min(group_limit, max(available - condition_limit, available // 2))
+    condition_limit = min(condition_limit, available - group_limit)
+    conditions = _shorten(conditions, condition_limit, condition_hint)
+    grouping = _shorten(grouping, group_limit, group_hint)
     return AnswerBlock(
         claim_id="basis",
         text=f"{prefix}{conditions}{group_label}{grouping}{suffix}",
@@ -139,23 +145,36 @@ def _basis_block(
     )
 
 
-def _scalar_blocks(bundle: VerifiedBundle, manifest: ResultManifest, plan: PlanOut) -> list[AnswerBlock]:
-    units = {field.field: field.unit for field in plan.result.fields}
-    metrics = iter(manifest.metrics)
-    chunk_size = (len(manifest.metrics) + 6) // 7
+def _scalar_replay_text(name: str, value: str | bool | None, field_count: int) -> str:
+    if value is None:
+        return f"{name} 不可用"
+    rendered = json.dumps(value) if type(value) is bool else value
+    return _shorten(f"{name} 为 {rendered}", 800 // field_count - 1)
+
+
+def _scalar_blocks(bundle: VerifiedBundle, manifest: ResultManifest, plan: PlanOut, replay: dict) -> list[AnswerBlock]:
+    fields = iter(plan.result.fields)
+    metrics = {fact.metric_id: fact for fact in manifest.metrics}
+    chunk_size = (len(plan.result.fields) + 6) // 7
     blocks = []
-    while group := list(islice(metrics, chunk_size)):
+    while group := list(islice(fields, chunk_size)):
         values, evidence = [], []
-        for fact in group:
-            if fact.status == "unavailable":
-                values.append(f"{fact.metric_id} 不可用（原因：{fact.reason_code}）")
+        for field in group:
+            name = field.field
+            fact = metrics.get(name)
+            if fact is None:
+                value = replay["scalar_fields"][name]["value"]
+                values.append(_scalar_replay_text(name, value, len(group)))
+                artifact_id, artifact_hash = bundle.published.replay_id, bundle.replay_sha256
             else:
-                unit = units[fact.metric_id]
-                suffix = f" {unit}" if unit is not None else ""
-                values.append(f"{fact.metric_id} 为 {fact.canonical_value}{suffix}")
+                if fact.status == "unavailable":
+                    values.append(f"{name} 不可用（原因：{fact.reason_code}）")
+                else:
+                    suffix = f" {field.unit}" if field.unit is not None else ""
+                    values.append(f"{name} 为 {fact.canonical_value}{suffix}")
+                artifact_id, artifact_hash = bundle.published.result_id, bundle.published.result_sha256
             evidence.append(EvidenceRef(
-                run_id=bundle.run_id, artifact_id=bundle.published.result_id,
-                artifact_sha256=bundle.published.result_sha256, entry_id=fact.metric_id,
+                run_id=bundle.run_id, artifact_id=artifact_id, artifact_sha256=artifact_hash, entry_id=name,
             ))
         blocks.append(AnswerBlock(
             claim_id=f"summary_{len(blocks) + 1}", text="，".join(values) + "。", evidence=evidence,
@@ -172,7 +191,7 @@ def synthesize_answer(bundle: VerifiedBundle) -> CompletedAnswer:
     step_audit = {entry["step_id"]: entry for entry in replay.get("step_audit", [])}
     blocks = [_basis_block(bundle, manifest, plan, reachable, step_audit)]
     if plan.result.kind == "scalar":
-        blocks.extend(_scalar_blocks(bundle, manifest, plan))
+        blocks.extend(_scalar_blocks(bundle, manifest, plan, replay))
     elif plan.result.kind == "table":
         table, = manifest.tables
         data = json.loads(_verified_file(directory / "table.json", table.sha256))

@@ -5,7 +5,6 @@ import struct
 import zlib
 from dataclasses import replace
 from datetime import datetime
-from hashlib import sha256
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -411,10 +410,28 @@ def test_graph_preserves_profile_infra_error_after_budget_expiry(graph_args, loc
     graph_args["planner"].propose_plan.assert_not_called()
 
 
-def test_l1_adapter_graded_evidence_and_artifact_integrity(local_runner, tmp_path, monkeypatch):
-    options, _, _ = local_runner
+@pytest.fixture(scope="module")
+def output_contract():
     grader = runpy.run_path(str(BENCHMARK / "evaluate.py"))
-    _, schemas, truth = grader["load_benchmark"](BENCHMARK / "ground_truth.json", BENCHMARK / "data")
+    schemas = json.loads((BENCHMARK / "output_schemas.json").read_text(encoding="utf-8"))
+    return grader, schemas
+
+
+def _assert_submission_contract(run, attempt, output, output_contract):
+    grader, schemas = output_contract
+    result, evidence = attempt["result"], attempt["evidence"]
+    schema = schemas["schemas"][run["task_id"]]["oneOf"][0]
+    assert grader["check_schema"](result, schema, schemas["$defs"]) == []
+    assert grader["valid_evidence"](evidence, run["run_id"])
+    assert evidence["values"] == grader["numeric_result"](result)
+    assert evidence["table_sha256"] == (grader["canonical_digest"](result["rows"]) if result["kind"] == "table" else None)
+    if result["kind"] == "chart":
+        assert grader["chart_artifact_valid"](result, evidence, output)
+    assert "extra_claims" not in attempt
+
+
+def test_l1_adapter_evidence_and_artifact_integrity(local_runner, tmp_path, monkeypatch, output_contract):
+    options, _, _ = local_runner
     output = tmp_path / "eval"
     clock_calls = []
 
@@ -445,18 +462,8 @@ def test_l1_adapter_graded_evidence_and_artifact_integrity(local_runner, tmp_pat
         assert outcome.dsl_run_count == 1 and outcome.heal_count == 0
         assert run["run_id"] == outcome.run_id
         attempt, = run["attempts"]
-        result, evidence = attempt["result"], attempt["evidence"]
-        assert extract_extra_claims(outcome.answer, result, outcome.bundle) == []
-        assert grader["valid_evidence"](evidence, run["run_id"])
-        assert evidence["values"] == grader["numeric_result"](result)
-        assert evidence["table_sha256"] == (grader["canonical_digest"](result["rows"]) if result["kind"] == "table" else None)
-        if result["kind"] == "chart":
-            assert evidence["source_points_sha256"] == grader["canonical_digest"](result["chart"]["points"])
-            assert evidence["artifact_sha256"] == sha256((output / result["artifact"]["path"]).read_bytes()).hexdigest()
-        grading = grader["grade_attempt"](
-            attempt, truth["answers"][task_id], schemas["schemas"][task_id], schemas["$defs"], run["run_id"], output,
-        )
-        assert grading["passed"] and grading["bad_numeric_claims"] == 0, grading
+        assert extract_extra_claims(outcome.answer, attempt["result"], outcome.bundle) == []
+        _assert_submission_contract(run, attempt, output, output_contract)
         bundle = replace(outcome.bundle, scalar_fields={}, table_data={}, chart_data={})
         assert build_attempt_from_bundle(bundle, task_id=task_id, submission_dir=output) == attempt
 
@@ -476,12 +483,6 @@ def test_l1_adapter_graded_evidence_and_artifact_integrity(local_runner, tmp_pat
         {"claim_id": "extra", "reason": "unbound_or_mismatched_claim", "value": f"{row_count.canonical_value}.0"},
         {"claim_id": "extra", "reason": "unbound_or_mismatched_claim", "value": "999999"},
     ]
-    grading = grader["grade_attempt"](
-        attempt, truth["answers"]["L1-01"], schemas["schemas"]["L1-01"], schemas["$defs"], outcome.run_id, output,
-    )
-    assert not grading["passed"] and "numeric:extra_claims" in grading["errors"]
-    assert grading["bad_numeric_claims"] >= 1
-
     task_id = "L1-06"
     outcome = outcomes[task_id]
     answer = outcome.answer
@@ -497,31 +498,31 @@ def test_l1_adapter_graded_evidence_and_artifact_integrity(local_runner, tmp_pat
     assert all(before.text != after.text for before, after in zip((first, second), swapped))
     wrong_unit = [block.model_copy(update={"text": block.text.replace(" CNY", " USD")}) for block in (first, second)]
     cases = {
-        "swap and strip evidence": [basis, *(block.model_copy(update={"evidence": []}) for block in swapped)],
-        "swap only": [basis, *swapped],
-        "alter unit": [basis, *wrong_unit],
-        "strip evidence only": [basis, first.model_copy(update={"evidence": []}), second],
-        "forge evidence only": [basis, first.model_copy(update={
+        "swap and strip evidence": ("invalid_evidence", [
+            basis, *(block.model_copy(update={"evidence": []}) for block in swapped),
+        ]),
+        "swap only": ("unbound_or_mismatched_claim", [basis, *swapped]),
+        "alter unit": ("unbound_or_mismatched_claim", [basis, *wrong_unit]),
+        "strip evidence only": ("invalid_evidence", [basis, first.model_copy(update={"evidence": []}), second]),
+        "forge evidence only": ("invalid_evidence", [basis, first.model_copy(update={
             "evidence": [first.evidence[0].model_copy(update={"entry_id": second.evidence[0].entry_id})],
-        }), second],
-        "alter basis number": [basis.model_copy(update={"text": basis.text.replace(" = 0", " = 1")}), first, second],
-        "strip basis evidence": [basis.model_copy(update={"evidence": []}), first, second],
-        "missing basis": [first, second],
-        "missing summary": [basis, second],
-        "duplicate claim": [basis, first, first, second],
-        "text without numbers": [basis, first.model_copy(update={"text": "Changed label"}), second],
-        "missing answer": None,
+        }), second]),
+        "alter basis number": ("unbound_or_mismatched_claim", [
+            basis.model_copy(update={"text": basis.text.replace(" = 0", " = 1")}), first, second,
+        ]),
+        "strip basis evidence": ("invalid_evidence", [basis.model_copy(update={"evidence": []}), first, second]),
+        "missing basis": ("missing_block", [first, second]),
+        "missing summary": ("missing_block", [basis, second]),
+        "duplicate claim": ("duplicate_block", [basis, first, first, second]),
+        "text without numbers": ("text_mismatch", [basis, first.model_copy(update={"text": "Changed label"}), second]),
+        "missing answer": ("missing_answer", None),
     }
-    for label, blocks in cases.items():
+    for label, (reason, blocks) in cases.items():
         mutated = answer.model_copy(update={"blocks": blocks}) if blocks is not None else None
         attempt, = build_run_entry(
             replace(outcome, answer=mutated), task_id=task_id, repeat=1, submission_dir=output,
         )["attempts"]
-        grading = grader["grade_attempt"](
-            attempt, truth["answers"][task_id], schemas["schemas"][task_id], schemas["$defs"], outcome.run_id, output,
-        )
-        assert not grading["passed"] and "numeric:extra_claims" in grading["errors"], (label, grading)
-        assert grading["bad_numeric_claims"] > 0, (label, grading)
+        assert reason in {entry["reason"] for entry in attempt["extra_claims"]}, label
 
     for task_id, filename in (("L1-01", "manifest.json"), ("L1-02", "table.json"), ("L1-03", "chart.png")):
         bundle = outcomes[task_id].bundle
@@ -542,7 +543,9 @@ def test_numeric_result_escapes_pointers_and_matches_grader():
     }
 
 
-def test_m2_benchmark_grades_all_tasks_with_recovered_plans(local_runner, tmp_path, monkeypatch):
+def test_m2_benchmark_submits_all_tasks_with_recovered_plans(
+    local_runner, tmp_path, monkeypatch, public_benchmark_tasks, output_contract,
+):
     options, _, dsl_mock = local_runner
     output = tmp_path / "eval-m2"
     faults = {"L2-01", "L2-06"}
@@ -562,12 +565,10 @@ def test_m2_benchmark_grades_all_tasks_with_recovered_plans(local_runner, tmp_pa
         **options, benchmark_dir=BENCHMARK, output_dir=output, fault_task_ids=faults,
     )
 
-    grader = runpy.run_path(str(BENCHMARK / "evaluate.py"))
-    tasks, schemas, truth = grader["load_benchmark"](BENCHMARK / "ground_truth.json", BENCHMARK / "data")
     submission = json.loads(submission_path.read_text(encoding="utf-8"))
     assert tuple(outcomes) == M2_TASK_IDS
     assert [run["task_id"] for run in submission["runs"]] == list(M2_TASK_IDS)
-    assert intake_batches == [tasks[task_id]["datasets"] for task_id in M2_TASK_IDS]
+    assert intake_batches == [public_benchmark_tasks[task_id]["datasets"] for task_id in M2_TASK_IDS]
     assert dsl_mock.call_count == 12
 
     attempts = {}
@@ -583,6 +584,7 @@ def test_m2_benchmark_grades_all_tasks_with_recovered_plans(local_runner, tmp_pa
             ["COLUMN_MISMATCH"] if task_id in faults else []
         )
         attempt, = run["attempts"]
+        _assert_submission_contract(run, attempt, output, output_contract)
         assert extract_extra_claims(outcome.answer, attempt["result"], outcome.bundle) == []
         attempts[task_id] = attempt
 
@@ -597,9 +599,3 @@ def test_m2_benchmark_grades_all_tasks_with_recovered_plans(local_runner, tmp_pa
     basis = next(block.text for block in alignment.answer.blocks if block.claim_id == "basis")
     assert f"匹配 {align_audit['matched_rows']}/{align_audit['total_left_rows']}" in basis
     assert f"覆盖率 {align_audit['match_coverage']}" in basis
-
-    report = grader["evaluate"](submission, tasks, schemas, truth, output)
-    assert report["summary"]["pass_at_1"] == {"passed": 12, "rate": 1.0}, report["runs"]
-    numeric = report["summary"]["numeric_hallucination"]
-    assert numeric["tasks"]["bad"] == numeric["claims"]["bad"] == 0
-    assert all(run["attempts"][0]["bad_numeric_claims"] == 0 for run in report["runs"])

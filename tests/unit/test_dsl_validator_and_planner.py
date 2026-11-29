@@ -104,14 +104,11 @@ def test_select_columns(planning_inputs, columns, code):
 @pytest.mark.parametrize(
     ("op", "options"),
     [
-        ("period_shift", {"period_shift": {
-            "period_column": "c02", "group_keys": [], "unit": "month", "direction": "previous",
-            "offset": 1, "columns": ["c06"], "aliases": ["previous_amount"], "keep_unmatched": False,
-        }}),
+        ("clean", {"cleaning": {"clean_rule": "flag_iqr", "action": "mark"}}),
         ("metric", {"metrics": [{"output": "total", "name": "sum", "fields": ["c06"], "auxiliary_outputs": []}]}),
     ],
 )
-def test_operations_outside_m2_are_denied(planning_inputs, op, options):
+def test_operations_outside_audited_allowlist_are_denied(planning_inputs, op, options):
     plan_in, profiles = planning_inputs
     payload = _dump_plan(plan_in)
     payload["steps"][0].update(op=op, options=options)
@@ -171,10 +168,11 @@ def test_chart_index_fields_must_be_plotted(planning_inputs, index_field):
     assert error.value.code == "COLUMN_MISMATCH"
 
 
-def test_scalar_fields_must_fit_numeric_metric_facts(planning_inputs):
+def test_nonnumeric_scalar_fields_cannot_declare_units(planning_inputs):
     plan_in, profiles = planning_inputs
     payload = _dump_plan(plan_in)
     payload["result"].update(kind="scalar", fields=payload["result"]["fields"][:1], key_columns=[], order_by=[])
+    payload["result"]["fields"][0]["unit"] = "category"
     with pytest.raises(PlanValidationError) as error:
         validate_plan(PlanOut.model_validate(payload), ctx=plan_in.ctx, profiles=profiles)
     assert error.value.code == "TYPE_ERROR"
@@ -191,7 +189,7 @@ def test_scalar_result_rejects_sources_that_can_produce_multiple_rows(planning_i
         step.update(op="select", columns=["c01"], options={})
         payload["result"]["fields"][0]["source_field"] = "c01"
 
-    with pytest.raises(PlanValidationError, match="Scalar output requires a whole-table aggregate without group_by") as error:
+    with pytest.raises(PlanValidationError, match="Scalar output requires a whole-table aggregate or metric without group_by") as error:
         validate_plan(PlanOut.model_validate(payload), ctx=plan_in.ctx, profiles=profiles)
     assert error.value.code == "SCHEMA_INVALID"
 

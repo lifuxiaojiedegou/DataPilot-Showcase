@@ -9,7 +9,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,6 +22,7 @@ from agent_app.runtime_core.dsl_engine import (
     DSL_ENGINE_VERSION, _is_row_preserving_post_aggregate, _match_coverage,
     reachable_source_ids, timestamp_sort_key,
 )
+from agent_app.runtime_core.metrics import METRIC_REGISTRY
 from agent_app.runtime_core.tabular import MAX_ROWS, SUPPORTED_PARSER_PROFILES
 from agent_app.sandbox.collector import CollectedOutput, OutputRejected, _parse_json, _verify_png
 from agent_app.sandbox.dsl_runner import DslRunOutcome
@@ -32,6 +33,8 @@ from agent_app.storage.intake import DatasetRecord
 _RUN_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 _IMAGE_DIGEST = re.compile(r"sha256:([0-9a-f]{64})")
 _DECIMAL = re.compile(r"-?(0|[1-9][0-9]*)([.][0-9]+)?")
+_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_NUMERIC_FIELD_TYPES = {"integer", "decimal", "number"}
 _ROW_LIMIT = 1000
 _ARTIFACT_FILES = {
     "scalar": frozenset(),
@@ -101,43 +104,69 @@ def _audit_scalar(manifest: ResultManifest, validated: ValidatedPlan, summary: d
     spec = validated.plan.result
     entries = summary.get("fields")
     names = {field.field for field in spec.fields}
+    numeric_names = {field.field for field in spec.fields if field.type in _NUMERIC_FIELD_TYPES}
     facts = {fact.metric_id: fact for fact in manifest.metrics}
     if (
         not isinstance(entries, dict)
         or entries.keys() != names
-        or facts.keys() != names
+        or facts.keys() != numeric_names
         or len(facts) != len(manifest.metrics)
     ):
         raise VerificationError("SCHEMA_INVALID", "Scalar fields and metrics must match the output plan")
     if summary.keys() != {"kind", "status", "fields"}:
         raise VerificationError("SCHEMA_INVALID", "Scalar summary has unexpected fields")
     steps = {step.id: step for step in validated.plan.steps}
-    count_columns = {field.source_field for field in spec.fields}
+    count_columns = {field.source_field for field in spec.fields if field.field in numeric_names}
     source = steps[spec.source]
-    while source.op in {"select", "sort", "metric"}:
+    while (
+        source is not None
+        and source.op in {"select", "sort", "metric", "period_shift"}
+        and _is_row_preserving_post_aggregate(source.model_dump(mode="json"))
+    ):
         if source.op in {"select", "metric"}:
             count_columns.intersection_update(source.columns)
-        source = steps[source.inputs[0]]
-    count_columns.intersection_update(
-        item.output for item in source.options.aggregations if item.reducer == "count"
-    )
+        source = steps.get(source.inputs[0])
+    if source is not None and source.op == "aggregate":
+        count_columns.intersection_update(
+            item.output for item in source.options.aggregations if item.reducer == "count"
+        )
+    else:
+        count_columns.clear()
+    source_schema = validated.step_schemas[spec.source]
     scalar_fields = {}
     for field in spec.fields:
-        entry, fact = entries[field.field], facts[field.field]
+        entry = entries[field.field]
         if (
             not isinstance(entry, dict)
             or entry.keys() != {"value", "unit", "row_count"}
             or entry["unit"] != field.unit
             or type(entry["row_count"]) is not int
             or entry["row_count"] < 0
-            or fact.source_step_id != spec.source
+        ):
+            raise VerificationError("SCHEMA_INVALID", "A scalar value does not match its field contract")
+        value = entry["value"]
+        scalar_fields[field.field] = {"value": value, "unit": entry["unit"]}
+        if field.field not in numeric_names:
+            if not _valid_cell(value, field):
+                raise VerificationError("SCHEMA_INVALID", "A scalar value does not match its field contract")
+            if source_schema[field.source_field] == "date" and value is not None:
+                try:
+                    if _DATE.fullmatch(value) is None:
+                        raise ValueError("Expected YYYY-MM-DD")
+                    date.fromisoformat(value)
+                except ValueError as exc:
+                    raise VerificationError("SCHEMA_INVALID", "A scalar date is invalid") from exc
+            continue
+        fact = facts[field.field]
+        if (
+            fact.source_step_id != spec.source
             or fact.function_version != DSL_ENGINE_VERSION
             or fact.basis_id != "basis"
             or fact.unit != (field.unit or "unitless").lower()
             or fact.currency != ("CNY" if field.unit == "CNY" else None)
         ):
             raise VerificationError("SCHEMA_INVALID", "A scalar value or metric does not match its field contract")
-        value, canonical_value = entry["value"], fact.canonical_value
+        canonical_value = fact.canonical_value
         if field.source_field in count_columns and (
             fact.status != "ok"
             or value is None
@@ -161,7 +190,6 @@ def _audit_scalar(manifest: ResultManifest, validated: ValidatedPlan, summary: d
             raise VerificationError("INVARIANT_VIOLATION", "A scalar value disagrees with its metric evidence")
         if fact.row_count != entry["row_count"]:
             raise VerificationError("INVARIANT_VIOLATION", "A scalar row count disagrees with its metric evidence")
-        scalar_fields[field.field] = {"value": value, "unit": entry["unit"]}
     return scalar_fields
 
 
@@ -254,9 +282,7 @@ def _audit_table(validated: ValidatedPlan, summary: dict, output: CollectedOutpu
         raise VerificationError("SCHEMA_INVALID", "Table metadata does not match the output plan")
     steps = {step.id: step for step in validated.plan.steps}
     source = steps[spec.source]
-    while _is_row_preserving_post_aggregate(
-        source.op, cleaning_action=source.options.cleaning.action if source.op == "clean" else None,
-    ):
+    while _is_row_preserving_post_aggregate(source.model_dump(mode="json")):
         source = steps.get(source.inputs[0])
         if source is None:
             break
@@ -264,6 +290,12 @@ def _audit_table(validated: ValidatedPlan, summary: dict, output: CollectedOutpu
         total > _ROW_LIMIT or truncated
     ):
         raise VerificationError("INVARIANT_VIOLATION", "Published grouped aggregate exceeds 1000 groups")
+    if (
+        source is not None and source.op == "metric" and source.options.group_by
+        and METRIC_REGISTRY[source.options.metrics[0].name].mode == "series"
+        and (total > _ROW_LIMIT or truncated)
+    ):
+        raise VerificationError("INVARIANT_VIOLATION", "Published grouped metric exceeds 1000 groups")
     if len(rows) != min(total, _ROW_LIMIT) or truncated != (total > _ROW_LIMIT):
         raise VerificationError("INVARIANT_VIOLATION", "Table row count or truncation is inconsistent")
     _audit_rows(rows, fields, spec.key_columns, spec, validated.step_schemas[spec.source])
@@ -450,15 +482,16 @@ def _audit_step_audit_consistency(
     steps = {step.id: step for step in validated.plan.steps}
     audit_by_step = {entry["step_id"]: entry for entry in step_audit}
 
-    def _trace_row_preserving(step_id: str) -> Step | None:
+    def _trace_row_preserving(step_id: str, columns: set[str] | None = None) -> Step | None:
         step = steps.get(step_id)
-        while step is not None and _is_row_preserving_post_aggregate(
-            step.op, cleaning_action=step.options.cleaning.action if step.op == "clean" else None,
-        ):
+        while step is not None and _is_row_preserving_post_aggregate(step.model_dump(mode="json")):
+            if columns is not None and step.op in {"select", "metric"}:
+                columns.intersection_update(step.columns)
             step = steps.get(step.inputs[0])
         return step
 
-    source = _trace_row_preserving(spec.source)
+    original_columns = {field.source_field for field in spec.fields}
+    source = _trace_row_preserving(spec.source, original_columns)
     agg = source if source is not None and source.op == "aggregate" else None
     align_step = _trace_row_preserving(agg.inputs[0]) if agg is not None else source
     if (
@@ -484,9 +517,12 @@ def _audit_step_audit_consistency(
 
     count_columns = {
         item.output for item in agg.options.aggregations
-        if item.reducer == "count" and item.count_mode == "rows" and not item.filters
+        if item.output in original_columns and item.reducer == "count"
+        and item.count_mode == "rows" and not item.filters
     }
-    right_group_columns = {column for column in agg.options.group_by if column.startswith("right__")}
+    right_group_columns = {
+        column for column in agg.options.group_by if column in original_columns and column.startswith("right__")
+    }
     right_fields = [field.field for field in spec.fields if field.source_field in right_group_columns]
     for field in spec.fields:
         if field.source_field not in count_columns:
@@ -582,6 +618,7 @@ def verify_and_publish(
             "plan": validated.plan.model_dump(mode="json"),
             "plan_sha256": validated.plan_sha256,
             "step_audit": step_audit,
+            **({"scalar_fields": scalar} if spec.kind == "scalar" else {}),
             "image_digest": run_outcome.image_digest,
             "engine_digest": manifest.engine_digest,
             "engine_version": DSL_ENGINE_VERSION,
