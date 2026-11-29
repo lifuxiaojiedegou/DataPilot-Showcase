@@ -34,6 +34,10 @@ _RUN_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 _IMAGE_DIGEST = re.compile(r"sha256:([0-9a-f]{64})")
 _DECIMAL = re.compile(r"-?(0|[1-9][0-9]*)([.][0-9]+)?")
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})?"
+)
 _NUMERIC_FIELD_TYPES = {"integer", "decimal", "number"}
 _ROW_LIMIT = 1000
 _ARTIFACT_FILES = {
@@ -100,6 +104,69 @@ def _valid_cell(value: object, field: ResultField) -> bool:
     return type(value) is {"integer": int, "string": str, "boolean": bool}[field.type]
 
 
+def _audit_temporal_value(value: str, kind: Kind, output_kind: Literal["scalar", "table"]) -> None:
+    pattern, parse = (_DATE, date.fromisoformat) if kind == "date" else (_TIMESTAMP, datetime.fromisoformat)
+    try:
+        if pattern.fullmatch(value) is None:
+            raise ValueError("Expected an ISO date or timestamp")
+        parse(value)
+    except ValueError as exc:
+        raise VerificationError("SCHEMA_INVALID", f"A {output_kind} {kind} is invalid") from exc
+
+
+def _audit_metric_domains(validated: ValidatedPlan, rows: Sequence[dict]) -> None:
+    spec = validated.plan.result
+    steps = {step.id: step for step in validated.plan.steps}
+    source = steps[spec.source]
+    while source.op in {"select", "sort"}:
+        source = steps.get(source.inputs[0])
+        if source is None:
+            return
+    if source.op != "metric":
+        return
+    fields_by_source: dict[str, list[str]] = {}
+    for field in spec.fields:
+        fields_by_source.setdefault(field.source_field, []).append(field.field)
+
+    def audit_bounds(row: dict, column: str, lower: int, upper: int, label: str) -> None:
+        for name in fields_by_source.get(column, ()):
+            value = row[name]
+            if value is not None and not lower <= Decimal(str(value)) <= upper:
+                raise VerificationError("INVARIANT_VIOLATION", f"A published {label} is outside its bounds")
+
+    for call in source.options.metrics:
+        output_fields = fields_by_source.get(call.output, ())
+        for row in rows:
+            if call.name == "pearson_correlation":
+                audit_bounds(row, call.output, -1, 1, "correlation")
+            elif call.name in {"sharpe", "annual_volatility"} and len(call.auxiliary_outputs) == 2:
+                audit_bounds(row, call.auxiliary_outputs[1], 0, 1, "coverage")
+            elif call.name == "max_drawdown":
+                audit_bounds(row, call.output, 0, 1, "drawdown")
+                if not call.auxiliary_outputs:
+                    continue
+                peak_col, trough_col = call.auxiliary_outputs
+                peaks = [row[name] for name in fields_by_source.get(peak_col, ())]
+                troughs = [row[name] for name in fields_by_source.get(trough_col, ())]
+                dates = peaks + troughs
+                for name in output_fields:
+                    value = row[name]
+                    if value is None:
+                        invalid = any(day is not None for day in dates)
+                    elif not peaks or not troughs:
+                        continue
+                    elif None in dates:
+                        invalid = True
+                    elif Decimal(str(value)).is_zero():
+                        invalid = len(set(dates)) != 1
+                    else:
+                        invalid = max(peaks) >= min(troughs)
+                    if invalid:
+                        raise VerificationError(
+                            "INVARIANT_VIOLATION", "Drawdown dates disagree with the published value"
+                        )
+
+
 def _audit_scalar(manifest: ResultManifest, validated: ValidatedPlan, summary: dict) -> dict:
     spec = validated.plan.result
     entries = summary.get("fields")
@@ -149,13 +216,9 @@ def _audit_scalar(manifest: ResultManifest, validated: ValidatedPlan, summary: d
         if field.field not in numeric_names:
             if not _valid_cell(value, field):
                 raise VerificationError("SCHEMA_INVALID", "A scalar value does not match its field contract")
-            if source_schema[field.source_field] == "date" and value is not None:
-                try:
-                    if _DATE.fullmatch(value) is None:
-                        raise ValueError("Expected YYYY-MM-DD")
-                    date.fromisoformat(value)
-                except ValueError as exc:
-                    raise VerificationError("SCHEMA_INVALID", "A scalar date is invalid") from exc
+            kind = source_schema[field.source_field]
+            if kind in {"date", "timestamp"} and value is not None:
+                _audit_temporal_value(value, kind, "scalar")
             continue
         fact = facts[field.field]
         if (
@@ -190,6 +253,10 @@ def _audit_scalar(manifest: ResultManifest, validated: ValidatedPlan, summary: d
             raise VerificationError("INVARIANT_VIOLATION", "A scalar value disagrees with its metric evidence")
         if fact.row_count != entry["row_count"]:
             raise VerificationError("INVARIANT_VIOLATION", "A scalar row count disagrees with its metric evidence")
+    _audit_metric_domains(validated, [{
+        name: facts[name].canonical_value if name in facts else entry["value"]
+        for name, entry in scalar_fields.items()
+    }])
     return scalar_fields
 
 
@@ -298,7 +365,14 @@ def _audit_table(validated: ValidatedPlan, summary: dict, output: CollectedOutpu
         raise VerificationError("INVARIANT_VIOLATION", "Published grouped metric exceeds 1000 groups")
     if len(rows) != min(total, _ROW_LIMIT) or truncated != (total > _ROW_LIMIT):
         raise VerificationError("INVARIANT_VIOLATION", "Table row count or truncation is inconsistent")
-    _audit_rows(rows, fields, spec.key_columns, spec, validated.step_schemas[spec.source])
+    source_schema = validated.step_schemas[spec.source]
+    _audit_rows(rows, fields, spec.key_columns, spec, source_schema)
+    for field in spec.fields:
+        if source_schema[field.source_field] == "date":
+            for row in rows:
+                if (value := row[field.field]) is not None:
+                    _audit_temporal_value(value, "date", "table")
+    _audit_metric_domains(validated, rows)
     return {**table, "table_sha256": _sha256(_canonical_json(rows))}
 
 
@@ -435,9 +509,33 @@ def _audit_step_evidence(entries: object, validated: ValidatedPlan) -> list[dict
     error = VerificationError("INVARIANT_VIOLATION", "Step audit evidence does not match the approved plan")
     if not isinstance(entries, list):
         raise error
+    has_diagnostics = False
     for entry in entries:
         if not isinstance(entry, dict) or not isinstance(step_id := entry.get("step_id"), str):
             raise error
+        if entry.get("op") == "metric_diagnostics":
+            diagnostics = entry.get("unavailable_cells")
+            if (
+                has_diagnostics
+                or plan.result.kind != "table"
+                or step_id != plan.result.source
+                or entry.keys() != {"step_id", "op", "unavailable_cells"}
+                or not isinstance(diagnostics, list)
+                or not diagnostics
+                or any(
+                    not isinstance(cell, dict)
+                    or cell.keys() != {"row_index", "key", "field", "reason_code"}
+                    or type(cell["row_index"]) is not int
+                    or not isinstance(cell["key"], dict)
+                    or not isinstance(cell["field"], str)
+                    or not isinstance(cell["reason_code"], str)
+                    or _RUN_ID.fullmatch(cell["reason_code"]) is None
+                    for cell in diagnostics
+                )
+            ):
+                raise error
+            has_diagnostics = True
+            continue
         op = required.pop(step_id, None)
         if op is None or entry.get("op") != op:
             raise error
@@ -480,7 +578,25 @@ def _audit_step_audit_consistency(
         return
     spec = validated.plan.result
     steps = {step.id: step for step in validated.plan.steps}
-    audit_by_step = {entry["step_id"]: entry for entry in step_audit}
+    audit_by_step = {}
+    for entry in step_audit:
+        if entry["op"] != "metric_diagnostics":
+            audit_by_step[entry["step_id"]] = entry
+            continue
+        rows = table["rows"]
+        nullable_fields = {field.field for field in spec.fields if field.nullable}
+        seen = set()
+        error = VerificationError("INVARIANT_VIOLATION", "Metric diagnostics disagree with the published table")
+        for cell in entry["unavailable_cells"]:
+            index, key, field = cell["row_index"], cell["key"], cell["field"]
+            if not 0 <= index < len(rows) or field not in nullable_fields or (index, field) in seen:
+                raise error
+            row = rows[index]
+            if row[field] is not None or key.keys() != set(spec.key_columns) or any(
+                type(value) is not type(row[name]) or value != row[name] for name, value in key.items()
+            ):
+                raise error
+            seen.add((index, field))
 
     def _trace_row_preserving(step_id: str, columns: set[str] | None = None) -> Step | None:
         step = steps.get(step_id)

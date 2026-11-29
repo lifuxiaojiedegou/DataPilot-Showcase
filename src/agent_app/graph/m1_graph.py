@@ -92,6 +92,7 @@ def run_m1_graph(
     run_id: str | None = None,
     started_monotonic: float | None = None,
     authorized_period_end_overrides: frozenset[str] = frozenset(),
+    allow_explicit_zero_risk_free: bool = False,
 ) -> GraphRunOutcome:
     started = monotonic() if started_monotonic is None else started_monotonic
     started_utc = datetime.now(timezone.utc).isoformat()
@@ -187,6 +188,7 @@ def run_m1_graph(
                 validated = validate_plan(
                     proposal, ctx=ctx, profiles=state["profiles"],
                     authorized_period_end_overrides=authorized_period_end_overrides,
+                    allow_explicit_zero_risk_free=allow_explicit_zero_risk_free,
                 )
             except PlanValidationError as exc:
                 code = exc.code
@@ -217,6 +219,7 @@ def run_m1_graph(
                 executor, store, image_id, session_id=session_id, ctx=ctx,
                 validated=state["validated_plan"], profiles=state["profiles"], inputs_root=inputs_root,
                 authorized_period_end_overrides=authorized_period_end_overrides,
+                allow_explicit_zero_risk_free=allow_explicit_zero_risk_free,
                 deadline_monotonic=started + global_timeout_ms / 1000,
             )
         except DslRunnerError as exc:

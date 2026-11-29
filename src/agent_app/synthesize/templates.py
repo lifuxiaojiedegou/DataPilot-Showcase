@@ -182,13 +182,31 @@ def _scalar_blocks(bundle: VerifiedBundle, manifest: ResultManifest, plan: PlanO
     return blocks
 
 
+def _table_diagnostics(entry: dict, limit: int) -> str:
+    reasons_by_field = defaultdict(dict)
+    for cell in entry["unavailable_cells"]:
+        reasons_by_field[cell["field"]][cell["reason_code"]] = None
+    prefix, suffix = "部分指标不可用（", "）。"
+    details = ""
+    for field, reasons in reasons_by_field.items():
+        separator = ("，" if details else "") + field + "："
+        for reason in reasons:
+            piece = separator + reason
+            if len(prefix + details + piece + suffix) >= limit:
+                return prefix + details + "…" + suffix
+            details += piece
+            separator = "、"
+    return prefix + details + suffix
+
+
 def synthesize_answer(bundle: VerifiedBundle) -> CompletedAnswer:
     directory = bundle.published_dir
     manifest = ResultManifest.model_validate_json(_verified_file(directory / "manifest.json", bundle.published.result_sha256))
     replay = json.loads(_verified_file(directory / "replay.json", bundle.replay_sha256))
     plan = PlanOut.model_validate(replay["plan"])
     reachable = reachable_source_ids(replay["plan"])
-    step_audit = {entry["step_id"]: entry for entry in replay.get("step_audit", [])}
+    audit_entries = replay.get("step_audit", [])
+    step_audit = {entry["step_id"]: entry for entry in audit_entries if entry["op"] != "metric_diagnostics"}
     blocks = [_basis_block(bundle, manifest, plan, reachable, step_audit)]
     if plan.result.kind == "scalar":
         blocks.extend(_scalar_blocks(bundle, manifest, plan, replay))
@@ -197,13 +215,18 @@ def synthesize_answer(bundle: VerifiedBundle) -> CompletedAnswer:
         data = json.loads(_verified_file(directory / "table.json", table.sha256))
         preview = f"，工件中保留 {len(data['rows'])} 行" if data["truncated"] else ""
         keys = "、".join(data["key_columns"])
-        blocks.append(AnswerBlock(
-            claim_id="table_summary",
-            text=f"表格共 {data['total_rows']} 行{preview}，行键为 {keys}。",
-            evidence=[EvidenceRef(
-                run_id=bundle.run_id, artifact_id=table.id, artifact_sha256=table.sha256, entry_id=table.id,
-            )],
-        ))
+        text = f"表格共 {data['total_rows']} 行{preview}，行键为 {keys}。"
+        evidence = [EvidenceRef(
+            run_id=bundle.run_id, artifact_id=table.id, artifact_sha256=table.sha256, entry_id=table.id,
+        )]
+        diagnostics = next((entry for entry in audit_entries if entry["op"] == "metric_diagnostics"), None)
+        if diagnostics is not None:
+            text += _table_diagnostics(diagnostics, 800 - len(text))
+            evidence.append(EvidenceRef(
+                run_id=bundle.run_id, artifact_id=bundle.published.replay_id,
+                artifact_sha256=bundle.replay_sha256, entry_id="metric_diagnostics",
+            ))
+        blocks.append(AnswerBlock(claim_id="table_summary", text=text, evidence=evidence))
     else:
         plot, = manifest.tables
         chart, = manifest.charts

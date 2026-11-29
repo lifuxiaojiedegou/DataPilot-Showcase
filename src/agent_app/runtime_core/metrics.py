@@ -169,9 +169,17 @@ def calculate_row(name: str, values: tuple) -> MetricResult:
 
 def _endpoint_return(name, prices, positions, removed_dates, removed_count, k, nonpositive) -> MetricResult:
     samples = len(prices)
-    missing = len(positions) - samples - sum(day in positions and day not in prices for day in removed_dates)
-    first, last = min(prices, default=None), max(prices, default=None)
-    intervals = positions[last] - positions[first] if samples >= 2 else 0
+    if samples >= 2:
+        first, last = min(prices), max(prices)
+        start, end = positions[first], positions[last]
+        intervals = end - start
+        removed_in_span = sum(
+            day in positions and start <= positions[day] <= end and day not in prices for day in removed_dates
+        )
+        missing = intervals + 1 - samples - removed_in_span
+    else:
+        intervals = 0
+        missing = len(positions) - samples - sum(day in positions and day not in prices for day in removed_dates)
     aux = (intervals, missing, removed_count)
     if nonpositive:
         return MetricResult(reason="nonpositive_price", auxiliary=aux, samples=samples)
@@ -205,6 +213,8 @@ def _max_drawdown(prices, nonpositive) -> MetricResult:
             best_peak_day, best_trough_day = peak_day, day
             best_peak, best_trough = peak, price
     value = Decimal(1) - best_trough / best_peak
+    if value.is_zero():
+        best_peak_day = best_trough_day = ordered[0][0]
     return MetricResult(value, auxiliary=(best_peak_day, best_trough_day), samples=samples)
 
 

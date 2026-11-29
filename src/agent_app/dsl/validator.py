@@ -17,6 +17,7 @@ from agent_app.schemas import (
 
 _NUMERIC_KINDS = {"integer", "decimal"}
 _NUMERIC_FIELD_TYPES = {"integer", "decimal", "number"}
+_UNIT_COMPATIBLE_METRICS = {"difference", "relative_change", "roe", "current_ratio", "debt_asset_ratio", "net_margin"}
 _ORDERED_KINDS = _NUMERIC_KINDS | {"date", "timestamp", "text"}
 _OUTPUT_TYPES = {
     "integer": _NUMERIC_FIELD_TYPES,
@@ -45,7 +46,7 @@ SUPPORTED_OPS = M2_SUPPORTED_OPS = M1_SUPPORTED_OPS = frozenset(_OPTIONS_BY_OP)
 PlanErrorCode = Literal["SCHEMA_INVALID", "COLUMN_MISMATCH", "TYPE_ERROR", "POLICY_DENIED", "BUDGET_EXHAUSTED"]
 ColumnRef = tuple[str, str]
 ColumnOrigin = ColumnRef | None
-UnitCheck = tuple[Literal["difference", "relative_change"], ColumnRef, ColumnRef, ColumnRef]
+UnitCheck = tuple[str, tuple[ColumnRef, ...], ColumnRef | None]
 
 
 class PlanValidationError(ValueError):
@@ -221,6 +222,8 @@ def _metric_schema(step: Step, schema: Mapping[str, Kind], calendar_schema: Mapp
         if risk_free is not None:
             if (risk_free.method == "explicit_zero") != (risk_free.column is None):
                 raise PlanValidationError("SCHEMA_INVALID", "Only explicit_zero requires a null risk-free column")
+            if risk_free.method == "explicit_zero" and risk_free.source_id is not None:
+                raise PlanValidationError("SCHEMA_INVALID", "explicit_zero requires a null risk-free source_id")
             if risk_free.column is not None and _column(schema, risk_free.column) not in _NUMERIC_KINDS:
                 raise PlanValidationError("TYPE_ERROR", "Risk-free rates require a numeric input field")
         outputs = [call.output, *call.auxiliary_outputs]
@@ -342,15 +345,16 @@ def _validate_result(
             raise PlanValidationError("TYPE_ERROR", "Non-numeric scalar fields must have no unit")
         if item.unit is not None:
             declared_units.setdefault(result_refs[item.source_field], set()).add(item.unit)
-    for name, left, right, output in unit_checks:
-        refs = {left, right, output} if name == "difference" else {left, right}
-        operand_units = [declared_units[ref] for ref in refs if ref in declared_units]
-        left_count = left in count_refs or "count" in declared_units.get(left, ())
-        right_count = right in count_refs or "count" in declared_units.get(right, ())
-        if left_count != right_count or len(set().union(*operand_units)) > 1:
-            hint = ("Difference operands and output must have compatible units" if name == "difference"
-                    else "Relative change operands must have compatible units")
-            raise PlanValidationError("TYPE_ERROR", hint)
+    for name, operands, output in unit_checks:
+        refs = (*operands, output) if output is not None else operands
+        units = {unit for ref in refs for unit in declared_units.get(ref, ())}
+        count_flags = {ref in count_refs or "count" in declared_units.get(ref, ()) for ref in operands}
+        if True in count_flags:
+            units.add("count")
+        if len(count_flags) > 1 or len(units) > 1:
+            label = "ROE" if name == "roe" else name.replace("_", " ").capitalize()
+            output_label = " and output" if output is not None else ""
+            raise PlanValidationError("TYPE_ERROR", f"{label} operands{output_label} must have compatible units")
     if not fields.issuperset(result.key_columns) or any(key.column_id not in fields for key in result.order_by):
         raise PlanValidationError("COLUMN_MISMATCH", "Result keys and order must refer to output field names")
     if result.kind == "table" and not result.key_columns:
@@ -453,6 +457,7 @@ def _basis_card(plan: PlanOut, reachable_steps: Sequence[Step]) -> BasisCard:
 def validate_plan(
     plan: PlanOut, *, ctx: Context, profiles: Mapping[str, ProfileOut],
     authorized_period_end_overrides: frozenset[str] = frozenset(),
+    allow_explicit_zero_risk_free: bool = False,
 ) -> ValidatedPlan:
     authorized = {dataset.id for dataset in ctx.datasets}
     for dataset_id, profile in profiles.items():
@@ -535,8 +540,6 @@ def validate_plan(
         else:
             calendar = _calendar(step)
             calendar_schema, calendar_origins = resolve(calendar.source_step) if calendar is not None else ({}, {})
-            if calendar is not None:
-                datasets |= step_datasets[calendar.source_step]
             output_schema = _step_schema(step, input_schema, calendar_schema)
             origins = _output_provenance(step, output_schema, input_origins, calendar_origins)
             refs = {column_id: input_refs.get(column_id, (step.id, column_id)) for column_id in output_schema}
@@ -550,25 +553,49 @@ def validate_plan(
                         count_refs.add(ref)
             elif step.op == "metric":
                 for call in step.options.metrics:
+                    risk_free = call.risk_free
+                    if risk_free is not None:
+                        if risk_free.method == "explicit_zero" and not allow_explicit_zero_risk_free:
+                            raise PlanValidationError(
+                                "POLICY_DENIED", "explicit_zero risk-free rate requires explicit user authorization",
+                            )
+                        if risk_free.source_id is not None:
+                            origin = input_origins[risk_free.column]
+                            source_datasets = {origin[0]} if origin is not None else datasets
+                            if risk_free.source_id not in authorized or risk_free.source_id not in source_datasets:
+                                raise PlanValidationError(
+                                    "POLICY_DENIED",
+                                    "Risk-free source_id must reference the authorized dataset providing the risk-free column",
+                                )
                     output = refs[call.output] = (step.id, call.output)
                     for alias, kind in zip(call.auxiliary_outputs, METRIC_REGISTRY[call.name].aux_kinds):
                         refs[alias] = (step.id, alias)
                         if kind == "integer":
                             count_refs.add(refs[alias])
-                    if call.name in {"difference", "relative_change"}:
-                        left, right = (input_refs[column_id] for column_id in call.fields)
-                        if call.name == "difference" and left in count_refs and right in count_refs:
+                    if call.name in _UNIT_COMPATIBLE_METRICS:
+                        operands = tuple(input_refs[column_id] for column_id in call.fields)
+                        if call.name == "difference" and all(ref in count_refs for ref in operands):
                             count_refs.add(output)
+                        if call.name == "roe":
+                            operands += tuple(refs[alias] for alias in call.auxiliary_outputs)
                         if step.id in reachable_ids:
-                            unit_checks.append((call.name, left, right, output))
+                            unit_checks.append((call.name, operands, output if call.name == "difference" else None))
             elif step.op == "period_shift":
                 shift = step.options.period_shift
+                company_origins = {
+                    (dataset_id, column.id) for dataset_id in datasets for column in profiles[dataset_id].columns
+                    if column.label.strip().lower() == "company_id"
+                }
+                if not company_origins.issubset(input_origins[column_id] for column_id in shift.group_keys):
+                    raise PlanValidationError("POLICY_DENIED", "period_shift requires company_id grouping on financial data")
                 for column_id, alias in zip(shift.columns, shift.aliases):
                     if input_refs[column_id] in count_refs:
                         count_refs.add(refs[alias])
             elif step.op == "calendar_diff":
                 date_column = step.options.date_column
                 refs[date_column] = (step.id, date_column)
+            if calendar is not None:
+                datasets |= step_datasets[calendar.source_step]
         step_schemas[step.id] = output_schema
         step_provenance[step.id] = origins
         step_datasets[step.id] = datasets

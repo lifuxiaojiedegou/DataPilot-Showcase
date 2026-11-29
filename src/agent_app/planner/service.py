@@ -35,6 +35,7 @@ def plan_with_retries(
     profiles: Mapping[str, ProfileOut],
     max_retries: int = 2,
     authorized_period_end_overrides: frozenset[str] = frozenset(),
+    allow_explicit_zero_risk_free: bool = False,
 ) -> PlanningOutcome:
     plan_retry_count = plan_in.ctx.plan_retry_count
     if plan_in.ctx.remaining_ms <= 0:
@@ -57,6 +58,7 @@ def plan_with_retries(
             validated = validate_plan(
                 plan, ctx=ctx, profiles=profiles,
                 authorized_period_end_overrides=authorized_period_end_overrides,
+                allow_explicit_zero_risk_free=allow_explicit_zero_risk_free,
             )
         except PlanValidationError as exc:
             if plan_retry_count >= max_retries:

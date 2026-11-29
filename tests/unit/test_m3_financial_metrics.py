@@ -4,11 +4,13 @@ import shutil
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from agent_app.dsl.validator import PlanValidationError, validate_plan
 from agent_app.eval_adapter import build_attempt_from_bundle, extract_extra_claims
+from agent_app.graph.m1_graph import run_m1_graph
 from agent_app.runtime_core import dsl_engine
 from agent_app.runtime_core.metrics import DSL_ENGINE_VERSION, METRIC_REGISTRY, list_financial_metrics
 from agent_app.runtime_core.profile import profile_csv_path
@@ -19,6 +21,7 @@ from agent_app.storage.db import RunStore
 from agent_app.storage.intake import ingest_csv
 from agent_app.synthesize.templates import synthesize_answer
 from agent_app.verify.verifier import VerificationError, verify_and_publish
+from test_graph_and_eval_adapter import local_runner
 
 
 DATA = Path(__file__).resolve().parents[2] / "benchmark" / "data"
@@ -99,7 +102,8 @@ def _single_row(input_, **columns):
 
 @pytest.fixture
 def m3_run(tmp_path):
-    def run(plan, data, *, validate_only=False, extra_data=None, edit_candidate=None):
+    def run(plan, data, *, validate_only=False, extra_data=None, edit_candidate=None,
+            allow_explicit_zero_risk_free=False):
         input_dir, output_dir = tmp_path / "in", tmp_path / "out"
         input_dir.mkdir()
         output_dir.mkdir()
@@ -125,7 +129,9 @@ def m3_run(tmp_path):
             run_id="run_m3", policy_id="m3", datasets=[record.dataset for record in records],
             remaining_ms=100_000, plan_retry_count=0, heal_count=0,
         )
-        validated = validate_plan(plan, ctx=context, profiles=profiles)
+        validated = validate_plan(
+            plan, ctx=context, profiles=profiles, allow_explicit_zero_risk_free=allow_explicit_zero_risk_free,
+        )
         if validate_only:
             return validated
         store.create_run(context.run_id, session_id="session")
@@ -353,8 +359,8 @@ def test_verifier_rejects_noncanonical_or_impossible_scalar_dates(m3_run, tamper
         m3_run(plan, "date,price\n2025-01-01,2\n2025-01-02,1\n", edit_candidate=replace_date)
 
 
-def _risk_free(method="explicit_zero", column=None):
-    return {"method": method, "column": column, "source_id": None}
+def _risk_free(method="explicit_zero", column=None, *, source_id=None):
+    return {"method": method, "column": column, "source_id": source_id}
 
 
 @pytest.mark.parametrize(("method", "rate"), [
@@ -372,7 +378,7 @@ def test_sharpe_and_volatility_use_adjacent_returns_and_convert_risk_free(m3_run
         "date,price,rf\n"
         f"2025-01-01,100,1\n2025-01-02,110,{rate}\n2025-01-03,,1\n"
         f"2025-01-04,120,1\n2025-01-05,144,{rate}\n"
-    ))
+    ), allow_explicit_zero_risk_free=method == "explicit_zero")
     actual = _values(bundle)
     assert actual["return_days"] == 2
     assert Decimal(actual["return_coverage"]) == Decimal("0.5")
@@ -400,7 +406,7 @@ def test_sharpe_returns_audited_failure_reasons(m3_run, prices, rates, method, r
                           _field("return_coverage", nullable=True)])
     csv = "date,price,rf\n" + "".join(f"2025-01-0{i},{p},{rf}\n"
                                      for i, (p, rf) in enumerate(zip(prices, rates), 1))
-    bundle = m3_run(plan, csv)
+    bundle = m3_run(plan, csv, allow_explicit_zero_risk_free=method == "explicit_zero")
     actual = _values(bundle)
     assert actual["sharpe"] is None
     assert _reason(bundle, "sharpe") == reason
@@ -584,6 +590,252 @@ def test_scalar_canonical_decimal_fits_rfc_and_matches_numeric_projection(m3_run
         assert len(canonical) <= 64
         assert canonical != "-0" and "e" not in canonical.lower()
         assert _values(bundle)[fact.metric_id] == float(canonical)
+
+
+FILINGS = (
+    "company_id,quarter,period_end,published_at,net_income,equity\n"
+    "A,2025Q1,2025-03-31,2025-08-01,10,80\n"
+    "A,2025Q2,2025-06-30,2025-07-10,20,120\n"
+)
+
+
+@pytest.mark.parametrize("project_before_shift", [False, True])
+def test_period_shift_blocks_unpublished_equity(m3_run, project_before_shift):
+    steps = []
+    source, extra_data = "extra", FILINGS
+    data = "company_id,as_of\nA,2025-07-15\n"
+    if project_before_shift:
+        data, extra_data = FILINGS, None
+        steps.append(_step("projected", "select", "data", columns=["c01", "c02", "c05", "c06"]))
+        source = "projected"
+    steps.append(_shift(source, columns=["c06"], aliases=["opening_equity"]))
+    if project_before_shift:
+        steps.append(_filter("shifted", "2025Q2"))
+    steps.append(_metric(
+        steps[-1]["id"], _call("roe", ["c05", "opening_equity", "c06"]),
+        columns=["c01"] if project_before_shift else ["c01", "c04"],
+    ))
+    roe_source = "roe"
+    if not project_before_shift:
+        steps.append(_align("data", "metric", ["roe"], mode="asof_backward", time="c02", right_time="c04",
+                            keys=["c01"]))
+        roe_source = "right__roe"
+    plan = _plan(steps, [
+        _field("company_id", "string", source="c01"), _field("roe", "number", source=roe_source, nullable=True),
+    ], keys=["company_id"])
+
+    bundle = m3_run(plan, data, extra_data=extra_data)
+
+    assert bundle.table_data["rows"] == [{"company_id": "A", "roe": None}]
+    diagnostics = next(entry for entry in bundle.replay_manifest["step_audit"] if entry["op"] == "metric_diagnostics")
+    assert [item["reason_code"] for item in diagnostics["unavailable_cells"]] == ["unpublished_prior_period"]
+
+
+@pytest.mark.parametrize("drop_company", [False, True])
+def test_period_shift_requires_company_grouping(m3_run, drop_company):
+    steps = [_step("projected", "select", "data", columns=["c02", "c03"])] if drop_company else []
+    steps.append(_shift("projected" if drop_company else "data", groups=[]))
+    plan = _plan(steps, [_field("quarter", "string", source="c02"), _field("previous", "integer", nullable=True)],
+                 keys=["quarter"])
+    data = "company_id,quarter,revenue\nA,2025Q3,100\nB,2025Q4,200\n"
+
+    with pytest.raises(PlanValidationError, match="company_id") as error:
+        m3_run(plan, data, validate_only=True)
+
+    assert error.value.code in {"POLICY_DENIED", "SCHEMA_INVALID"}
+
+
+def test_period_shift_rejects_cross_currency_relative_change(m3_run):
+    steps = [
+        _step("projected", "select", "data", columns=["c01", "c02", "c03"]),
+        _shift("projected"),
+        _filter("shifted", "2025Q4"),
+        _metric("selected", _call("relative_change", ["c03", "previous"]), columns=["c01"]),
+    ]
+    plan = _plan(steps, [_field("company_id", "string", source="c01"), _ratio("relative_change", nullable=True)],
+                 keys=["company_id"])
+    data = "company_id,quarter,revenue,currency\nA,2025Q3,100,CNY\nA,2025Q4,200,USD\n"
+
+    bundle = m3_run(plan, data)
+
+    assert bundle.table_data["rows"] == [{"company_id": "A", "relative_change": None}]
+    diagnostics = next(entry for entry in bundle.replay_manifest["step_audit"] if entry["op"] == "metric_diagnostics")
+    assert [item["reason_code"] for item in diagnostics["unavailable_cells"]] == ["currency_mismatch"]
+
+
+def test_validator_rejects_roe_with_incompatible_equity_units(m3_run):
+    steps = [
+        _shift("data", columns=["c04"], aliases=["opening_equity"]),
+        _metric("shifted", _call("roe", ["c03", "opening_equity", "c04"], ["average_equity"]),
+                columns=["c01", "opening_equity", "c04"]),
+    ]
+    plan = _plan(steps, [
+        _field("company_id", "string", source="c01"), _ratio("roe", nullable=True),
+        _field("opening_equity", "integer", unit="USD", nullable=True),
+        _field("closing_equity", "integer", source="c04", unit="CNY"),
+        _field("average_equity", unit="CNY", nullable=True),
+    ], keys=["company_id"])
+
+    with pytest.raises(PlanValidationError) as error:
+        m3_run(plan, "company_id,quarter,income,equity\nA,2025Q3,10,80\nA,2025Q4,20,120\n", validate_only=True)
+
+    assert error.value.code == "TYPE_ERROR"
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_sharpe_explicit_zero_requires_authorization(local_runner, tmp_path, approved):
+    options, _, _ = local_runner
+    path = tmp_path / "prices.csv"
+    path.write_text("date,price\n2025-01-01,100\n2025-01-02,110\n2025-01-03,132\n", encoding="utf-8")
+    record = ingest_csv(path, options["store"], options["inputs_root"], session_id="test", dataset_id="prices")
+    profile = ProfileOut.model_validate(profile_csv_path(record.stored_path, dataset_id="prices", profile_id="profile"))
+    step = _metric("prices", _call("sharpe", ["c02"], risk_free=_risk_free(), **ANNUAL), **_calendar("prices"))
+    plan = _plan([step], [_ratio("sharpe")])
+    planner = Mock()
+    planner.propose_plan.return_value = plan
+    authorization = {"allow_explicit_zero_risk_free": True} if approved else {}
+
+    outcome = run_m1_graph(
+        **options, session_id="test", question="Calculate Sharpe", planner=planner, dataset_records=[record],
+        max_plan_retries=0, **authorization,
+    )
+    context = planner.propose_plan.call_args.args[0].ctx
+
+    if approved:
+        validated = validate_plan(plan, ctx=context, profiles={"prices": profile}, **authorization)
+        assert validated.basis_card.warning_codes == ["explicit_zero_risk_free"]
+        assert outcome.status == "completed"
+        assert outcome.dsl_run_count == 1
+        assert _values(outcome.bundle)["sharpe"] > 0
+    else:
+        with pytest.raises(PlanValidationError) as error:
+            validate_plan(plan, ctx=context, profiles={"prices": profile})
+        assert error.value.code == outcome.failure.code == "POLICY_DENIED"
+        assert outcome.dsl_run_count == 0
+
+
+@pytest.mark.parametrize(("method", "column", "source_id", "code"), [
+    ("explicit_zero", None, "data", "SCHEMA_INVALID"),
+    ("already_periodic", "c03", "unregistered_curve", "POLICY_DENIED"),
+])
+def test_sharpe_rejects_invalid_risk_free_source_id(m3_run, method, column, source_id, code):
+    risk_free = _risk_free(method, column, source_id=source_id)
+    step = _metric("data", _call("sharpe", ["c02"], risk_free=risk_free, **ANNUAL), **_calendar())
+
+    with pytest.raises(PlanValidationError) as error:
+        m3_run(_plan([step], [_ratio("sharpe")]), "date,price,rf\n2025-01-01,100,0\n",
+               validate_only=True, allow_explicit_zero_risk_free=True)
+
+    assert error.value.code == code
+
+
+def test_return_span_counts_missing_days_between_valid_endpoints(m3_run):
+    step = _metric("data", _call("cumulative_return", ["c02"], SPAN_FIELDS), **_calendar())
+    fields = [_ratio("cumulative_return"), *(_count(name) for name in SPAN_FIELDS)]
+    data = "date,price\n2025-01-01,\n2025-01-02,100\n2025-01-03,\n2025-01-04,110\n2025-01-05,\n"
+
+    values = _values(m3_run(_plan([step], fields), data))
+
+    assert tuple(values[name] for name in SPAN_FIELDS) == (2, 1, 0)
+
+
+def test_fillna_preserves_removed_spikes_for_return_span(m3_run):
+    steps = [
+        _clean("data", "data"),
+        _step("filled", "fillna", "cleaned", fill=[{"column_id": "c04", "value": "unknown"}]),
+        _metric("filled", _call("cumulative_return", ["c03"], SPAN_FIELDS), **_calendar()),
+    ]
+    fields = [_ratio("cumulative_return"), *(_count(name) for name in SPAN_FIELDS)]
+    data = "date,asset,price,notes\n2025-01-01,A,100,noted\n2025-01-02,A,500,\n2025-01-03,A,110,\n"
+
+    bundle = m3_run(_plan(steps, fields), data)
+
+    assert tuple(_values(bundle)[name] for name in SPAN_FIELDS) == (2, 0, 1)
+    fill_audit = next(entry for entry in bundle.replay_manifest["step_audit"] if entry["op"] == "fillna")
+    assert fill_audit["affected_rows"] == 1
+    assert fill_audit["per_column_filled"] == {"c04": 1}
+
+
+def test_volatility_ignores_nonpositive_undated_rows(m3_run):
+    step = _metric("data", _call("annual_volatility", ["c02"], ["return_days", "return_coverage"], **ANNUAL),
+                   **_calendar())
+    fields = [_ratio("annual_volatility", nullable=True), _count("return_days"), _ratio("return_coverage")]
+    data = "date,price\n2025-01-01,100\n2025-01-02,110\n2025-01-03,132\n,0\n"
+
+    values = _values(m3_run(_plan([step], fields), data))
+
+    assert values["annual_volatility"] == pytest.approx(math.sqrt(252 / 200))
+    assert values["return_days"] == 2
+    assert values["return_coverage"] == 1.0
+
+
+def test_scalar_decimal_roe_denominator_cannot_be_rounded_to_fit(m3_run):
+    steps = [
+        _single_row("data", income="c01", opening="c02", closing="c03"),
+        _metric("single", _call("roe", ["income", "opening", "closing"], ["average_equity"])),
+    ]
+    plan = _plan(steps, [_ratio("roe"), _field("average_equity")])
+
+    with pytest.raises(dsl_engine.DslLimitError, match="Plain decimal exceeds 64 characters"):
+        m3_run(plan, "income,opening,closing\n1e-62,1e-62,2e-62\n")
+
+
+def test_verifier_rejects_reversed_drawdown_dates_through_projection(m3_run):
+    steps = [
+        _metric("data", _call("max_drawdown", ["c02"], ["peak", "trough"], output="dd"), date_column="c01"),
+        _step("projected", "select", "metric", columns=["dd", "peak", "trough"]),
+        _step("ordered", "sort", "projected", order_by=[{"column_id": "trough", "direction": "asc"}]),
+    ]
+    plan = _plan(steps, [
+        _field("max_drawdown", source="dd"), _field("peak_date", "string", source="peak"),
+        _field("trough_date", "string", source="trough"),
+    ])
+
+    def reverse_dates(candidate):
+        fields = candidate["output"]["fields"]
+        assert Decimal(fields["max_drawdown"]["value"]) == Decimal("0.20")
+        fields["peak_date"]["value"], fields["trough_date"]["value"] = (
+            fields["trough_date"]["value"], fields["peak_date"]["value"],
+        )
+
+    with pytest.raises(VerificationError) as error:
+        m3_run(plan, "date,price\n2025-01-01,100\n2025-01-02,80\n", edit_candidate=reverse_dates)
+
+    assert error.value.code == "INVARIANT_VIOLATION"
+
+
+def test_verifier_rejects_invalid_scalar_timestamp(m3_run):
+    plan = _plan([_single_row("data", last="c01")], [_field("last", "string")])
+
+    def replace_timestamp(candidate):
+        candidate["output"]["fields"]["last"]["value"] = "not a timestamp"
+
+    with pytest.raises(VerificationError) as error:
+        m3_run(plan, "timestamp\n2025-01-01T11:00:00Z\n", edit_candidate=replace_timestamp)
+
+    assert error.value.code == "SCHEMA_INVALID"
+
+
+def test_table_roe_discloses_each_unavailability_reason(m3_run, tmp_path):
+    step = _metric("data", _call("roe", ["c02", "c03", "c04"]), columns=["c01"])
+    fields = [_field("company_id", "string", source="c01"), _ratio("roe", nullable=True)]
+    data = "company_id,income,opening,closing\nB,,2,4\nA,3,-2,4\n"
+
+    bundle = m3_run(_plan([step], fields, keys=["company_id"]), data)
+
+    assert bundle.table_data["rows"] == [{"company_id": "A", "roe": None}, {"company_id": "B", "roe": None}]
+    replay = json.loads((bundle.published_dir / "replay.json").read_bytes())
+    assert next(entry for entry in replay["step_audit"] if entry["op"] == "metric_diagnostics") == {
+        "step_id": "metric", "op": "metric_diagnostics", "unavailable_cells": [
+            {"row_index": 0, "key": {"company_id": "A"}, "field": "roe", "reason_code": "nonpositive_equity"},
+            {"row_index": 1, "key": {"company_id": "B"}, "field": "roe", "reason_code": "missing_input"},
+        ],
+    }
+    answer = synthesize_answer(bundle)
+    summary = next(block.text for block in answer.blocks if block.claim_id == "table_summary")
+    assert all(item in summary for item in ("roe", "nonpositive_equity", "missing_input"))
+    result = build_attempt_from_bundle(bundle, task_id="roe_reasons", submission_dir=tmp_path)["result"]
+    assert extract_extra_claims(answer, result, bundle) == []
 
 
 def _benchmark_plan(task_id):
