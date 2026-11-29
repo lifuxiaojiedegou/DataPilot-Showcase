@@ -43,7 +43,7 @@ from agent_app.storage.db import RunStore
 from agent_app.storage.intake import DatasetRecord, IntakeError, load_authorized_dataset_bytes
 
 if TYPE_CHECKING:
-    from agent_app.sandbox.executor import SandboxExecutor
+    from agent_app.sandbox.executor import RunResult, SandboxExecutor
     from agent_app.sandbox.python_runner import PythonRunOutcome
 
 _RUN_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
@@ -1152,6 +1152,7 @@ def _open_audit_source(
 def _run_xlsx_audit(
     executor: SandboxExecutor, image_id: str, record: DatasetRecord, raw: bytes,
     session_id: str, deadline_monotonic: float | None, request: dict, target_count: int,
+    on_audit_container: Callable[[RunResult], None] | None = None,
 ) -> list[int]:
     timeout = TIMEOUT_PROFILE_SEC
     if deadline_monotonic is not None:
@@ -1169,6 +1170,8 @@ def _run_xlsx_audit(
         )
     except SandboxInfraError as exc:
         raise VerificationError(exc.code, "Excel source audit sandbox failed") from exc
+    if on_audit_container is not None and result.container_id is not None:
+        on_audit_container(result)
     if result.error_code is not None or result.exit_code != 0:
         code = result.error_code or "EXEC_ERROR"
         if code == "EXEC_ERROR":
@@ -1428,6 +1431,7 @@ def verify_and_publish_python(
     executor: SandboxExecutor | None = None,
     image_id: str | None = None,
     deadline_monotonic: float | None = None,
+    on_audit_container: Callable[[RunResult], None] | None = None,
 ) -> VerifiedBundle:
     run_id = run_outcome.run_id
     try:
@@ -1525,6 +1529,7 @@ def verify_and_publish_python(
             )
             return _run_xlsx_audit(
                 executor, image_id, record, raw, run["session_id"], deadline_monotonic, request, target_count,
+                on_audit_container,
             )
 
         _audit_python_invariants(

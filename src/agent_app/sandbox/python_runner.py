@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
-from typing import cast
+from typing import Unpack, cast
 
 from pydantic import ValidationError
 
@@ -20,7 +20,7 @@ from agent_app.storage.intake import DatasetRecord, IntakeError, load_authorized
 
 from .collector import CollectedOutput
 from .dsl_runner import DslRunnerError, _verify_snapshot_profile
-from .executor import RunResult, SandboxExecutor, SandboxInfraError
+from .executor import ContainerTelemetry, RunResult, SandboxExecutor, SandboxInfraError, SandboxRunnerError
 from .policy import PolicyDenied
 from .python_check import CheckedCandidate, PythonShapeError, check_python_candidate
 
@@ -94,29 +94,28 @@ class PythonRunOutcome:
     code_sha256: str
     code_id: str
     dataset_identities: tuple[tuple[Dataset, int], ...]
-    container_id: str | None
-    exit_code: int
+    container_id: str | None = None
+    exit_code: int | None = None
+    oom: bool = False
+    timeout: bool = False
+    cleanup_confirmed: bool = False
+    log_truncated: bool = False
+    python_import_ms: float | None = None
 
 
-class PythonRunnerError(RuntimeError):
+class PythonRunnerError(SandboxRunnerError):
     def __init__(
         self,
         code: FailureCode,
         hint: str,
         *,
         container_triggered: bool = False,
-        exit_code: int | None = None,
-        oom: bool = False,
-        container_id: str | None = None,
+        **telemetry: Unpack[ContainerTelemetry],
     ) -> None:
-        self.hint, self.error_fingerprint = sanitize_and_fingerprint_error(code, "SANDBOX_RUN", hint)
-        super().__init__(self.hint)
+        sanitized, self.error_fingerprint = sanitize_and_fingerprint_error(code, "SANDBOX_RUN", hint)
+        super().__init__(code, sanitized, container_triggered=container_triggered, **telemetry)
         self.code = code
         self.retriable = code in RETRIABLE_PYTHON_CODES
-        self.container_triggered = container_triggered
-        self.exit_code = exit_code
-        self.oom = oom
-        self.container_id = container_id
 
 
 def _classify_result(result: RunResult) -> tuple[FailureCode, str]:
@@ -235,15 +234,17 @@ def run_python_candidate(
         raise PythonRunnerError("INFRA_ERROR", "Could not record Python sandbox execution") from exc
 
     container_triggered = result.container_triggered or result.container_id is not None
+    telemetry = result.telemetry()
+    telemetry["oom"] = result.oom or result.exit_code == 137
     if result.run_id != ctx.run_id:
         raise PythonRunnerError(
             "INFRA_ERROR", "Python sandbox returned a different run ID", container_triggered=container_triggered,
+            **telemetry,
         )
     if result.error_code is not None or result.exit_code != 0:
         code, raw_message = _classify_result(result)
         error = PythonRunnerError(
-            code, raw_message, container_triggered=container_triggered, exit_code=result.exit_code,
-            oom=result.oom or result.exit_code == 137, container_id=result.container_id,
+            code, raw_message, container_triggered=container_triggered, **telemetry,
         )
         if result.container_id is not None:
             try:
@@ -261,14 +262,13 @@ def run_python_candidate(
             except (sqlite3.Error, ValueError) as exc:
                 raise PythonRunnerError(
                     "INFRA_ERROR", "Could not record Python execution failure", container_triggered=True,
-                    exit_code=error.exit_code, oom=error.oom, container_id=error.container_id,
+                    **telemetry,
                 ) from exc
         raise error
 
     return PythonRunOutcome(
         run_id=result.run_id, attempt=attempt, image_digest=result.image_digest, outputs=result.outputs,
-        elapsed_ms=(monotonic() - started) * 1000, container_start_ms=result.container_start_ms,
-        exec_ms=result.exec_ms, collect_ms=result.collect_ms, cleanup_ms=result.cleanup_ms,
+        elapsed_ms=(monotonic() - started) * 1000,
         plan_sha256=current.plan_sha256, code_sha256=checked.code_sha256, code_id=checked.code_id,
-        dataset_identities=tuple(identities), container_id=result.container_id, exit_code=result.exit_code,
+        dataset_identities=tuple(identities), **telemetry,
     )

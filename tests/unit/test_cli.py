@@ -206,6 +206,31 @@ def test_eval_l1_default_benchmark_dir_is_repo_anchored(tmp_path, monkeypatch):
     assert evaluate.call_args.args[1] == expected
 
 
+@pytest.mark.parametrize(
+    "command, flags, repeats, evaluator, default_faults",
+    [
+        ("eval-m3-paired", [], 3, cli.run_m3_paired_benchmark, None),
+        ("eval-m3-paired", ["--inject-plan-retry", "L3-06", "--inject-plan-retry", "L4-04",
+                            "--repeats", "2"], 2, cli.run_m3_paired_benchmark, {"L3-06", "L4-04"}),
+        ("eval-route-b", [], 1, cli.run_route_b_paired_eval, None),
+    ],
+)
+def test_paired_eval_cli_parses_variant_options(command, flags, repeats, evaluator, default_faults, tmp_path, monkeypatch):
+    run_evaluation = Mock(return_value=0)
+    monkeypatch.setattr(cli, "_eval_paired", run_evaluation)
+    monkeypatch.setattr(sys, "argv", ["agent_app", command, "--output-dir", str(tmp_path), *flags])
+
+    assert cli.main() == 0
+    assert run_evaluation.call_args.args == (tmp_path,)
+    options = run_evaluation.call_args.kwargs
+    assert options["command"] == command
+    assert options["repeats"] == repeats
+    assert options["run_evaluation"] is evaluator
+    if command == "eval-m3-paired":
+        assert options["fault_task_ids"] == default_faults
+        assert options["benchmark_dir"] == cli.DEFAULT_BENCHMARK_DIR
+
+
 @pytest.mark.parametrize("extras", [(), ("corp_financials.csv",)])
 def test_run_cli_selects_m2_planner_and_ingests_each_dataset(
     extras, tmp_path, monkeypatch, sandbox_cli, capsys,

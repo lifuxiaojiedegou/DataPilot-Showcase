@@ -19,7 +19,7 @@ from agent_app.storage.db import RunStore
 from agent_app.storage.intake import IntakeError, load_authorized_dataset_bytes
 
 from .collector import CollectedOutput
-from .executor import SandboxExecutor, SandboxInfraError
+from .executor import SandboxExecutor, SandboxInfraError, SandboxRunnerError
 
 
 @dataclass(frozen=True)
@@ -34,14 +34,17 @@ class DslRunOutcome:
     cleanup_ms: float
     plan_sha256: str
     dataset_identities: tuple[tuple[Dataset, int], ...]
+    container_id: str | None = None
+    exit_code: int | None = None
+    oom: bool = False
+    timeout: bool = False
+    cleanup_confirmed: bool = False
+    log_truncated: bool = False
+    python_import_ms: float | None = None
 
 
-class DslRunnerError(RuntimeError):
-    def __init__(self, code: str, hint: str, *, container_triggered: bool = False) -> None:
-        super().__init__(hint)
-        self.code = code
-        self.hint = hint
-        self.container_triggered = container_triggered
+class DslRunnerError(SandboxRunnerError):
+    pass
 
 
 def _verify_snapshot_profile(
@@ -174,11 +177,11 @@ def run_dsl_plan(
                 except (sqlite3.Error, ValueError) as exc:
                     raise DslRunnerError(
                         "INFRA_ERROR", "Could not record DSL execution failure", container_triggered=True,
+                        **result.telemetry(),
                     ) from exc
-        raise DslRunnerError(code, hint, container_triggered=True)
+        raise DslRunnerError(code, hint, container_triggered=True, **result.telemetry())
 
     return DslRunOutcome(
         result.run_id, result.image_digest, result.outputs, (monotonic() - started) * 1000,
-        result.container_start_ms, result.exec_ms, result.collect_ms, result.cleanup_ms,
-        plan_sha256=plan_sha256, dataset_identities=tuple(identities),
+        plan_sha256=plan_sha256, dataset_identities=tuple(identities), **result.telemetry(),
     )

@@ -1,6 +1,8 @@
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 import sqlite3
 
@@ -59,6 +61,29 @@ CREATE TABLE IF NOT EXISTS artifacts (
     created_at_utc TEXT NOT NULL,
     PRIMARY KEY (run_id, name)
 );
+
+CREATE TABLE IF NOT EXISTS model_usage (
+    usage_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    utc_day TEXT NOT NULL,
+    stage TEXT NOT NULL CHECK (stage IN ('PLAN', 'CODEGEN', 'SELF_HEAL')),
+    attempt INTEGER NOT NULL CHECK (attempt > 0),
+    transport_retry INTEGER NOT NULL CHECK (transport_retry IN (0, 1)),
+    provider TEXT NOT NULL,
+    model_alias TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    schema_version TEXT NOT NULL,
+    pricing_version TEXT NOT NULL,
+    usage_source TEXT NOT NULL CHECK (usage_source IN ('provider', 'estimated', 'offline_fixture')),
+    input_tokens INTEGER NOT NULL CHECK (input_tokens >= 0),
+    output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
+    cost_usd TEXT NOT NULL,
+    billed INTEGER NOT NULL CHECK (billed IN (0, 1)),
+    status TEXT NOT NULL CHECK (status IN ('succeeded', 'failed', 'uncertain')),
+    created_at_utc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_model_usage_utc_day ON model_usage (utc_day);
+CREATE INDEX IF NOT EXISTS idx_model_usage_run_id ON model_usage (run_id);
 """
 
 _DATASET_METADATA = {
@@ -394,6 +419,61 @@ class RunStore:
             return connection.execute(
                 "SELECT * FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
+
+    def record_model_usage(
+        self, *, run_id: str, utc_day: str, stage: str, attempt: int,
+        transport_retry: bool, provider: str, model_alias: str, prompt_version: str,
+        schema_version: str, pricing_version: str, usage_source: str, input_tokens: int,
+        output_tokens: int, cost_usd: Decimal, billed: bool, status: str,
+        created_at_utc: str | None = None,
+    ) -> int:
+        if not cost_usd.is_finite() or cost_usd < 0:
+            raise ValueError("Model usage cost must be finite and non-negative")
+        cost = format(cost_usd, "f") if cost_usd else "0"
+        if "." in cost:
+            cost = cost.rstrip("0").rstrip(".")
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                INSERT INTO model_usage (
+                    run_id, utc_day, stage, attempt, transport_retry, provider, model_alias,
+                    prompt_version, schema_version, pricing_version, usage_source, input_tokens,
+                    output_tokens, cost_usd, billed, status, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                RETURNING usage_id
+                """,
+                (
+                    run_id, utc_day, stage, attempt, transport_retry, provider, model_alias,
+                    prompt_version, schema_version, pricing_version, usage_source, input_tokens,
+                    output_tokens, cost, billed, status, created_at_utc or _utc_now(),
+                ),
+            ).fetchone()
+            return row["usage_id"]
+
+    def get_daily_model_usage(self, utc_day: str, *, billed_only: bool = True) -> tuple[int, Decimal]:
+        query = "SELECT cost_usd FROM model_usage WHERE utc_day = ?"
+        if billed_only:
+            query += " AND billed = 1"
+        with self._connect() as connection:
+            rows = connection.execute(query, (utc_day,)).fetchall()
+        return len(rows), sum((Decimal(row["cost_usd"]) for row in rows), Decimal(0))
+
+    def get_run_model_usage(self, run_id: str) -> dict[str, object]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM model_usage WHERE run_id = ? ORDER BY usage_id", (run_id,),
+            ).fetchall()
+        return {
+            "call_count": len(rows),
+            "input_tokens": sum(row["input_tokens"] for row in rows),
+            "output_tokens": sum(row["output_tokens"] for row in rows),
+            "cost_usd": sum((Decimal(row["cost_usd"]) for row in rows), Decimal(0)),
+            "transport_retries": sum(row["transport_retry"] for row in rows),
+            "heal_round_calls": dict(Counter(row["attempt"] for row in rows if row["stage"] == "SELF_HEAL")),
+            "billed_calls": sum(row["billed"] for row in rows),
+            "usage_sources": sorted({row["usage_source"] for row in rows}),
+            "rows": rows,
+        }
 
     def register_artifacts(
         self, run_id: str, artifacts: Iterable[tuple[str, str, int, Path]]

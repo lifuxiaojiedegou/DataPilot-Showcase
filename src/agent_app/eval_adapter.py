@@ -2,15 +2,27 @@
 
 import json
 import math
+import os
+import platform
 import re
-from collections.abc import Sequence
+import subprocess
+import sys
+from collections import Counter
+from collections.abc import Iterator, Sequence
+from dataclasses import asdict, fields
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
+from docker import DockerClient
+from docker.errors import DockerException
+
+from agent_app import config
+from agent_app.budget import BudgetConfig
 from agent_app.graph.m1_graph import GraphRunOutcome, run_m1_graph
+from agent_app.graph.trace import audit_failure_category
 from agent_app.planner.base import PlannerProvider
 from agent_app.planner.fixtures import L1FixturePlanner, M2FixturePlanner, M3FixturePlanner
 from agent_app.sandbox.executor import SandboxExecutor
@@ -26,6 +38,8 @@ L3_TASK_IDS = tuple(f"L3-{index:02d}" for index in range(1, 7))
 L4_TASK_IDS = tuple(f"L4-{index:02d}" for index in range(1, 7))
 M2_TASK_IDS = L1_TASK_IDS + L2_TASK_IDS
 M3_TASK_IDS = L1_TASK_IDS + L2_TASK_IDS + L3_TASK_IDS + L4_TASK_IDS
+_DEFAULT_PLAN_RETRY_FAULTS = frozenset({"L3-06", "L4-04"})
+_PLAN_RETRY_VARIANTS = {"plan_retry_off": 0, "plan_retry_on": 2}
 _DATASET_NAMES = ("nav_daily.csv", "retail_orders.csv", "corp_financials.csv")
 _DECIMAL = re.compile(r"-?(0|[1-9][0-9]*)([.][0-9]+)?")
 _PROSE_NUMBER = re.compile(
@@ -281,9 +295,9 @@ def build_run_entry(outcome: GraphRunOutcome, *, task_id: str, repeat: int, subm
         "heal_count": outcome.heal_count,
         "elapsed_ms": outcome.elapsed_ms,
         "container_triggered": outcome.container_triggered,
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cost_usd": 0.0,
+        "input_tokens": outcome.input_tokens,
+        "output_tokens": outcome.output_tokens,
+        "cost_usd": outcome.cost_usd,
         "attempts": [{"result": None, "evidence": None} for _ in range(outcome.heal_count)] + [attempt],
     }
 
@@ -357,12 +371,16 @@ def run_m3_benchmark(
     published_root: Path,
     logs_root: Path,
     fault_task_ids: set[str] | None = None,
+    repeats: int = 1,
+    max_plan_retries: int = 2,
+    budget_config: BudgetConfig | None = None,
 ) -> tuple[Path, dict[str, GraphRunOutcome]]:
     return run_benchmark_suite(
         M3_TASK_IDS, M3FixturePlanner(fault_task_ids=fault_task_ids),
         executor=executor, store=store, image_id=image_id,
         benchmark_dir=benchmark_dir, output_dir=output_dir, inputs_root=inputs_root,
         published_root=published_root, logs_root=logs_root,
+        repeats=repeats, max_plan_retries=max_plan_retries, budget_config=budget_config,
     )
 
 
@@ -378,14 +396,50 @@ def run_benchmark_suite(
     inputs_root: Path,
     published_root: Path,
     logs_root: Path,
+    repeats: int = 1,
+    max_plan_retries: int = 2,
+    budget_config: BudgetConfig | None = None,
 ) -> tuple[Path, dict[str, GraphRunOutcome]]:
+    """Write all repetitions and return the last round's outcomes keyed by task ID."""
+    _validate_repeats(repeats)
     tasks, metadata = _benchmark_inputs(benchmark_dir)
+    outcomes = {}
+    runs = []
+    for repeat in range(1, repeats + 1):
+        for task_id, outcome in _benchmark_round(
+            task_ids, tasks, metadata, planner, executor=executor, store=store, image_id=image_id,
+            benchmark_dir=benchmark_dir, inputs_root=inputs_root, published_root=published_root,
+            logs_root=logs_root, max_plan_retries=max_plan_retries, budget_config=budget_config,
+        ):
+            outcomes[task_id] = outcome
+            runs.append(build_run_entry(outcome, task_id=task_id, repeat=repeat, submission_dir=output_dir))
+
+    submission_path = output_dir / "submission.json"
+    _write_json(submission_path, {**metadata, "runs": runs})
+    return submission_path, outcomes
+
+
+def _benchmark_round(
+    task_ids: Sequence[str],
+    tasks: dict,
+    metadata: dict,
+    planner: PlannerProvider,
+    *,
+    executor: SandboxExecutor,
+    store: RunStore,
+    image_id: str,
+    benchmark_dir: Path,
+    inputs_root: Path,
+    published_root: Path,
+    logs_root: Path,
+    max_plan_retries: int,
+    budget_config: BudgetConfig | None,
+    max_heals: int = 2,
+) -> Iterator[tuple[str, GraphRunOutcome]]:
     suite_tasks = {
         task["id"]: task for task in tasks["tasks"]
         if task["id"] in task_ids and task["level"] == task["id"].partition("-")[0]
     }
-    outcomes = {}
-    runs = []
     for task_id in task_ids:
         task = suite_tasks[task_id]
         session_id = f"{task_id.lower()}_{uuid4().hex}"
@@ -400,20 +454,294 @@ def run_benchmark_suite(
             if record.sha256 != expected_hash:
                 raise ValueError("Benchmark dataset changed during evaluation")
             records.append(record)
-        outcome = run_m1_graph(
+        yield task_id, run_m1_graph(
             executor=executor, store=store, image_id=image_id, planner=planner,
             session_id=session_id, question=task["question"], dataset_records=records,
             published_root=published_root, logs_root=logs_root, inputs_root=inputs_root,
-            started_monotonic=started,
+            started_monotonic=started, max_plan_retries=max_plan_retries, budget_config=budget_config,
+            max_heals=max_heals,
         )
-        outcomes[task_id] = outcome
-        runs.append(build_run_entry(outcome, task_id=task_id, repeat=1, submission_dir=output_dir))
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    submission_path = output_dir / "submission.json"
-    submission = {**metadata, "runs": runs}
-    submission_path.write_text(
-        json.dumps(submission, ensure_ascii=False, allow_nan=False, indent=2) + "\n",
+
+def _validate_repeats(repeats: int) -> None:
+    if type(repeats) is not int or repeats < 1:
+        raise ValueError("repeats must be a positive integer")
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2) + "\n",
         encoding="utf-8", newline="\n",
     )
-    return submission_path, outcomes
+
+
+def _paired_rounds(variants: Sequence[str], repeats: int) -> Iterator[tuple[int, str]]:
+    for repeat in range(1, repeats + 1):
+        order = variants if repeat % 2 == 1 else reversed(variants)
+        for variant in order:
+            yield repeat, variant
+
+
+def _rate(count: int, total: int) -> float | None:
+    return count / total if total else None
+
+
+def _latency_summary(runs: Sequence[dict]) -> dict:
+    def group(subset: Sequence[dict]) -> dict:
+        values = sorted(run["elapsed_ms"] for run in subset)
+        n = len(values)
+        return {
+            "n": n, "p95_ms": values[math.ceil(0.95 * n) - 1] if n else None,
+            "mean_ms": _rate(sum(values), n),
+        }
+
+    return {
+        "all": group(runs),
+        "container_triggered": group([run for run in runs if run["container_triggered"]]),
+        "no_container": group([run for run in runs if not run["container_triggered"]]),
+    }
+
+
+def _usage_summary(runs: Sequence[dict]) -> dict:
+    n = len(runs)
+    sources = sorted({run["usage_source"] for run in runs if run["usage_source"] is not None})
+    result = {"usage_source": sources[0] if len(sources) == 1 else "mixed" if sources else None}
+    for name in ("input_tokens", "output_tokens", "cost_usd"):
+        values = [Decimal(str(run[name])) for run in runs if run[name] is not None]
+        result[f"known_{name}_runs"] = len(values)
+        result[f"mean_{name}"] = float(sum(values) / n) if n and len(values) == n else None
+    return result
+
+
+def _paired_mean_delta(before: Sequence[dict], after: Sequence[dict], field: str) -> float | None:
+    previous = {(run["task_id"], run["repeat"]): run[field] for run in before}
+    current = {(run["task_id"], run["repeat"]): run[field] for run in after}
+    if not previous or previous.keys() != current.keys():
+        return None
+    if None in previous.values() or None in current.values():
+        return None
+    differences = (Decimal(str(value)) - Decimal(str(previous[key])) for key, value in current.items())
+    return float(sum(differences) / len(current))
+
+
+def _usage_deltas(before: Sequence[dict], after: Sequence[dict]) -> dict:
+    return {
+        f"mean_{key}_delta": _paired_mean_delta(before, after, key)
+        for key in ("input_tokens", "output_tokens", "cost_usd")
+    }
+
+
+def _evaluation_run_details(outcome: GraphRunOutcome, store: RunStore) -> dict:
+    bundle = outcome.bundle
+    reason = outcome.failure.code if outcome.failure else None
+    if isinstance(outcome.answer, BoundaryAnswer):
+        reason = outcome.answer.outcome.reason_code
+    containers = []
+    if outcome.trace_path.is_file():
+        for line in outcome.trace_path.read_text(encoding="utf-8").splitlines():
+            event = json.loads(line)
+            if event["event"] == "exit" and event.get("container_id"):
+                containers.append({
+                    key: event.get(key) for key in (
+                        "state", "attempt", "container_id", "container_exit_code", "oom", "timeout", "cleanup_confirmed",
+                    )
+                })
+    return {
+        "trace_id": outcome.trace_id, "trace_path": str(outcome.trace_path),
+        "status": outcome.status, "reason_code": reason,
+        "audit_failure_category": audit_failure_category(outcome.failure.code) if outcome.failure else None,
+        "verification_level": bundle.published.verification_level if bundle is not None else None,
+        "plan_retry_count": outcome.plan_retry_count,
+        "usage_source": outcome.usage_source, "model_call_count": outcome.model_call_count,
+        "containers": containers,
+        "model_usage": [dict(row) for row in store.get_run_model_usage(outcome.run_id)["rows"]],
+        "artifacts": [
+            {key: row[key] for key in ("name", "sha256", "size_bytes")}
+            for row in store.list_artifacts(outcome.run_id)
+        ],
+    }
+
+
+def _experiment_manifest(executor: SandboxExecutor, image_id: str, budget_config: BudgetConfig | None) -> dict:
+    budget = budget_config or BudgetConfig()
+    commit = None
+    try:
+        with subprocess.Popen(
+            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[2],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="ascii",
+        ) as git:
+            revision, _ = git.communicate()
+            if git.returncode == 0:
+                commit = revision.strip()
+    except OSError:
+        pass
+    docker_version = sandbox_python_version = None
+    client = getattr(executor, "client", None)
+    if isinstance(client, DockerClient):
+        try:
+            docker_version = client.version().get("Version")
+            image = client.images.get(image_id)
+            env = image.attrs.get("Config", {}).get("Env") or []
+            sandbox_python_version = next(
+                (value.partition("=")[2] for value in env if value.startswith("PYTHON_VERSION=")), None,
+            )
+        except (DockerException, OSError):
+            pass
+    return {
+        "experiment_id": f"eval_{uuid4().hex}",
+        "image_digest": image_id,
+        "python_version": platform.python_version(),
+        "machine": platform.platform(),
+        "processor": platform.processor() or None,
+        "logical_cpus": os.cpu_count(),
+        "docker_version": docker_version,
+        "sandbox_python_version": sandbox_python_version,
+        "sandbox_cpus": config.CPUS,
+        "sandbox_memory_bytes": config.MEMORY_BYTES,
+        "cache_policy": "shared_profile_cache",
+        "max_concurrent_runs": 1,
+        "global_timeout_ms": 180_000,
+        "adapter_version": "m3_step_4",
+        "code_commit": commit,
+        "prompt_version": "offline_v1",
+        "provider": "offline",
+        "model_alias": "fixture",
+        "temperature": None,
+        "sampling_seed_supported": False,
+        "budget": {
+            field.name: str(value) if isinstance(value := getattr(budget, field.name), Decimal) else value
+            for field in fields(budget) if field.name != "pricing"
+        },
+        "pricing": [
+            {"provider": provider, "model_alias": alias, "currency": "USD", "effective_date": None,
+             **{key: str(value) if isinstance(value, Decimal) else value for key, value in asdict(price).items()}}
+            for (provider, alias), price in sorted(budget.pricing.items())
+        ],
+    }
+
+
+def _m3_group(runs: Sequence[dict]) -> dict:
+    n = len(runs)
+    passes = sum(run["first_pass_attempt"] == 1 for run in runs)
+    finals = [run["attempts"][-1] for run in runs]
+    tasks_bad = sum(attempt["bad_numeric_claims"] > 0 for attempt in finals)
+    claims_bad = sum(attempt["bad_numeric_claims"] for attempt in finals)
+    claim_n = sum(attempt["numeric_claims"] for attempt in finals)
+    covered = sum(attempt["covered_numeric_claims"] for attempt in finals)
+    required = sum(attempt["required_numeric_claims"] for attempt in finals)
+    return {
+        "n": n,
+        "pass_at_1": {"passed": passes, "rate": _rate(passes, n)},
+        "pass_at_3": {"passed": passes, "rate": _rate(passes, n)},
+        "numeric_hallucination": {
+            "tasks": {"bad": tasks_bad, "total": n, "rate": _rate(tasks_bad, n)},
+            "claims": {"bad": claims_bad, "total": claim_n, "rate": _rate(claims_bad, claim_n)},
+            "coverage": {"covered": covered, "total": required, "rate": _rate(covered, required)},
+        },
+        "latency_ms": _latency_summary(runs),
+        "tokens_and_cost": _usage_summary(runs),
+        "verification_levels": {
+            level: sum(attempt["verification_level"] == level for attempt in finals)
+            for level in ("verified_dsl", "sandbox_audited")
+        },
+        "heal_count_is_zero": all(run["heal_count"] == 0 for run in runs),
+        "average_heals": _rate(sum(run["heal_count"] for run in runs), n),
+        "unresolved_failure_categories": dict(Counter(
+            run["audit_failure_category"] or "grading"
+            for run in runs if run["first_pass_attempt"] is None
+        )),
+    }
+
+
+def run_m3_paired_benchmark(
+    *,
+    executor: SandboxExecutor,
+    store: RunStore,
+    image_id: str,
+    benchmark_dir: Path,
+    output_dir: Path,
+    inputs_root: Path,
+    published_root: Path,
+    logs_root: Path,
+    repeats: int = 3,
+    fault_task_ids: set[str] | None = None,
+    budget_config: BudgetConfig | None = None,
+) -> tuple[Path, dict]:
+    """Run and officially grade paired rounds of the standard 24-task benchmark."""
+    _validate_repeats(repeats)
+    faults = set(_DEFAULT_PLAN_RETRY_FAULTS if fault_task_ids is None else fault_task_ids)
+    if faults.difference(M3_TASK_IDS):
+        raise ValueError("Unknown plan-retry fault task IDs")
+    tasks, metadata = _benchmark_inputs(benchmark_dir)
+    report_path = output_dir / "m3_paired_report.json"
+    n = len(M3_TASK_IDS) * repeats
+    report = {
+        "manifest": {
+            **_experiment_manifest(executor, image_id, budget_config), **metadata,
+            "answer_version": metadata["version"],
+            "variants": {
+                variant: {"max_plan_retries": cap, "max_heals": 0}
+                for variant, cap in _PLAN_RETRY_VARIANTS.items()
+            },
+            "fault_task_ids": sorted(faults),
+        },
+        "denominator": {"tasks": len(M3_TASK_IDS), "repeats": repeats, "n": n},
+        "status": "complete",
+        "variants": {},
+    }
+    entries = {variant: [] for variant in _PLAN_RETRY_VARIANTS}
+    details = {}
+    try:
+        for repeat, variant in _paired_rounds(tuple(_PLAN_RETRY_VARIANTS), repeats):
+            for task_id, outcome in _benchmark_round(
+                M3_TASK_IDS, tasks, metadata, M3FixturePlanner(fault_task_ids=faults),
+                executor=executor, store=store, image_id=image_id, benchmark_dir=benchmark_dir,
+                inputs_root=inputs_root, published_root=published_root, logs_root=logs_root,
+                max_plan_retries=_PLAN_RETRY_VARIANTS[variant], budget_config=budget_config, max_heals=0,
+            ):
+                entry = build_run_entry(outcome, task_id=task_id, repeat=repeat, submission_dir=output_dir / variant)
+                details[outcome.run_id] = _evaluation_run_details(outcome, store)
+                entries[variant].append(entry)
+
+        for variant, runs in entries.items():
+            submission_path = output_dir / variant / "submission.json"
+            official_path = output_dir / variant / "report.json"
+            _write_json(submission_path, {**metadata, "runs": runs})
+            subprocess.run(
+                [sys.executable, str(benchmark_dir / "evaluate.py"), str(submission_path),
+                 "--output", str(official_path)], check=True,
+            )
+            official = json.loads(official_path.read_text(encoding="utf-8"))
+            graded = [{**run, **details[run["run_id"]]} for run in official["runs"]]
+            report["variants"][variant] = {
+                **_m3_group(graded),
+                "by_level": {
+                    level: _m3_group([run for run in graded if run["level"] == level])
+                    for level in ("L1", "L2", "L3", "L4")
+                },
+                "formal_latency": official["summary"]["formal_latency"],
+                "submission_path": str(submission_path),
+                "official_report_path": str(official_path),
+                "runs": graded,
+            }
+    except (Exception, KeyboardInterrupt):
+        report["status"] = "incomplete"
+        report["progress"] = {
+            variant: {"tested": len(runs), "untested": n - len(runs)}
+            for variant, runs in entries.items()
+        }
+        for variant, runs in entries.items():
+            _write_json(output_dir / variant / "submission.json", {**metadata, "runs": runs})
+            if variant not in report["variants"]:
+                report["variants"][variant] = {"runs": [{**run, **details[run["run_id"]]} for run in runs]}
+        _write_json(report_path, report)
+        raise
+
+    before, after = (report["variants"][variant] for variant in _PLAN_RETRY_VARIANTS)
+    report["paired_deltas"] = {
+        "pass_at_1_pp_delta": (after["pass_at_1"]["passed"] - before["pass_at_1"]["passed"]) * 100 / n,
+        **_usage_deltas(before["runs"], after["runs"]),
+    }
+    _write_json(report_path, report)
+    return report_path, report

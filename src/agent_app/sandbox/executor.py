@@ -2,6 +2,7 @@
 
 import errno
 import json
+import math
 import ntpath
 import os
 import re
@@ -15,6 +16,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from queue import Empty, Queue
+from typing import TypedDict
 from uuid import uuid4
 
 from docker.errors import APIError, NotFound
@@ -93,6 +95,20 @@ def _is_wait_timeout(exc: BaseException) -> bool:
     return False
 
 
+class ContainerTelemetry(TypedDict, total=False):
+    container_id: str | None
+    exit_code: int | None
+    oom: bool
+    timeout: bool
+    cleanup_confirmed: bool
+    log_truncated: bool
+    python_import_ms: float | None
+    container_start_ms: float | None
+    exec_ms: float | None
+    collect_ms: float | None
+    cleanup_ms: float | None
+
+
 @dataclass
 class RunResult:
     run_id: str
@@ -111,6 +127,61 @@ class RunResult:
     cleanup_ms: float = 0.0
     oom: bool = False
     container_triggered: bool = False
+    timeout: bool = False
+    cleanup_confirmed: bool = False
+    log_truncated: bool = False
+    python_import_ms: float | None = None
+
+    def telemetry(self) -> ContainerTelemetry:
+        return {
+            "container_id": self.container_id,
+            "exit_code": self.exit_code,
+            "oom": self.oom,
+            "timeout": self.timeout,
+            "cleanup_confirmed": self.cleanup_confirmed,
+            "log_truncated": self.log_truncated,
+            "python_import_ms": self.python_import_ms,
+            "container_start_ms": self.container_start_ms,
+            "exec_ms": self.exec_ms,
+            "collect_ms": self.collect_ms,
+            "cleanup_ms": self.cleanup_ms,
+        }
+
+
+class SandboxRunnerError(RuntimeError):
+    def __init__(
+        self,
+        code: str,
+        hint: str,
+        *,
+        container_triggered: bool = False,
+        container_id: str | None = None,
+        exit_code: int | None = None,
+        oom: bool = False,
+        timeout: bool = False,
+        cleanup_confirmed: bool = False,
+        log_truncated: bool = False,
+        python_import_ms: float | None = None,
+        container_start_ms: float | None = None,
+        exec_ms: float | None = None,
+        collect_ms: float | None = None,
+        cleanup_ms: float | None = None,
+    ) -> None:
+        super().__init__(hint)
+        self.code = code
+        self.hint = hint
+        self.container_triggered = container_triggered
+        self.container_id = container_id
+        self.exit_code = exit_code
+        self.oom = oom
+        self.timeout = timeout
+        self.cleanup_confirmed = cleanup_confirmed
+        self.log_truncated = log_truncated
+        self.python_import_ms = python_import_ms
+        self.container_start_ms = container_start_ms
+        self.exec_ms = exec_ms
+        self.collect_ms = collect_ms
+        self.cleanup_ms = cleanup_ms
 
 
 class _LogReader:
@@ -118,6 +189,7 @@ class _LogReader:
         self._parts = [(bytearray(), bytearray()) for _ in range(2)]
         self._lock = threading.Lock()
         self.exceeded = threading.Event()
+        self.truncated = False
         self.done = threading.Event()
         self.error: Exception | None = None
         threading.Thread(target=self._read, args=(container,), daemon=True).start()
@@ -134,6 +206,8 @@ class _LogReader:
                         if not chunk:
                             continue
                         total += len(chunk)
+                        if len(head) + len(tail) + len(chunk) > 2 * half:
+                            self.truncated = True
                         split = min(half - len(head), len(chunk))
                         head.extend(chunk[:split])
                         if len(chunk) - split >= half:
@@ -142,6 +216,7 @@ class _LogReader:
                             tail.extend(chunk[split:])
                             del tail[:max(0, len(tail) - half)]
                 if total > config.LOG_TOTAL_MAX_BYTES:
+                    self.truncated = True
                     self.exceeded.set()
                     break
         except Exception as exc:
@@ -158,6 +233,19 @@ class _LogReader:
         with self._lock:
             stdout, stderr = (bytes(head + tail) for head, tail in self._parts)
         return stdout, stderr
+
+
+def _python_import_ms(stderr: bytes) -> float | None:
+    prefix = b"SANDBOX_METRIC:python_import_ms="
+    for line in reversed(stderr.splitlines()):
+        if line.startswith(prefix):
+            try:
+                value = float(line[len(prefix):])
+            except ValueError:
+                continue
+            if math.isfinite(value) and value >= 0:
+                return value
+    return None
 
 
 class SandboxExecutor:
@@ -501,16 +589,21 @@ class SandboxExecutor:
                 except Exception as exc:
                     safe_to_collect = False
                     result.error_code, result.error_hint = "INFRA_ERROR", f"Container cleanup failed: {exc}"
+                else:
+                    result.cleanup_confirmed = True
                 finally:
                     result.cleanup_ms = _elapsed_ms(cleanup_start)
             if reader is not None:
                 result.stdout, result.stderr = reader.snapshot()
+                result.log_truncated = reader.truncated
+                result.python_import_ms = _python_import_ms(result.stderr)
             if not safe_to_collect:
                 self.admission_open = False
             else:
                 self._collect_and_finish(
                     result, recorded, finalize_on_success=finalize_on_success, python_run=mode == "python_run",
                 )
+            result.timeout = result.error_code == "TIMEOUT"
         return result
 
     def _wait(self, container, out_dir, reader, deadline, cancel) -> None:

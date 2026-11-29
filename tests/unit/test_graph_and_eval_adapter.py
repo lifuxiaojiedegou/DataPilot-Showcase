@@ -35,8 +35,12 @@ BENCHMARK = Path(__file__).resolve().parents[2] / "benchmark"
 IMAGE_ID = "sha256:" + "b" * 64
 TRACE_KEYS = {
     "trace_id", "run_id", "event_seq", "state", "event", "status", "attempt", "plan_retry_count",
-    "heal_count", "reason_code", "route", "verification_level", "started_at_utc", "duration_ms",
-    "container_triggered", "image_digest",
+    "heal_count", "reason_code", "error_fingerprint", "route", "verification_level", "started_at_utc",
+    "duration_ms", "model_ms", "container_start_ms", "python_import_ms", "exec_ms", "collect_ms",
+    "verify_ms", "cleanup_ms", "provider", "model_alias", "prompt_version", "schema_version",
+    "input_tokens", "output_tokens", "usage_source", "model_call_count", "cost_usd", "pricing_version",
+    "container_id", "container_triggered", "image_digest", "policy_version", "container_exit_code",
+    "oom", "timeout", "cleanup_confirmed", "log_truncated", "artifacts", "audit_failure_category",
 }
 
 
@@ -74,7 +78,11 @@ def local_runner(tmp_path, monkeypatch):
             (input_dir / name).write_bytes(data)
         store.create_run(run_id, session_id=session_id)
         dsl_engine.execute_dsl_job(ticket, input_dir, out_dir)
-        return RunResult(run_id, IMAGE_ID, exit_code=0, outputs=collect_outputs(out_dir, workspace))
+        return RunResult(
+            run_id, IMAGE_ID, container_id="container_dsl", exit_code=0,
+            outputs=collect_outputs(out_dir, workspace), cleanup_confirmed=True, python_import_ms=6.5,
+            container_start_ms=2.0, exec_ms=3.0, collect_ms=4.0, cleanup_ms=5.0,
+        )
 
     profile_mock = Mock(side_effect=profile)
     dsl_mock = Mock(wraps=m1_graph.run_dsl_plan)

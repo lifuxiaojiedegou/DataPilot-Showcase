@@ -332,6 +332,8 @@ def test_run_timeout_keeps_reason_only_if_removal_confirmed(
     container.remove.assert_called_once_with(force=True)
     client.containers.get.assert_called_once_with(container.id)
     run = store.get_run(result.run_id)
+    assert result.timeout is removable
+    assert result.cleanup_confirmed is removable
     if removable:
         assert result.error_code == run["error_code"] == "TIMEOUT"
         assert run["status"] == "FAILED"
@@ -465,7 +467,39 @@ def test_log_reader_keeps_head_and_tail_and_signals_combined_limit():
     reader = executor_module._LogReader(container)
     assert reader.done.wait(1)
     assert reader.exceeded.is_set()
+    assert reader.truncated
     assert reader.snapshot() == (b"A" * half + b"B" * half, b"err")
+
+
+def test_completed_run_retains_import_metric_after_stderr_truncation(
+    safe_staging, make_executor, monkeypatch,
+):
+    client, add = fake_docker()
+    sandbox = make_executor(client, safe_staging)
+    sandbox.startup_cleanup(run_preflight=False)
+    container = add("metric", labeled=False)
+    container.attrs["State"] = {"Running": False, "ExitCode": 0, "OOMKilled": False}
+    container.attach.return_value = (
+        frame for frame in (
+            (None, b"x" * config.LOG_STREAM_HEAD_TAIL_BYTES),
+            (None, b"\nSANDBOX_METRIC:python_import_ms=2.375\n"),
+        )
+    )
+    client.containers.create.return_value = container
+    monkeypatch.setattr(executor_module, "verify_container_config", Mock())
+    monkeypatch.setattr(executor_module, "collect_outputs", Mock(return_value={}))
+
+    result = sandbox.run_container({"mode": "profile"}, image_id="sha256:image")
+
+    assert result.error_code is None
+    assert result.python_import_ms == 2.375
+    assert result.log_truncated and result.cleanup_confirmed
+    assert not result.timeout
+
+
+@pytest.mark.parametrize("invalid", [b"nan", b"inf", b"-0.5", b"invalid"])
+def test_import_metric_ignores_invalid_duration(invalid):
+    assert executor_module._python_import_ms(b"SANDBOX_METRIC:python_import_ms=" + invalid) is None
 
 
 def test_wait_timeout_recognizes_windows_npipe_read_timeout():

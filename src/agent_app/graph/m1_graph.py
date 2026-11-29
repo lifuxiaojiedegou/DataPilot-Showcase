@@ -3,20 +3,25 @@
 import re
 import shutil
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
-from typing import Literal, TypedDict, get_args
+from typing import Literal, TypeVar, TypedDict, get_args
 from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
 from agent_app import config
+from agent_app.budget import (
+    BudgetConfig, BudgetExhaustedError, BudgetGuard, DeliveryUncertainError, TransportRetryableError,
+    consume_model_usage, estimate_tokens_upper_bound, get_model_metadata,
+)
 from agent_app.dsl.validator import (
     PlanErrorCode, PlanValidationError, ValidatedPlan, ValidatedPythonIntent,
     validate_decision, validate_plan, validate_python_intent,
@@ -39,7 +44,9 @@ from agent_app.storage.intake import DatasetRecord, IntakeError
 from agent_app.synthesize.templates import synthesize_answer
 from agent_app.verify.verifier import VerificationError, VerifiedBundle, verify_and_publish, verify_and_publish_python
 
-from .trace import EventName, EventStatus, RouteName, StateName, TraceWriter
+from .trace import EventName, EventStatus, RouteName, StateName, TraceWriter, audit_failure_category, finite_cost
+
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True)
@@ -58,6 +65,11 @@ class GraphRunOutcome:
     failure: Failure | None
     python_run_count: int = 0
     attempts: tuple[dict[str, object], ...] = ()
+    input_tokens: int | None = 0
+    output_tokens: int | None = 0
+    cost_usd: float | None = 0.0
+    model_call_count: int = 0
+    usage_source: str | None = "offline_fixture"
 
 
 class _State(TypedDict, total=False):
@@ -118,6 +130,8 @@ def run_m1_graph(
     codegen: CodegenProvider | None = None,
     authorized_python_approvals: frozenset[str] = frozenset(),
     max_heals: int = 2,
+    budget_config: BudgetConfig | None = None,
+    budget_clock: Callable[[], datetime] | None = None,
 ) -> GraphRunOutcome:
     started = monotonic() if started_monotonic is None else started_monotonic
     started_utc = datetime.now(timezone.utc).isoformat()
@@ -128,11 +142,93 @@ def run_m1_graph(
     if run_id is None:
         run_id = f"run_{uuid4().hex}"
     trace = TraceWriter(logs_root, trace_id=f"trace_{uuid4().hex}", run_id=run_id)
+    guard = BudgetGuard(store, run_id=run_id, config=budget_config, clock=budget_clock)
     records = tuple(dataset_records)
     published_bundle: VerifiedBundle | None = None
     decision_recorded = False
     python_route = False
     python_outcome: PythonRunOutcome | None = None
+    stage_model_calls: list[dict] = []
+    stage_model_ms: float | None = None
+    total_model_ms: float | None = None
+    stage_verify_ms: float | None = None
+    total_verify_ms: float | None = None
+    stage_container: dict[str, object] = {}
+    latest_container: dict[str, object] = {}
+
+    def capture_container(result: object) -> None:
+        nonlocal stage_container, latest_container
+        stage_container = {
+            key: getattr(result, key, None) for key in (
+                "container_id", "oom", "timeout", "cleanup_confirmed", "log_truncated",
+                "python_import_ms", "container_start_ms", "exec_ms", "collect_ms", "cleanup_ms",
+            )
+        }
+        stage_container["container_exit_code"] = getattr(result, "exit_code", None)
+        latest_container = stage_container
+
+    def call_model(
+        provider: PlannerProvider | CodegenProvider,
+        request: PlanIn | CodegenIn | HealIn,
+        send: Callable[[], _T],
+        *,
+        stage: Literal["PLAN", "CODEGEN", "SELF_HEAL"],
+        state: _State,
+        route: Literal["python"] | None,
+        attempt: int,
+        feedback: str | None = None,
+    ) -> _T:
+        nonlocal stage_model_ms, total_model_ms
+        metadata = get_model_metadata(provider, stage)
+        estimate = max(
+            estimate_tokens_upper_bound(request.model_dump_json() + (feedback or "")),
+            metadata.input_tokens or 0,
+        )
+        for is_retry in (False, True):
+            price = guard.check_before_request(
+                stage=stage, route=route, provider=metadata.provider, model_alias=metadata.model_alias,
+                estimated_input_tokens=estimate, max_output_tokens=metadata.max_output_tokens,
+                attempt=attempt, is_transport_retry=is_retry,
+            )
+            if remaining_ms() == 0:
+                raise BudgetExhaustedError("Remaining execution time budget is exhausted")
+            if is_retry:
+                write_event(
+                    state, stage, "retry", "retrying", datetime.now(timezone.utc).isoformat(), None,
+                    retry_failure=_failure(stage, "PROVIDER_ERROR", "Confirmed undelivered transport attempt"),
+                )
+            model_started = monotonic()
+            call_status: Literal["succeeded", "failed", "uncertain"] = "succeeded"
+            undelivered = False
+            try:
+                response = send()
+            except TransportRetryableError:
+                call_status = "failed"
+                undelivered = True
+                if is_retry or stage == "SELF_HEAL":
+                    raise
+            except DeliveryUncertainError:
+                call_status = "uncertain"
+                raise
+            except BaseException:
+                call_status = "failed"
+                raise
+            finally:
+                elapsed = (monotonic() - model_started) * 1000
+                stage_model_ms = (stage_model_ms or 0.0) + elapsed
+                total_model_ms = (total_model_ms or 0.0) + elapsed
+                call_metadata = metadata
+                with suppress(Exception):
+                    call_metadata = consume_model_usage(provider, metadata)
+                usage = guard.record_call(
+                    stage=stage, metadata=call_metadata, price=price,
+                    estimated_input_tokens=estimate, attempt=attempt, is_transport_retry=is_retry,
+                    status=call_status, undelivered=undelivered,
+                )
+                stage_model_calls.append(asdict(usage))
+            if not undelivered:
+                return response
+        raise AssertionError("Model transport retry loop exited without a result")
 
     def remaining_ms() -> int:
         return max(0, int(global_timeout_ms - (monotonic() - started) * 1000))
@@ -173,6 +269,8 @@ def run_m1_graph(
                     timeout=min(config.TIMEOUT_PROFILE_SEC, budget / 1000),
                 )
                 profiles[record.dataset_id] = result.profile
+                if result.container_triggered:
+                    capture_container(result)
                 updates["container_triggered"] = updates.get("container_triggered", False) or result.container_triggered
             budget = remaining_ms()
             if budget == 0:
@@ -185,6 +283,7 @@ def run_m1_graph(
             )
         except (IntakeError, ProfileExecutionError) as exc:
             if isinstance(exc, ProfileExecutionError) and exc.container_triggered:
+                capture_container(exc)
                 updates["container_triggered"] = True
             updates["failure"] = (
                 _budget_failure("PROFILE") if exc.code != "INFRA_ERROR" and remaining_ms() == 0
@@ -214,9 +313,15 @@ def run_m1_graph(
             updates["plan_retry_count"] = count
             write_event({**state, **updates}, "PLAN", "retry", "retrying", datetime.now(timezone.utc).isoformat(), None)
         try:
-            proposal = planner.propose_plan(
-                plan_in.model_copy(deep=True), retry_feedback=state.get("retry_feedback"), retry_index=count,
+            proposal = call_model(
+                planner, plan_in, lambda: planner.propose_plan(
+                    plan_in.model_copy(deep=True), retry_feedback=state.get("retry_feedback"), retry_index=count,
+                ),
+                stage="PLAN", state={**state, **updates}, route=None, attempt=count + 1,
+                feedback=state.get("retry_feedback"),
             )
+        except BudgetExhaustedError as exc:
+            return {**updates, "failure": _failure("PLAN", exc.code, exc.hint)}
         except PlanValidationError as exc:
             code = exc.code
         except ValidationError:
@@ -316,10 +421,12 @@ def run_m1_graph(
                 allow_explicit_zero_risk_free=allow_explicit_zero_risk_free,
                 deadline_monotonic=started + global_timeout_ms / 1000,
             )
+            capture_container(updates["dsl_outcome"])
         except DslRunnerError as exc:
             updates["failure"] = _failure("DSL_RUN", exc.code, "DSL execution failed")
             if not exc.container_triggered:
                 return updates
+            capture_container(exc)
         updates.update(dsl_run_count=state["dsl_run_count"] + 1, container_triggered=True)
         return updates
 
@@ -355,7 +462,10 @@ def run_m1_graph(
         stage = "SELF_HEAL" if healing else "CODEGEN"
         budget = remaining_ms()
         if budget == 0:
-            return {"failure": _budget_failure(stage), "pending_heal": None}
+            failure = _budget_failure(stage)
+            if healing:
+                return {"failure": failure, "pending_heal": None}
+            return python_failure(state, stage, failure, retriable=False)
         if codegen is None:
             return python_failure(state, stage, make_failure("INFRA_ERROR", stage, "Codegen provider is unavailable"))
         updates: _State = {"candidate": None, "checked_candidate": None, "pending_heal": None}
@@ -380,10 +490,18 @@ def run_m1_graph(
             request = CodegenIn(ctx=python_context(state, budget), plan=intent, sdk_version="sandbox_py_v1")
         current = {**state, **updates}
         try:
-            if isinstance(request, HealIn):
-                proposal = codegen.heal_code(request)
-            else:
-                proposal = codegen.generate_code(request)
+            def send() -> Candidate:
+                if isinstance(request, HealIn):
+                    return codegen.heal_code(request.model_copy(deep=True))
+                return codegen.generate_code(request.model_copy(deep=True))
+
+            proposal = call_model(
+                codegen, request, send, stage=stage, state=current, route="python",
+                attempt=current["heal_count"] if healing else 1,
+            )
+        except BudgetExhaustedError as exc:
+            failure = make_failure(exc.code, stage, exc.hint)
+            return {**updates, **python_failure(current, stage, failure, retriable=False)}
         except ValidationError:
             failure = make_failure("SCHEMA_INVALID", "CODEGEN", "Provider candidate failed schema validation")
         except Exception:
@@ -424,12 +542,14 @@ def run_m1_graph(
             )
         except PythonRunnerError as exc:
             if exc.container_triggered:
+                capture_container(exc)
                 updates.update(python_run_count=state["python_run_count"] + 1, container_triggered=True)
             failure = Failure(code=exc.code, hint=exc.hint, digest=exc.error_fingerprint)
             details = {"container_id": exc.container_id, "exit_code": exc.exit_code, "oom": exc.oom}
             return {**updates, **python_failure(
                 state, "SANDBOX_RUN", failure, run_details=details, retriable=exc.retriable,
             )}
+        capture_container(python_outcome)
         return {
             "python_outcome": python_outcome, "python_run_count": state["python_run_count"] + 1,
             "container_triggered": True,
@@ -464,7 +584,7 @@ def run_m1_graph(
         return updates
 
     def verify(state: _State) -> _State:
-        nonlocal published_bundle
+        nonlocal published_bundle, stage_verify_ms, total_verify_ms
         python = state["route"] == "python"
         outcome = state.get("python_outcome") if python else state["dsl_outcome"]
         assert outcome is not None
@@ -490,6 +610,7 @@ def run_m1_graph(
                 failure = _budget_failure("VERIFY")
                 raise VerificationError(failure.code, failure.hint)
 
+        verify_started = monotonic()
         try:
             if isinstance(outcome, PythonRunOutcome):
                 bundle = verify_and_publish_python(
@@ -497,6 +618,7 @@ def run_m1_graph(
                     inputs_root=inputs_root, published_root=published_root, store=store,
                     attempt_logs=state["attempts"], check_budget=check_budget,
                     executor=executor, image_id=image_id, deadline_monotonic=started + global_timeout_ms / 1000,
+                    on_audit_container=capture_container,
                 )
             else:
                 bundle = verify_and_publish(
@@ -514,6 +636,9 @@ def run_m1_graph(
             if exc.code == "BUDGET_EXHAUSTED":
                 return {"failure": _budget_failure("VERIFY")}
             return {"failure": _failure("VERIFY", exc.code, "DSL result verification failed")}
+        finally:
+            stage_verify_ms = (monotonic() - verify_started) * 1000
+            total_verify_ms = (total_verify_ms or 0.0) + stage_verify_ms
         if remaining_ms() == 0:
             failure = revoke_publication(bundle, "VERIFY", _budget_failure("VERIFY"))
             if isinstance(outcome, PythonRunOutcome):
@@ -546,20 +671,55 @@ def run_m1_graph(
     def write_event(
         state: _State, node: StateName, event: EventName, status: EventStatus,
         utc: str, duration: float | None,
+        run_usage: dict[str, object] | None = None,
+        *,
+        retry_failure: Failure | None = None,
     ) -> None:
         bundle = state.get("bundle")
-        failure = state.get("failure") or state.get("pending_heal")
+        failure = retry_failure or state.get("failure") or state.get("pending_heal")
         answer = state.get("answer")
-        outcome = state.get("python_outcome") or state.get("dsl_outcome")
-        triggered = state["container_triggered"]
-        digest = outcome.image_digest if outcome else image_id if triggered else None
+        container = latest_container if event == "terminal" else stage_container if event == "exit" else {}
+        triggered = state["container_triggered"] if event == "terminal" else bool(container)
+        digest = image_id if triggered else None
+        attempt_failed = failure.code if failure else state.get("retry_code") if status == "retrying" else None
         reason_code = (
-            failure.code if failure
-            else state.get("retry_code") if status == "retrying"
+            attempt_failed if attempt_failed
             else answer.outcome.reason_code if isinstance(answer, BoundaryAnswer)
             else None
         )
+        fingerprint = failure.digest if failure else (
+            _failure(node, attempt_failed, safe_plan_feedback(attempt_failed)).digest if attempt_failed else None
+        )
         route = state.get("route") or ("dsl" if "validated_plan" in state else None)
+        model: dict[str, object] = {}
+        if run_usage is not None:
+            calls = [dict(row) for row in run_usage["rows"]]
+            model.update(
+                model_ms=total_model_ms, model_call_count=run_usage["call_count"],
+                input_tokens=run_usage["input_tokens"], output_tokens=run_usage["output_tokens"],
+                cost_usd=run_usage["cost_usd"], usage_source=usage_source(run_usage["usage_sources"]),
+            )
+        elif event == "exit" and stage_model_calls:
+            calls = stage_model_calls
+            model.update(
+                model_ms=stage_model_ms, model_call_count=len(calls),
+                input_tokens=sum(call["input_tokens"] for call in calls),
+                output_tokens=sum(call["output_tokens"] for call in calls),
+                cost_usd=sum((call["cost_usd"] for call in calls), Decimal(0)),
+                usage_source=usage_source([call["usage_source"] for call in calls]),
+            )
+        else:
+            calls = []
+        if calls:
+            for key in ("provider", "model_alias", "prompt_version", "schema_version", "pricing_version"):
+                values = {call[key] for call in calls}
+                if len(values) == 1:
+                    model[key] = values.pop()
+        artifacts = None
+        if event == "terminal" or (event == "exit" and node == "VERIFY" and bundle is not None):
+            artifacts = [
+                {key: row[key] for key in ("name", "size_bytes", "sha256")} for row in store.list_artifacts(run_id)
+            ]
         trace.write(
             state=node, event=event, status=status, plan_retry_count=state["plan_retry_count"],
             reason_code=reason_code,
@@ -568,11 +728,25 @@ def run_m1_graph(
             started_at_utc=utc, duration_ms=duration, container_triggered=triggered,
             image_digest=digest if digest and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) else None,
             attempt=state["heal_count"] + 1, heal_count=state["heal_count"],
-            error_fingerprint=failure.digest if failure and route == "python" else None,
+            error_fingerprint=fingerprint,
+            verify_ms=total_verify_ms if event == "terminal" else stage_verify_ms if event == "exit" else None,
+            policy_version="m1" if triggered else None,
+            artifacts=artifacts, audit_failure_category=audit_failure_category(attempt_failed),
+            **model, **container,
         )
+
+    def usage_source(sources: Sequence[str]) -> str:
+        for source in ("estimated", "provider", "offline_fixture"):
+            if source in sources:
+                return source
+        return "offline_fixture"
 
     def traced(name: StateName, handler):
         def node(state: _State) -> _State:
+            nonlocal stage_model_ms, stage_verify_ms, stage_container
+            stage_model_calls.clear()
+            stage_model_ms = stage_verify_ms = None
+            stage_container = {}
             start = monotonic()
             utc = datetime.now(timezone.utc).isoformat()
             write_event(state, name, "enter", "running", utc, None)
@@ -655,7 +829,8 @@ def run_m1_graph(
         status = "failed" if result.get("failure") else "completed"
         if status == "failed":
             ensure_failed_run_recorded(result["failure"], attempt=result["heal_count"] + 1)
-        write_event(result, result["last_node"], "terminal", status, started_utc, elapsed)
+        usage = store.get_run_model_usage(run_id)
+        write_event(result, result["last_node"], "terminal", status, started_utc, elapsed, usage)
     except BaseException:
         with suppress(BaseException):
             failure = _failure("VERIFY", "INFRA_ERROR", "Graph execution aborted by infrastructure failure")
@@ -697,4 +872,7 @@ def run_m1_graph(
         container_triggered=result["container_triggered"], python_run_count=result["python_run_count"],
         elapsed_ms=elapsed, trace_path=trace.path, bundle=result.get("bundle"), answer=result.get("answer"),
         failure=result.get("failure"), attempts=result["attempts"],
+        input_tokens=usage["input_tokens"], output_tokens=usage["output_tokens"],
+        cost_usd=finite_cost(usage["cost_usd"]), model_call_count=usage["call_count"],
+        usage_source=usage_source(usage["usage_sources"]),
     )

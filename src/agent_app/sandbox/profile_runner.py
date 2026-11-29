@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from agent_app import config
 from agent_app.runtime_core.profile import PROFILE_VERSION
 from agent_app.runtime_core.tabular import XLSX_PARSER_PROFILES
-from agent_app.sandbox.executor import SandboxExecutor, SandboxInfraError
+from agent_app.sandbox.executor import SandboxExecutor, SandboxInfraError, SandboxRunnerError
 from agent_app.schemas import Column, ProfileOut
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import load_authorized_dataset_bytes
@@ -25,14 +25,21 @@ class ProfileRunResult:
     run_id: str | None
     container_triggered: bool
     elapsed_ms: float
+    container_id: str | None = None
+    exit_code: int | None = None
+    oom: bool = False
+    timeout: bool = False
+    cleanup_confirmed: bool = False
+    log_truncated: bool = False
+    python_import_ms: float | None = None
+    container_start_ms: float | None = None
+    exec_ms: float | None = None
+    collect_ms: float | None = None
+    cleanup_ms: float | None = None
 
 
-class ProfileExecutionError(RuntimeError):
-    def __init__(self, code: str, hint: str, *, container_triggered: bool = False) -> None:
-        super().__init__(hint)
-        self.code = code
-        self.hint = hint
-        self.container_triggered = container_triggered
+class ProfileExecutionError(SandboxRunnerError):
+    pass
 
 
 def run_profile_dataset(
@@ -91,10 +98,13 @@ def run_profile_dataset(
     except SandboxInfraError as exc:
         raise ProfileExecutionError(exc.code, str(exc)) from exc
 
+    container_triggered = result.container_triggered or result.container_id is not None
+    telemetry = result.telemetry()
+
     def record_failure(code: str, hint: str) -> ProfileExecutionError:
         if result.run_id:
             store.update_run_outcome(result.run_id, "FAILED", code, hint)
-        return ProfileExecutionError(code, hint, container_triggered=result.container_id is not None)
+        return ProfileExecutionError(code, hint, container_triggered=container_triggered, **telemetry)
 
     if result.error_code is not None or result.exit_code != 0:
         code = result.error_code or "INFRA_ERROR"
@@ -112,7 +122,7 @@ def run_profile_dataset(
         ):
             raise record_failure(code, hint or "PROFILE container failed")
         raise ProfileExecutionError(
-            code, hint or "PROFILE container failed", container_triggered=result.container_id is not None,
+            code, hint or "PROFILE container failed", container_triggered=container_triggered, **telemetry,
         )
 
     output = result.outputs.get("result.json")
@@ -125,7 +135,7 @@ def run_profile_dataset(
     if profile.dataset_id != record.dataset_id:
         raise record_failure("SCHEMA_INVALID", "PROFILE dataset ID does not match the snapshot")
     store.put_cached_profile(record.sha256, profile.model_dump_json(), **cache_key)
-    return ProfileRunResult(profile, False, result.run_id, True, (monotonic() - started) * 1000)
+    return ProfileRunResult(profile, False, result.run_id, True, (monotonic() - started) * 1000, **telemetry)
 
 
 _QUESTION_TOKEN = re.compile(r"[^\W_]+")

@@ -1,5 +1,9 @@
 """Fixed entrypoint and smoke probes for the Local MVP sandbox."""
 
+import time
+
+PROCESS_STARTED = time.monotonic()
+
 import builtins
 import csv
 import errno
@@ -9,11 +13,11 @@ import re
 import shutil
 import socket
 import sys
-import time
 import warnings
 from contextlib import closing
 from decimal import InvalidOperation
 from hashlib import sha256
+from importlib import import_module
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
@@ -36,6 +40,9 @@ from runtime_core.tabular import (
     source_key,
     source_value,
 )
+
+IMPORT_DONE = time.monotonic()
+MATPLOTLIB_IMPORT_SEC = 0.0
 
 
 IN_DIR = Path("/in")
@@ -192,11 +199,22 @@ SMOKE_ACTIONS = {
 }
 
 
-def prepare_matplotlib():
+def prepare_matplotlib(*, measure_imports=True):
+    global MATPLOTLIB_IMPORT_SEC
     if not MPL_CACHE.exists():
         shutil.copytree("/opt/mpl-cache", MPL_CACHE)
     os.environ["MPLCONFIGDIR"] = str(MPL_CACHE)
     os.environ["HOME"] = "/tmp"
+    if measure_imports:
+        started = time.monotonic()
+        for name in ("matplotlib.backends.backend_agg", "matplotlib.figure", "matplotlib.font_manager"):
+            import_module(name)
+        MATPLOTLIB_IMPORT_SEC += time.monotonic() - started
+
+
+def emit_import_metric():
+    import_ms = (IMPORT_DONE - PROCESS_STARTED + MATPLOTLIB_IMPORT_SEC) * 1000
+    print(f"SANDBOX_METRIC:python_import_ms={import_ms:.3f}", file=sys.stderr)
 
 
 def python_error(code, status, message):
@@ -365,13 +383,15 @@ def main():
             message = " ".join(str(exc).splitlines())[:512]
             print(f"PROFILE_ERROR:{code}:{message}", file=sys.stderr)
             raise SystemExit(status) from None
+        emit_import_metric()
         return
 
     if mode == "audit_source":
         audit_source(ticket)
     elif mode == "smoke":
-        prepare_matplotlib()
+        prepare_matplotlib(measure_imports=False)
         SMOKE_ACTIONS[ticket["action"]](ticket)
+        return
     elif mode == "dsl_run":
         csv.field_size_limit(64 * MIB)
         try:
@@ -398,6 +418,7 @@ def main():
         python_run(ticket)
     else:
         raise ValueError(f"Unknown ticket mode: {mode}")
+    emit_import_metric()
 
 
 if __name__ == "__main__":

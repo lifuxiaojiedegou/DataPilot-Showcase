@@ -14,7 +14,9 @@ from uuid import uuid4
 from agent_app import config
 from agent_app.eval_adapter import (
     L1_TASK_IDS, M2_TASK_IDS, M3_TASK_IDS, run_l1_benchmark, run_m2_benchmark, run_m3_benchmark,
+    run_m3_paired_benchmark,
 )
+from agent_app.eval_route_b import run_route_b_paired_eval
 from agent_app.graph.m1_graph import GraphRunOutcome, run_m1_graph
 from agent_app.planner.fixtures import L1FixturePlanner, M2FixturePlanner, M3FixturePlanner
 from agent_app.sandbox.executor import SandboxExecutor, SandboxInfraError
@@ -210,6 +212,78 @@ def eval_m3(output_dir: Path, benchmark_dir: Path, *, inject_plan_retry: str | N
     )
 
 
+def _no_hallucinations(variant: dict) -> bool:
+    numeric = variant["numeric_hallucination"]
+    return numeric["tasks"]["bad"] == 0 and numeric["claims"]["bad"] == 0
+
+
+def _m3_paired_gate(report: dict) -> bool:
+    off, on = (report["variants"][name] for name in ("plan_retry_off", "plan_retry_on"))
+    faults = set(report["manifest"]["fault_task_ids"])
+    n = report["denominator"]["n"]
+    return (
+        on["pass_at_1"]["passed"] == n
+        and off["pass_at_1"]["passed"] == n - len(faults) * report["denominator"]["repeats"]
+        and {run["task_id"] for run in off["runs"] if run["first_pass_attempt"] is None} == faults
+        and all(
+            variant["n"] == n and variant["heal_count_is_zero"] and not variant["verification_levels"]["sandbox_audited"]
+            and _no_hallucinations(variant) for variant in (off, on)
+        )
+    )
+
+
+def _route_b_paired_gate(report: dict) -> bool:
+    expected = {
+        "self_heal_off": {"RB-01": (1, 0, None), "RB-02": (None, 0, "SYNTAX_ERROR"),
+                          "RB-03": (None, 0, "COLUMN_MISMATCH"), "RB-04": (None, 0, "COLUMN_MISMATCH"),
+                          "RB-05": (None, 0, "COLUMN_MISMATCH"), "RB-06": (None, 0, "RESOURCE_LIMIT")},
+        "self_heal_on": {"RB-01": (1, 0, None), "RB-02": (2, 1, None), "RB-03": (2, 1, None),
+                         "RB-04": (3, 2, None), "RB-05": (None, 1, "COLUMN_MISMATCH"),
+                         "RB-06": (None, 0, "RESOURCE_LIMIT")},
+    }
+    return all(
+        len(variant["runs"]) == report["denominator"]["n"]
+        and _no_hallucinations(variant)
+        and all(
+            (run["first_pass_attempt"], run["heal_count"], run["reason_code"]) == expected[name][run["scenario_id"]]
+            and (run["verification_level"] == "sandbox_audited" if run["first_pass_attempt"] else not run["artifacts"])
+            for run in variant["runs"]
+        )
+        for name, variant in report["variants"].items()
+    )
+
+
+def _eval_paired(
+    output_dir: Path,
+    *,
+    command: str,
+    run_evaluation: Callable[..., tuple[Path, dict]],
+    gate: Callable[[dict], bool],
+    **options,
+) -> int:
+    root = config.RUNTIME_ROOT
+    store = RunStore(root / "db.sqlite")
+    try:
+        with closing(docker_client()) as client:
+            image = resolve_trusted_image(client)
+            with SandboxExecutor(client, store, root / "staging") as executor:
+                executor.startup_cleanup(image_id=image.id)
+                report_path, report = run_evaluation(
+                    executor=executor, store=store, image_id=image.id, output_dir=output_dir,
+                    inputs_root=root / "inputs", published_root=root / "published", logs_root=root / "logs",
+                    **options,
+                )
+        passed = gate(report)
+        print(json.dumps({
+            "passed": passed, "report_path": str(report_path), "denominator": report["denominator"],
+            "paired_deltas": report["paired_deltas"],
+        }, ensure_ascii=False, allow_nan=False))
+        return int(not passed)
+    except Exception as exc:
+        print(f"FAIL {command} | {exc}", file=sys.stderr)
+        return 1
+
+
 def _eval_benchmark(
     output_dir: Path,
     benchmark_dir: Path,
@@ -292,6 +366,13 @@ def main() -> int:
         eval_parser.add_argument("--output-dir", type=Path, default=config.RUNTIME_ROOT / command)
         eval_parser.add_argument("--inject-plan-retry", choices=task_ids)
         eval_parser.add_argument("--benchmark-dir", type=Path, default=DEFAULT_BENCHMARK_DIR)
+    for command, repeats in (("eval-m3-paired", 3), ("eval-route-b", 1)):
+        paired_parser = commands.add_parser(command)
+        paired_parser.add_argument("--output-dir", type=Path, default=config.RUNTIME_ROOT / command)
+        paired_parser.add_argument("--repeats", type=int, default=repeats)
+        if command == "eval-m3-paired":
+            paired_parser.add_argument("--benchmark-dir", type=Path, default=DEFAULT_BENCHMARK_DIR)
+            paired_parser.add_argument("--inject-plan-retry", action="append", choices=M3_TASK_IDS)
     args = parser.parse_args()
     if args.command == "smoke":
         return smoke()
@@ -305,6 +386,19 @@ def main() -> int:
         )
     if args.command == "eval-m3":
         return eval_m3(args.output_dir, args.benchmark_dir, inject_plan_retry=args.inject_plan_retry)
+    if args.command in {"eval-m3-paired", "eval-route-b"} and args.repeats < 1:
+        parser.error("--repeats must be positive")
+    if args.command == "eval-m3-paired":
+        return _eval_paired(
+            args.output_dir, command=args.command, run_evaluation=run_m3_paired_benchmark, gate=_m3_paired_gate,
+            benchmark_dir=args.benchmark_dir, repeats=args.repeats,
+            fault_task_ids=set(args.inject_plan_retry) if args.inject_plan_retry is not None else None,
+        )
+    if args.command == "eval-route-b":
+        return _eval_paired(
+            args.output_dir, command=args.command, run_evaluation=run_route_b_paired_eval,
+            gate=_route_b_paired_gate, repeats=args.repeats,
+        )
     if args.command == "eval-m2":
         return eval_m2(args.output_dir, args.benchmark_dir, inject_plan_retry=args.inject_plan_retry)
     return eval_l1(args.output_dir, args.benchmark_dir, inject_plan_retry=args.inject_plan_retry)

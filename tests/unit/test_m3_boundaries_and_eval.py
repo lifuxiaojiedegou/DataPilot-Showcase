@@ -655,12 +655,12 @@ def test_interrupt_after_publication_rename_rolls_back_or_defers_cleanup(
         assert store.list_interrupted_publications() == []
 
 
-def test_local_24_task_m3_benchmark_matches_public_schemas_and_evidence(tmp_path, monkeypatch):
+@pytest.fixture
+def local_m3_benchmark(tmp_path, monkeypatch):
     import agent_app.runtime_core.dsl_engine as dsl_engine_mod
 
     store = RunStore(tmp_path / "db.sqlite")
     store.init_db()
-    inputs_root = tmp_path / "inputs"
 
     # Stub matplotlib bar render so unit test runs without container CJK font.
     def fake_bar(plot_data, path: Path) -> None:
@@ -719,13 +719,17 @@ def test_local_24_task_m3_benchmark_matches_public_schemas_and_evidence(tmp_path
 
     monkeypatch.setattr("agent_app.graph.m1_graph.run_profile_dataset", local_profile)
     monkeypatch.setattr("agent_app.graph.m1_graph.run_dsl_plan", local_dsl)
+    return {
+        "executor": Mock(), "store": store, "image_id": TRUSTED_IMAGE, "benchmark_dir": BENCHMARK,
+        "inputs_root": tmp_path / "inputs", "published_root": tmp_path / "published",
+        "logs_root": tmp_path / "logs",
+    }
 
+
+def test_local_24_task_m3_benchmark_matches_public_schemas_and_evidence(tmp_path, local_m3_benchmark):
     output_dir = tmp_path / "eval_m3"
     submission_path, outcomes = run_m3_benchmark(
-        executor=Mock(), store=store, image_id=TRUSTED_IMAGE,
-        benchmark_dir=BENCHMARK, output_dir=output_dir,
-        inputs_root=inputs_root, published_root=tmp_path / "published", logs_root=tmp_path / "logs",
-        fault_task_ids={"L3-05", "L4-05"},
+        **local_m3_benchmark, output_dir=output_dir, fault_task_ids={"L3-05", "L4-05"},
     )
     assert set(outcomes) == set(M3_TASK_IDS)
     submission = json.loads(submission_path.read_text(encoding="utf-8"))
