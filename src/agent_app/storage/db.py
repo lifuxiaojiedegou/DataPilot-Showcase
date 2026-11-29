@@ -231,6 +231,21 @@ class RunStore:
                 (run_id, session_id, error_code, error_hint, now, now, now),
             )
 
+    def record_completed_decision_run(
+        self, run_id: str, *, session_id: str, dataset_id: str | None = None, dataset_version: int | None = None,
+    ) -> None:
+        now = _utc_now()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO runs (
+                    run_id, session_id, dataset_id, dataset_version, status, attempt,
+                    created_at_utc, updated_at_utc, finished_at_utc
+                ) VALUES (?, ?, ?, ?, 'SUCCEEDED', 1, ?, ?, ?)
+                """,
+                (run_id, session_id, dataset_id, dataset_version, now, now, now),
+            )
+
     def attach_container(
         self, run_id: str, container_id: str, staging_dir: str | Path
     ) -> None:

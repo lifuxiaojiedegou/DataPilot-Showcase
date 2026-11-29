@@ -12,9 +12,11 @@ from time import monotonic
 from uuid import uuid4
 
 from agent_app import config
-from agent_app.eval_adapter import L1_TASK_IDS, M2_TASK_IDS, run_l1_benchmark, run_m2_benchmark
+from agent_app.eval_adapter import (
+    L1_TASK_IDS, M2_TASK_IDS, M3_TASK_IDS, run_l1_benchmark, run_m2_benchmark, run_m3_benchmark,
+)
 from agent_app.graph.m1_graph import GraphRunOutcome, run_m1_graph
-from agent_app.planner.fixtures import L1FixturePlanner, M2FixturePlanner
+from agent_app.planner.fixtures import L1FixturePlanner, M2FixturePlanner, M3FixturePlanner
 from agent_app.sandbox.executor import SandboxExecutor, SandboxInfraError
 from agent_app.sandbox.profile_runner import ProfileExecutionError, run_profile_dataset
 from agent_app.sandbox.smoke import SMOKE_GATES, docker_client, resolve_trusted_image
@@ -121,7 +123,9 @@ def run(
             raise IntakeError("INPUT_INVALID", "A run accepts at most two datasets")
         if not extra_datasets and (extra_sheet is not None or extra_parser_profile_id is not None):
             raise IntakeError("INPUT_INVALID", "Extra dataset options require --extra-dataset")
-        if extra_datasets or M2FixturePlanner.matches_l2_question(question):
+        if M3FixturePlanner.matches_m3_question(question):
+            planner = M3FixturePlanner(fault_task_ids=set(M3_TASK_IDS) if inject_plan_retry else None)
+        elif extra_datasets or M2FixturePlanner.matches_l2_question(question):
             planner = M2FixturePlanner(fault_task_ids=set(M2_TASK_IDS) if inject_plan_retry else None)
         else:
             planner = L1FixturePlanner(fault_task_ids=set(L1_TASK_IDS) if inject_plan_retry else None)
@@ -196,6 +200,13 @@ def eval_m2(output_dir: Path, benchmark_dir: Path, *, inject_plan_retry: str | N
     return _eval_benchmark(
         output_dir, benchmark_dir, inject_plan_retry=inject_plan_retry,
         command="eval-m2", run_benchmark=run_m2_benchmark, expected_total=len(M2_TASK_IDS),
+    )
+
+
+def eval_m3(output_dir: Path, benchmark_dir: Path, *, inject_plan_retry: str | None) -> int:
+    return _eval_benchmark(
+        output_dir, benchmark_dir, inject_plan_retry=inject_plan_retry,
+        command="eval-m3", run_benchmark=run_m3_benchmark, expected_total=len(M3_TASK_IDS),
     )
 
 
@@ -276,7 +287,7 @@ def main() -> int:
     run_parser.add_argument("--extra-dataset", type=Path, action="append", default=[])
     run_parser.add_argument("--extra-sheet")
     run_parser.add_argument("--extra-parser-profile")
-    for command, task_ids in (("eval-l1", L1_TASK_IDS), ("eval-m2", M2_TASK_IDS)):
+    for command, task_ids in (("eval-l1", L1_TASK_IDS), ("eval-m2", M2_TASK_IDS), ("eval-m3", M3_TASK_IDS)):
         eval_parser = commands.add_parser(command)
         eval_parser.add_argument("--output-dir", type=Path, default=config.RUNTIME_ROOT / command)
         eval_parser.add_argument("--inject-plan-retry", choices=task_ids)
@@ -292,6 +303,8 @@ def main() -> int:
             sheet=args.sheet, parser_profile_id=args.parser_profile, extra_datasets=args.extra_dataset,
             extra_sheet=args.extra_sheet, extra_parser_profile_id=args.extra_parser_profile,
         )
+    if args.command == "eval-m3":
+        return eval_m3(args.output_dir, args.benchmark_dir, inject_plan_retry=args.inject_plan_retry)
     if args.command == "eval-m2":
         return eval_m2(args.output_dir, args.benchmark_dir, inject_plan_retry=args.inject_plan_retry)
     return eval_l1(args.output_dir, args.benchmark_dir, inject_plan_retry=args.inject_plan_retry)

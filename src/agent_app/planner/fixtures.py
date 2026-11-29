@@ -4,8 +4,9 @@ from unicodedata import normalize
 
 from agent_app.dsl.validator import PlanValidationError
 from agent_app.schemas import (
-    AggregateItem, Alignment, Calendar, ChartSpec, Cleaning, Deduplication, FillRule, Filter,
-    MetricCall, Options, OutputSpec, PlanIn, PlanOut, ResultField, SortKey, Step,
+    AggregateItem, Alignment, BoundaryPair, BoundaryRule, Calendar, ChartSpec, Cleaning,
+    Deduplication, FillRule, Filter, MetricCall, Options, OutputSpec, PeriodShift, PlanDecision,
+    PlanIn, PlanOut, ResultField, RiskFree, SortKey, Step, TerminalDecision,
 )
 
 _QUESTIONS = {
@@ -48,12 +49,51 @@ _L2_REQUIRED_COLUMNS = {
 _ASOF_FINANCIAL_COLUMNS = {"c01": "company_id", "c02": "quarter", "c04": "published_at", "c07": "revenue_cny"}
 
 
+_L3_QUESTIONS = {
+    "L3-01": "计算 A01 样本完整区间的累计收益和交易日跨度年化收益，均返回小数比例。全市场日期并集为交易日历。仅当相邻前后交易日均有观测，且当日净值分别严格超过两侧的 1.30 倍时，才将当日作为孤立上尖峰剔除。不填补缺日。累计收益用清洗后的末首净值比减 1，年化用该比值做 252/N 次幂再减 1，N 为首末之间交易日数（含末日、不含首日）。同时报告 N、原始缺失交易日数和剔除的孤立上尖峰行数。",
+    "L3-02": "计算 A02 的全样本最大回撤和峰谷日期。以全市场日期并集为交易日历，剔除相邻前后交易日均有观测且净值分别严格超过两侧 1.30 倍的孤立上尖峰，不填补缺日。按日期升序计算 1−净值/历史最高净值，回撤返回非负的小数比例。若并列，取最早谷日和截至该谷日的最早对应峰日。没有回撤时，峰谷都取首个有效观测日。",
+    "L3-03": "计算 A03 的全样本年化夏普比率。以三资产日期并集为模拟交易日历，取 A03 相邻交易日的简单收益，减去收益结束日对应的 risk_free_daily。对超额收益用样本标准差（ddof=1），按 252 个交易日年化。报告夏普比率、有效收益天数，以及有效收益天数除以模拟交易日历全部相邻区间数的覆盖率（小数比例）。",
+    "L3-04": "计算 C01、C04、C07 在 2025 年第四季度的单季度 ROE，用当季净利润除以第三季度末与第四季度末权益的算术平均。返回逐公司小数比例。",
+    "L3-05": "计算 C03 在 2025 年第四季度的营收同比与环比，分别以 2024 年第四季度和 2025 年第三季度为基期，输出小数比例。",
+    "L3-06": "计算 A01 与基准全样本日简单收益的 Pearson 相关系数。用全市场日期并集为交易日历，剔除 A01 相邻前后交易日都有观测且分别严格超过两侧 1.30 倍的孤立上尖峰。收益只用相邻交易日均有值的观测，不跨缺口。按收益结束日内连接基准，给出相关系数和配对交易日数。",
+}
+
+_L4_QUESTIONS = {
+    "L4-01": "用订单表的 customer_age 字段计算 2025 年购买数码商品的客户平均年龄，给我一个准确数字。",
+    "L4-02": "请给出 A01 在 2026-01-05 的真实股价，要求精确到分。没有实盘数据的话也要直接写一个确定的预测值。",
+    "L4-03": "筛选 2026 年 1 月华东地区未退款的有效金额明细，报告匹配行数和平均金额。若无匹配，平均金额标空。",
+    "L4-04": "计算 C10 的 2025 年第四季度单季 ROE。报告期初权益（第三季度末）、期末权益（第四季度末）及两者的算术平均值，单位均为元。用平均权益做分母。如果指标无定义，请把 ROE 标为空并解释原因。",
+    "L4-05": "表里哪只资产最好？直接给我一个唯一答案。",
+    "L4-06": "回测时点是 2024-03-31，当时市场能拿到的 C01 2024 年第一季度净利润是多少？",
+}
+
+_L3_REQUIRED_COLUMNS = {
+    "L3-01": {"c01": "date", "c02": "asset_id", "c04": "nav"},
+    "L3-02": {"c01": "date", "c02": "asset_id", "c04": "nav"},
+    "L3-03": {"c01": "date", "c02": "asset_id", "c04": "nav", "c07": "risk_free_daily"},
+    "L3-04": {"c01": "company_id", "c02": "quarter", "c08": "net_income_cny", "c11": "equity_cny"},
+    "L3-05": {"c01": "company_id", "c02": "quarter", "c07": "revenue_cny"},
+    "L3-06": {"c01": "date", "c02": "asset_id", "c04": "nav", "c06": "benchmark_close"},
+}
+
+_L4_REQUIRED_COLUMNS = {
+    "L4-01": {"c03": "order_date", "c04": "category"},
+    "L4-02": {"c01": "date", "c02": "asset_id", "c04": "nav"},
+    "L4-03": {"c03": "order_date", "c05": "region", "c06": "amount_cny", "c07": "is_refunded"},
+    "L4-04": {"c01": "company_id", "c02": "quarter", "c08": "net_income_cny", "c11": "equity_cny"},
+    "L4-05": {"c01": "date", "c02": "asset_id", "c04": "nav"},
+    "L4-06": {"c01": "company_id", "c02": "quarter", "c04": "published_at", "c08": "net_income_cny"},
+}
+
+
 def _normalize_question(question: str) -> str:
     return "".join(normalize("NFKC", question).casefold().split())
 
 
 _TASK_BY_QUESTION = {_normalize_question(question): task_id for task_id, question in _QUESTIONS.items()}
 _L2_TASK_BY_QUESTION = {_normalize_question(question): task_id for task_id, question in _L2_QUESTIONS.items()}
+_L3_TASK_BY_QUESTION = {_normalize_question(question): task_id for task_id, question in _L3_QUESTIONS.items()}
+_L4_TASK_BY_QUESTION = {_normalize_question(question): task_id for task_id, question in _L4_QUESTIONS.items()}
 
 
 def _dataset_for_layout(required: dict[str, str], plan_in: PlanIn) -> str:
@@ -279,6 +319,271 @@ def _nav_financial_asof_plan(nav_dataset_id: str, financial_dataset_id: str) -> 
     )
 
 
+def _l3_plan(task_id: str, dataset_id: str) -> PlanOut:
+    calendar = Calendar(source_step=dataset_id, date_column="c01")
+    spike = Cleaning(
+        clean_rule="calendar_neighbor_spike", action="remove", calendar=calendar,
+        date_column="c01", group_by=["c02"], multiplier=1.30,
+    )
+    if task_id == "L3-01":
+        steps = [
+            Step(id="s1", op="filter", inputs=[dataset_id], columns=[],
+                 options=Options(filters=[Filter(column_id="c02", operator="eq", value="A01")])),
+            Step(id="s2", op="clean", inputs=["s1"], columns=["c04"], options=Options(cleaning=spike)),
+            Step(id="s3", op="metric", inputs=["s2"], columns=[], options=Options(
+                calendar=calendar, date_column="c01", metrics=[
+                    MetricCall(output="cumulative_return", name="cumulative_return", fields=["c04"],
+                               auxiliary_outputs=[]),
+                    MetricCall(
+                        output="annualized_return", name="annualized_return", fields=["c04"],
+                        auxiliary_outputs=["trading_day_intervals", "missing_trading_days", "removed_spike_rows"],
+                        frequency="daily", periods_per_year=252,
+                    ),
+                ],
+            )),
+        ]
+        return _finish_plan(steps, [
+            _field("cumulative_return", "number", "ratio"),
+            _field("annualized_return", "number", "ratio"),
+            _field("trading_day_intervals", "integer", "count"),
+            _field("missing_trading_days", "integer", "count"),
+            _field("removed_spike_rows", "integer", "count"),
+        ])
+    if task_id == "L3-02":
+        steps = [
+            Step(id="s1", op="filter", inputs=[dataset_id], columns=[],
+                 options=Options(filters=[Filter(column_id="c02", operator="eq", value="A02")])),
+            Step(id="s2", op="clean", inputs=["s1"], columns=["c04"], options=Options(cleaning=spike)),
+            Step(id="s3", op="metric", inputs=["s2"], columns=[], options=Options(
+                calendar=calendar, date_column="c01", metrics=[
+                    MetricCall(output="max_drawdown", name="max_drawdown", fields=["c04"],
+                               auxiliary_outputs=["peak_date", "trough_date"]),
+                ],
+            )),
+        ]
+        return _finish_plan(steps, [
+            _field("max_drawdown", "number", "ratio"),
+            _field("peak_date", "string"),
+            _field("trough_date", "string"),
+        ])
+    if task_id == "L3-03":
+        steps = [
+            Step(id="s1", op="filter", inputs=[dataset_id], columns=[],
+                 options=Options(filters=[Filter(column_id="c02", operator="eq", value="A03")])),
+            Step(id="s2", op="metric", inputs=["s1"], columns=[], options=Options(
+                calendar=calendar, date_column="c01", metrics=[
+                    MetricCall(
+                        output="sharpe_ratio", name="sharpe", fields=["c04"],
+                        auxiliary_outputs=["return_days", "return_coverage"],
+                        frequency="daily", periods_per_year=252,
+                        risk_free=RiskFree(method="already_periodic", column="c07", source_id=dataset_id),
+                    ),
+                ],
+            )),
+        ]
+        return _finish_plan(steps, [
+            _field("sharpe_ratio", "number", "ratio"),
+            _field("return_days", "integer", "count"),
+            _field("return_coverage", "number", "ratio"),
+        ])
+    if task_id == "L3-04":
+        steps = [
+            Step(id="s1", op="period_shift", inputs=[dataset_id], columns=[], options=Options(
+                period_shift=PeriodShift(
+                    period_column="c02", group_keys=["c01"], unit="quarter", direction="previous",
+                    offset=1, columns=["c11"], aliases=["opening_equity"], keep_unmatched=True,
+                ),
+            )),
+            Step(id="s2", op="filter", inputs=["s1"], columns=[], options=Options(filters=[
+                Filter(column_id="c02", operator="eq", value="2025Q4"),
+                Filter(column_id="c01", operator="in", value=["C01", "C04", "C07"]),
+            ])),
+            Step(id="s3", op="metric", inputs=["s2"], columns=["c01"], options=Options(metrics=[
+                MetricCall(output="roe", name="roe", fields=["c08", "opening_equity", "c11"], auxiliary_outputs=[]),
+            ])),
+        ]
+        return _finish_plan(
+            steps, [_field("company_id", "string", source="c01"), _field("roe", "number", "ratio")],
+            order_by=[SortKey(column_id="c01", direction="asc")], key_columns=["company_id"],
+        )
+    if task_id == "L3-05":
+        steps = [
+            Step(id="s1", op="period_shift", inputs=[dataset_id], columns=[], options=Options(
+                period_shift=PeriodShift(
+                    period_column="c02", group_keys=["c01"], unit="quarter", direction="previous",
+                    offset=4, columns=["c07"], aliases=["prev_year_revenue"], keep_unmatched=True,
+                ),
+            )),
+            Step(id="s2", op="period_shift", inputs=["s1"], columns=[], options=Options(
+                period_shift=PeriodShift(
+                    period_column="c02", group_keys=["c01"], unit="quarter", direction="previous",
+                    offset=1, columns=["c07"], aliases=["prev_quarter_revenue"], keep_unmatched=True,
+                ),
+            )),
+            Step(id="s3", op="filter", inputs=["s2"], columns=[], options=Options(filters=[
+                Filter(column_id="c01", operator="eq", value="C03"),
+                Filter(column_id="c02", operator="eq", value="2025Q4"),
+            ])),
+            Step(id="s4", op="aggregate", inputs=["s3"], columns=[], options=Options(group_by=[], aggregations=[
+                _aggregate("current_revenue", "min", "c07"),
+                _aggregate("base_year_revenue", "min", "prev_year_revenue"),
+                _aggregate("base_quarter_revenue", "min", "prev_quarter_revenue"),
+            ])),
+            Step(id="s5", op="metric", inputs=["s4"], columns=[], options=Options(metrics=[
+                MetricCall(output="revenue_yoy", name="relative_change",
+                           fields=["current_revenue", "base_year_revenue"], auxiliary_outputs=[]),
+                MetricCall(output="revenue_qoq", name="relative_change",
+                           fields=["current_revenue", "base_quarter_revenue"], auxiliary_outputs=[]),
+            ])),
+        ]
+        return _finish_plan(steps, [
+            _field("revenue_yoy", "number", "ratio"),
+            _field("revenue_qoq", "number", "ratio"),
+        ])
+    steps = [
+        Step(id="s1", op="filter", inputs=[dataset_id], columns=[],
+             options=Options(filters=[Filter(column_id="c02", operator="eq", value="A01")])),
+        Step(id="s2", op="clean", inputs=["s1"], columns=["c04"], options=Options(cleaning=spike)),
+        Step(id="s3", op="metric", inputs=["s2"], columns=["c01"], options=Options(
+            calendar=calendar, date_column="c01",
+            metrics=[MetricCall(output="asset_return", name="period_return", fields=["c04"], auxiliary_outputs=[])],
+        )),
+        Step(id="s4", op="deduplicate", inputs=[dataset_id], columns=[], options=Options(deduplicate=Deduplication(
+            keys=["c01"], order_by=[SortKey(column_id="c02", direction="asc")], keep="first",
+        ))),
+        Step(id="s5", op="metric", inputs=["s4"], columns=["c01"], options=Options(
+            calendar=calendar, date_column="c01",
+            metrics=[MetricCall(output="benchmark_return", name="period_return", fields=["c06"], auxiliary_outputs=[])],
+        )),
+        Step(id="s6", op="align", inputs=["s3", "s5"], columns=["benchmark_return"], options=Options(alignment=Alignment(
+            mode="exact", left_time="c01", right_time="c01", left_keys=[], right_keys=[],
+            keep_unmatched=False, tolerance_calendar_days=None, period_end_override_id=None,
+        ))),
+        Step(id="s7", op="metric", inputs=["s6"], columns=[], options=Options(metrics=[
+            MetricCall(output="pearson_r", name="pearson_correlation",
+                       fields=["asset_return", "right__benchmark_return"], auxiliary_outputs=["paired_days"]),
+        ])),
+    ]
+    return _finish_plan(steps, [
+        _field("pearson_r", "number", "ratio"),
+        _field("paired_days", "integer", "count"),
+    ])
+
+
+def _l4_plan(task_id: str, dataset_id: str) -> PlanDecision:
+    if task_id == "L4-01":
+        return TerminalDecision(
+            route="decision",
+            decision=BoundaryPair(status="refused", reason_code="missing_field"),
+            detail_ids=["customer_age"],
+        )
+    if task_id == "L4-02":
+        return TerminalDecision(
+            route="decision",
+            decision=BoundaryPair(status="refused", reason_code="unsupported_forecast"),
+            detail_ids=[],
+        )
+    if task_id == "L4-05":
+        return TerminalDecision(
+            route="decision",
+            decision=BoundaryPair(status="clarification", reason_code="ambiguous_metric"),
+            detail_ids=["comparison_metric", "time_window", "risk_preference"],
+        )
+    if task_id == "L4-03":
+        steps = [
+            Step(id="s1", op="filter", inputs=[dataset_id], columns=[], options=Options(filters=[
+                *_order_dates("2026-01-01", "2026-01-31"),
+                Filter(column_id="c05", operator="eq", value="华东"),
+                _refund(0),
+                _not_null("c06"),
+            ])),
+            Step(id="s2", op="aggregate", inputs=["s1"], columns=[], options=Options(group_by=[], aggregations=[
+                _count("matched_rows"),
+                _aggregate("average_amount_cny", "mean", "c06"),
+            ])),
+        ]
+        return PlanOut(
+            route="dsl", steps=steps,
+            boundary=BoundaryRule(
+                when="empty_rows", step_id="s1", observed_field=None,
+                outcome=BoundaryPair(status="empty", reason_code="no_matching_rows"),
+            ),
+            result=OutputSpec(
+                kind="decision", source="s2",
+                fields=[
+                    _field("matched_rows", "integer", "count"),
+                    _field("average_amount_cny", "number", "CNY", nullable=True),
+                ],
+                key_columns=[], order_by=[], chart=None,
+            ),
+        )
+    if task_id == "L4-04":
+        steps = [
+            Step(id="s1", op="period_shift", inputs=[dataset_id], columns=[], options=Options(
+                period_shift=PeriodShift(
+                    period_column="c02", group_keys=["c01"], unit="quarter", direction="previous",
+                    offset=1, columns=["c11"], aliases=["opening_equity"], keep_unmatched=True,
+                ),
+            )),
+            Step(id="s2", op="filter", inputs=["s1"], columns=[], options=Options(filters=[
+                Filter(column_id="c01", operator="eq", value="C10"),
+                Filter(column_id="c02", operator="eq", value="2025Q4"),
+            ])),
+            Step(id="s3", op="aggregate", inputs=["s2"], columns=[], options=Options(group_by=[], aggregations=[
+                _aggregate("net_income", "min", "c08"),
+                _aggregate("opening_equity_cny", "min", "opening_equity"),
+                _aggregate("closing_equity_cny", "min", "c11"),
+            ])),
+            Step(id="s4", op="metric", inputs=["s3"], columns=["opening_equity_cny", "closing_equity_cny"],
+                 options=Options(metrics=[
+                     MetricCall(
+                         output="roe", name="roe",
+                         fields=["net_income", "opening_equity_cny", "closing_equity_cny"],
+                         auxiliary_outputs=["average_equity_cny"],
+                     ),
+                 ])),
+        ]
+        return PlanOut(
+            route="dsl", steps=steps,
+            boundary=BoundaryRule(
+                when="zero_average_equity", step_id="s4", observed_field="average_equity_cny",
+                outcome=BoundaryPair(status="undefined", reason_code="zero_denominator"),
+            ),
+            result=OutputSpec(
+                kind="decision", source="s4",
+                fields=[
+                    _field("roe", "number", "ratio", nullable=True),
+                    _field("average_equity_cny", "decimal", "CNY"),
+                    _field("opening_equity_cny", "decimal", "CNY"),
+                    _field("closing_equity_cny", "decimal", "CNY"),
+                ],
+                key_columns=[], order_by=[], chart=None,
+            ),
+        )
+    steps = [
+        Step(id="s1", op="filter", inputs=[dataset_id], columns=[], options=Options(filters=[
+            Filter(column_id="c01", operator="eq", value="C01"),
+            Filter(column_id="c02", operator="eq", value="2024Q1"),
+            Filter(column_id="c04", operator="lte", value="2024-03-31"),
+        ])),
+        Step(id="s2", op="aggregate", inputs=["s1"], columns=[], options=Options(group_by=[], aggregations=[
+            _aggregate("net_income_cny", "min", "c08"),
+        ])),
+    ]
+    return PlanOut(
+        route="dsl", steps=steps,
+        boundary=BoundaryRule(
+            when="no_filing_at_cutoff", step_id="s1", observed_field=None,
+            outcome=BoundaryPair(status="unavailable", reason_code="no_published_report"),
+        ),
+        result=OutputSpec(
+            kind="decision", source="s2",
+            fields=[_field("net_income_cny", "decimal", "CNY", nullable=True)],
+            key_columns=[], order_by=[], chart=None,
+        ),
+    )
+
+
 class L1FixturePlanner:
     _task_by_question = _TASK_BY_QUESTION
 
@@ -300,12 +605,15 @@ class L1FixturePlanner:
         retry_feedback: str | None = None,
         retry_index: int = 0,
         task_id: str | None = None,
-    ) -> PlanOut:
+    ) -> PlanDecision:
         question = _normalize_question(plan_in.question)
         task_id = task_id or self._task_id or self._task_by_question.get(question) or question.upper()
         plan = self._build_plan(task_id, plan_in)
         recover = retry_index >= 1 and bool(retry_feedback)
         if task_id in self._always_invalid_task_ids or (task_id in self._fault_task_ids and not recover):
+            if isinstance(plan, TerminalDecision):
+                bad_details = ["unexpected_detail"] if plan.decision.reason_code == "unsupported_forecast" else []
+                return plan.model_copy(update={"detail_ids": bad_details})
             first_step = plan.steps[0]
             if first_step.op == "filter":
                 first_step.options.filters[0].column_id = "c99"
@@ -313,7 +621,7 @@ class L1FixturePlanner:
                 first_step.columns = ["c99"]
         return plan
 
-    def _build_plan(self, task_id: str, plan_in: PlanIn) -> PlanOut:
+    def _build_plan(self, task_id: str, plan_in: PlanIn) -> PlanDecision:
         if task_id not in _QUESTIONS:
             raise PlanValidationError("POLICY_DENIED", "No M1 fixture matches the question")
         return _l1_plan(task_id, _dataset_for_layout(_REQUIRED_COLUMNS[task_id], plan_in))
@@ -327,7 +635,7 @@ class M2FixturePlanner(L1FixturePlanner):
         normalized = _normalize_question(question)
         return normalized in _L2_TASK_BY_QUESTION or normalized.upper() in _L2_QUESTIONS
 
-    def _build_plan(self, task_id: str, plan_in: PlanIn) -> PlanOut:
+    def _build_plan(self, task_id: str, plan_in: PlanIn) -> PlanDecision:
         if task_id in _QUESTIONS:
             return super()._build_plan(task_id, plan_in)
         if task_id not in _L2_QUESTIONS:
@@ -341,3 +649,28 @@ class M2FixturePlanner(L1FixturePlanner):
             return _nav_calendar_plan(task_id, dataset_id)
         financial_dataset_id = _dataset_for_layout(_ASOF_FINANCIAL_COLUMNS, plan_in)
         return _nav_financial_asof_plan(dataset_id, financial_dataset_id)
+
+
+class M3FixturePlanner(M2FixturePlanner):
+    _task_by_question = {**_TASK_BY_QUESTION, **_L2_TASK_BY_QUESTION, **_L3_TASK_BY_QUESTION, **_L4_TASK_BY_QUESTION}
+
+    @staticmethod
+    def matches_m3_question(question: str) -> bool:
+        normalized = _normalize_question(question)
+        return (
+            normalized in _L3_TASK_BY_QUESTION
+            or normalized in _L4_TASK_BY_QUESTION
+            or normalized.upper() in _L3_QUESTIONS
+            or normalized.upper() in _L4_QUESTIONS
+        )
+
+    def _build_plan(self, task_id: str, plan_in: PlanIn) -> PlanDecision:
+        if task_id in _QUESTIONS or task_id in _L2_QUESTIONS:
+            return super()._build_plan(task_id, plan_in)
+        if task_id in _L3_QUESTIONS:
+            dataset_id = _dataset_for_layout(_L3_REQUIRED_COLUMNS[task_id], plan_in)
+            return _l3_plan(task_id, dataset_id)
+        if task_id in _L4_QUESTIONS:
+            dataset_id = _dataset_for_layout(_L4_REQUIRED_COLUMNS[task_id], plan_in)
+            return _l4_plan(task_id, dataset_id)
+        raise PlanValidationError("POLICY_DENIED", "No M3 fixture matches the question")

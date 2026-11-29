@@ -916,7 +916,7 @@ def _artifact(path: Path, artifact_id: str, source_step_id: str, **details) -> d
     }
 
 
-def _metric(row: _Row, field: dict, source: str) -> dict:
+def _metric(row: _Row, field: dict, source: str, *, default_reason: str = "no_valid_rows") -> dict:
     column = field["source_field"]
     value = row.cells[column]
     if value is not None and type(value) not in {int, Decimal}:
@@ -931,7 +931,7 @@ def _metric(row: _Row, field: dict, source: str) -> dict:
         "row_count": (row.sample_sizes or {}).get(column, int(value is not None)),
         "basis_id": "basis", "source_step_id": source,
         "status": "unavailable" if value is None else "ok",
-        "reason_code": (row.reason_codes or {}).get(column, "no_valid_rows") if value is None else None,
+        "reason_code": (row.reason_codes or {}).get(column, default_reason) if value is None else None,
     }
 
 
@@ -961,13 +961,27 @@ def _render_bar(plot_data: dict, path: Path) -> None:
         raise DslExecutionError("Bar chart renderer emitted warnings")
 
 
-def _write_outputs(ticket: dict, result: dict, table: _Table, out_dir: Path, step_audit: list[dict]) -> None:
+def _write_outputs(
+    ticket: dict,
+    result: dict,
+    table: _Table,
+    out_dir: Path,
+    step_audit: list[dict],
+    *,
+    boundary_outcome: dict | None = None,
+) -> None:
     source, kind, fields = result["source"], result["kind"], result["fields"]
-    output = {"kind": kind, "status": "ok"}
+    if boundary_outcome is None and kind == "decision":
+        raise DslExecutionError("Boundary rule did not trigger for decision output")
+    effective_kind = "decision" if boundary_outcome is not None else kind
+    output = (
+        {"kind": "decision", "status": boundary_outcome["status"], "reason_code": boundary_outcome["reason_code"]}
+        if boundary_outcome is not None else {"kind": kind, "status": "ok"}
+    )
     metrics, tables, charts = [], [], []
     total = len(table.rows)
     rows = table.rows
-    if kind in {"table", "chart"} and result["order_by"]:
+    if effective_kind in {"table", "chart"} and result["order_by"]:
         fields_by_name = {field["field"]: field for field in fields}
 
         def output_sort_value(row: _Row, name: str) -> Cell | float:
@@ -976,25 +990,27 @@ def _write_outputs(ticket: dict, result: dict, table: _Table, out_dir: Path, ste
             return _field_value(value, field) if field["type"] == "number" else value
 
         rows = _sort_rows(rows, result["order_by"], output_sort_value)
-    if kind == "scalar":
-        if total != 1:
-            raise DslExecutionError("Scalar result requires exactly one row")
-        row = rows[0]
+    if effective_kind in {"scalar", "decision"}:
         scalar = {}
-        for field in fields:
-            column = field["source_field"]
-            value = row.cells[column]
-            canonical = None
-            row_count = (row.sample_sizes or {}).get(column, int(value is not None))
-            if field["type"] in {"integer", "decimal", "number"}:
-                fact = _metric(row, field, source)
-                metrics.append(fact)
-                canonical = fact["canonical_value"]
-            scalar[field["field"]] = {
-                "value": _field_value(value, field, canonical=canonical), "unit": field["unit"], "row_count": row_count,
-            }
+        if fields:
+            if total != 1:
+                raise DslExecutionError("Scalar or decision result with fields requires exactly one row")
+            row = rows[0]
+            default_reason = boundary_outcome["reason_code"] if boundary_outcome is not None else "no_valid_rows"
+            for field in fields:
+                column = field["source_field"]
+                value = row.cells[column]
+                canonical = None
+                row_count = (row.sample_sizes or {}).get(column, int(value is not None))
+                if field["type"] in {"integer", "decimal", "number"}:
+                    fact = _metric(row, field, source, default_reason=default_reason)
+                    metrics.append(fact)
+                    canonical = fact["canonical_value"]
+                scalar[field["field"]] = {
+                    "value": _field_value(value, field, canonical=canonical), "unit": field["unit"], "row_count": row_count,
+                }
         output["fields"] = scalar
-    elif kind == "table":
+    elif effective_kind == "table":
         output.update(total_rows=total, truncated=total > MAX_OUTPUT_ROWS)
         path = out_dir / "table.json"
         units = {field["field"]: field["unit"] for field in fields if field["unit"] is not None}
@@ -1024,7 +1040,7 @@ def _write_outputs(ticket: dict, result: dict, table: _Table, out_dir: Path, ste
             "rows": published_rows,
         })
         tables.append(_artifact(path, "table", source))
-    elif kind == "chart":
+    elif effective_kind == "chart":
         if total > MAX_OUTPUT_ROWS:
             raise DslLimitError("Bar chart exceeds 1000 points")
         chart = result["chart"]
@@ -1049,7 +1065,7 @@ def _write_outputs(ticket: dict, result: dict, table: _Table, out_dir: Path, ste
         tables.append(_artifact(plot_path, "plot_data", source))
         charts.append(_artifact(image_path, "chart", source, source_table_id="plot_data", chart_spec=chart))
     else:
-        raise DslExecutionError("Unsupported M1 result kind")
+        raise DslExecutionError("Unsupported DSL result kind")
     _write_json(out_dir / "result.json", {
         "schema_version": "rfc_0_2", "run_id": ticket["run_id"],
         "dataset_hashes": [dataset["sha256"] for dataset in ticket["datasets"]],
@@ -1057,7 +1073,7 @@ def _write_outputs(ticket: dict, result: dict, table: _Table, out_dir: Path, ste
         "metrics": metrics, "tables": tables, "charts": charts,
         "warnings": list(ticket["basis_card"].get("warning_codes", [])),
         "verification_level": "verified_dsl", "basis_card": ticket["basis_card"],
-        "boundary": None, "output": output, "step_audit": step_audit,
+        "boundary": boundary_outcome, "output": output, "step_audit": step_audit,
     })
 
 
@@ -1121,6 +1137,8 @@ def execute_dsl_job(ticket: dict, in_dir: Path, out_dir: Path) -> None:
             cell_budget_remaining -= cells_consumed
             if not remaining[dataset_id]:
                 del tables[dataset_id]
+        boundary = plan.get("boundary")
+        boundary_outcome = None
         for step in plan["steps"]:
             step_id = step["id"]
             group_limit = MAX_OUTPUT_ROWS if step_id == published_source else MAX_ROWS
@@ -1128,13 +1146,34 @@ def execute_dsl_job(ticket: dict, in_dir: Path, out_dir: Path) -> None:
                 tables, step, aggregate_group_limit=group_limit,
                 step_audit=step_audit if step_id in reachable else None,
             )
+            if boundary is not None and step_id == boundary["step_id"]:
+                target = tables[step_id]
+                when = boundary["when"]
+                observed_value = None
+                if when in {"empty_rows", "no_filing_at_cutoff"}:
+                    triggered = len(target.rows) == 0
+                else:
+                    field_name = boundary["observed_field"]
+                    raw = target.rows[0].cells[field_name] if len(target.rows) == 1 else None
+                    triggered = raw is not None and Decimal(raw) == 0
+                    if raw is not None:
+                        observed_value = _format_decimal(Decimal(raw))
+                step_audit.append({
+                    "step_id": step_id, "op": "boundary", "when": when, "triggered": triggered,
+                    "step_row_count": len(target.rows), "observed_value": observed_value,
+                })
+                if triggered:
+                    boundary_outcome = boundary["outcome"]
             if not remaining[step_id]:
                 del tables[step_id]
             for source in sources_by_step[step_id]:
                 remaining[source] -= 1
                 if remaining[source] == 0:
                     del tables[source]
-        _write_outputs(ticket, plan["result"], tables.pop(plan["result"]["source"]), out_dir, step_audit)
+        _write_outputs(
+            ticket, plan["result"], tables.pop(plan["result"]["source"]), out_dir, step_audit,
+            boundary_outcome=boundary_outcome,
+        )
     except DslExecutionError:
         raise
     except (ArithmeticError, ImportError, KeyError, OSError, StopIteration, TypeError, ValueError):

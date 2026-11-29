@@ -17,19 +17,23 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
 from agent_app import config
-from agent_app.dsl.validator import PlanErrorCode, PlanValidationError, ValidatedPlan, validate_plan
+from agent_app.dsl.validator import (
+    PlanErrorCode, PlanValidationError, ValidatedPlan, validate_decision, validate_plan,
+)
 from agent_app.planner.base import PlannerProvider
 from agent_app.planner.service import safe_plan_feedback
 from agent_app.sandbox.dsl_runner import DslRunOutcome, DslRunnerError, run_dsl_plan
 from agent_app.sandbox.executor import SandboxExecutor
 from agent_app.sandbox.profile_runner import ProfileExecutionError, project_columns_for_plan, run_profile_dataset
-from agent_app.schemas import CompletedAnswer, Context, Failure, FailureCode, PlanIn, PlanOut, ProfileOut
+from agent_app.schemas import (
+    Answer, BoundaryAnswer, Context, Failure, FailureCode, PlanIn, PlanOut, ProfileOut, TerminalDecision,
+)
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import DatasetRecord, IntakeError
 from agent_app.synthesize.templates import synthesize_answer
 from agent_app.verify.verifier import VerificationError, VerifiedBundle, verify_and_publish
 
-from .trace import EventName, EventStatus, StateName, TraceWriter
+from .trace import EventName, EventStatus, RouteName, StateName, TraceWriter
 
 
 @dataclass(frozen=True)
@@ -44,7 +48,7 @@ class GraphRunOutcome:
     elapsed_ms: float
     trace_path: Path
     bundle: VerifiedBundle | None
-    answer: CompletedAnswer | None
+    answer: Answer | None
     failure: Failure | None
 
 
@@ -53,6 +57,7 @@ class _State(TypedDict, total=False):
     profiles: dict[str, ProfileOut]
     plan_in: PlanIn
     validated_plan: ValidatedPlan
+    route: RouteName
     plan_retry_count: int
     pending_retry: bool
     retry_feedback: str | None
@@ -61,7 +66,7 @@ class _State(TypedDict, total=False):
     container_triggered: bool
     dsl_outcome: DslRunOutcome
     bundle: VerifiedBundle | None
-    answer: CompletedAnswer
+    answer: Answer
     failure: Failure
 
 
@@ -103,6 +108,7 @@ def run_m1_graph(
     trace = TraceWriter(logs_root, trace_id=f"trace_{uuid4().hex}", run_id=run_id)
     records = tuple(dataset_records)
     published_bundle: VerifiedBundle | None = None
+    decision_recorded = False
 
     def remaining_ms() -> int:
         return max(0, int(global_timeout_ms - (monotonic() - started) * 1000))
@@ -184,9 +190,31 @@ def run_m1_graph(
             return {**updates, "failure": _failure("PLAN", "PROVIDER_ERROR", "Planner provider failed")}
         else:
             try:
-                proposal = PlanOut.model_validate(proposal.model_dump() if isinstance(proposal, PlanOut) else proposal)
+                is_decision = isinstance(proposal, TerminalDecision) or (
+                    isinstance(proposal, dict) and proposal.get("route") == "decision"
+                )
+                if is_decision:
+                    nonlocal decision_recorded
+                    decision = TerminalDecision.model_validate(
+                        proposal.model_dump() if isinstance(proposal, TerminalDecision) else proposal,
+                    )
+                    boundary_answer = validate_decision(decision, ctx=ctx, profiles=state["profiles"])
+                    if remaining_ms() == 0:
+                        return {**updates, "failure": _budget_failure("PLAN")}
+                    first = records[0] if records else None
+                    store.record_completed_decision_run(
+                        run_id, session_id=session_id,
+                        dataset_id=first.dataset_id if first is not None else None,
+                        dataset_version=first.version if first is not None else None,
+                    )
+                    decision_recorded = True
+                    return {
+                        **updates, "route": "decision", "answer": boundary_answer,
+                        "retry_feedback": None, "retry_code": None,
+                    }
+                plan_out = PlanOut.model_validate(proposal.model_dump() if isinstance(proposal, PlanOut) else proposal)
                 validated = validate_plan(
-                    proposal, ctx=ctx, profiles=state["profiles"],
+                    plan_out, ctx=ctx, profiles=state["profiles"],
                     authorized_period_end_overrides=authorized_period_end_overrides,
                     allow_explicit_zero_risk_free=allow_explicit_zero_risk_free,
                 )
@@ -194,10 +222,15 @@ def run_m1_graph(
                 code = exc.code
             except ValidationError:
                 code = "SCHEMA_INVALID"
+            except sqlite3.Error:
+                return {**updates, "failure": _failure("PLAN", "INFRA_ERROR", "Could not record the decision run")}
             else:
                 if remaining_ms() == 0:
                     return {**updates, "failure": _budget_failure("PLAN")}
-                return {**updates, "validated_plan": validated, "retry_feedback": None, "retry_code": None}
+                return {
+                    **updates, "route": "dsl", "validated_plan": validated,
+                    "retry_feedback": None, "retry_code": None,
+                }
 
         feedback = safe_plan_feedback(code)
         if remaining_ms() == 0 or code == "BUDGET_EXHAUSTED":
@@ -301,13 +334,21 @@ def run_m1_graph(
     ) -> None:
         bundle = state.get("bundle")
         failure = state.get("failure")
+        answer = state.get("answer")
         outcome = state.get("dsl_outcome")
         triggered = state["container_triggered"]
         digest = outcome.image_digest if outcome else image_id if triggered else None
+        reason_code = (
+            failure.code if failure
+            else state.get("retry_code") if status == "retrying"
+            else answer.outcome.reason_code if isinstance(answer, BoundaryAnswer)
+            else None
+        )
+        route = state.get("route") or ("dsl" if "validated_plan" in state else None)
         trace.write(
             state=node, event=event, status=status, plan_retry_count=state["plan_retry_count"],
-            reason_code=failure.code if failure else state.get("retry_code") if status == "retrying" else None,
-            route="dsl" if "validated_plan" in state else None,
+            reason_code=reason_code,
+            route=route,
             verification_level=bundle.published.verification_level if bundle else None,
             started_at_utc=utc, duration_ms=duration, container_triggered=triggered,
             image_digest=digest if digest and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) else None,
@@ -334,7 +375,9 @@ def run_m1_graph(
     def after_plan(state: _State) -> Literal["PLAN", "DSL_RUN", "__end__"]:
         if state.get("failure"):
             return END
-        return "PLAN" if state.get("pending_retry") else "DSL_RUN"
+        if state.get("pending_retry"):
+            return "PLAN"
+        return END if state.get("route") == "decision" else "DSL_RUN"
 
     def after_dsl(state: _State) -> Literal["VERIFY", "__end__"]:
         return END if state.get("failure") else "VERIFY"
@@ -358,10 +401,17 @@ def run_m1_graph(
     try:
         result = graph.compile().invoke({"plan_retry_count": 0, "dsl_run_count": 0, "container_triggered": False})
         elapsed = (monotonic() - started) * 1000
-        if not result.get("failure") and (bundle := result.get("bundle")) and int(global_timeout_ms - elapsed) <= 0:
-            result["failure"] = revoke_publication(bundle, "SYNTHESIZE", _budget_failure("SYNTHESIZE"))
-            result.pop("bundle", None)
-            result.pop("answer", None)
+        if not result.get("failure") and int(global_timeout_ms - elapsed) <= 0:
+            if bundle := result.get("bundle"):
+                result["failure"] = revoke_publication(bundle, "SYNTHESIZE", _budget_failure("SYNTHESIZE"))
+                result.pop("bundle", None)
+                result.pop("answer", None)
+            elif decision_recorded:
+                failure = _budget_failure("PLAN")
+                store.update_run_outcome(run_id, "FAILED", failure.code, failure.hint, expected_status="SUCCEEDED")
+                decision_recorded = False
+                result["failure"] = failure
+                result.pop("answer", None)
             elapsed = (monotonic() - started) * 1000
         status = "failed" if result.get("failure") else "completed"
         if status == "failed":
@@ -372,6 +422,8 @@ def run_m1_graph(
             failure = _failure("VERIFY", "INFRA_ERROR", "Graph execution aborted by infrastructure failure")
             if published_bundle is not None:
                 revoke_publication(published_bundle, "VERIFY", failure)
+            elif decision_recorded:
+                store.update_run_outcome(run_id, "FAILED", failure.code, failure.hint, expected_status="SUCCEEDED")
             else:
                 ensure_failed_run_recorded(failure)
         raise

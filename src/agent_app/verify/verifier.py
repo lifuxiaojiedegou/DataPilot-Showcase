@@ -26,7 +26,9 @@ from agent_app.runtime_core.metrics import METRIC_REGISTRY
 from agent_app.runtime_core.tabular import MAX_ROWS, SUPPORTED_PARSER_PROFILES
 from agent_app.sandbox.collector import CollectedOutput, OutputRejected, _parse_json, _verify_png
 from agent_app.sandbox.dsl_runner import DslRunOutcome
-from agent_app.schemas import ArtifactRecord, Dataset, Kind, OutputSpec, Published, ResultField, ResultManifest, Step
+from agent_app.schemas import (
+    ArtifactRecord, BoundaryPair, Dataset, Kind, OutputSpec, Published, ResultField, ResultManifest, Step,
+)
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import DatasetRecord
 
@@ -42,6 +44,7 @@ _NUMERIC_FIELD_TYPES = {"integer", "decimal", "number"}
 _ROW_LIMIT = 1000
 _ARTIFACT_FILES = {
     "scalar": frozenset(),
+    "decision": frozenset(),
     "table": frozenset({"table.json"}),
     "chart": frozenset({"plot-data.json", "chart.png"}),
 }
@@ -60,12 +63,13 @@ class VerifiedBundle:
     manifest: ResultManifest
     published: Published
     published_dir: Path
-    output_kind: Literal["scalar", "table", "chart"]
+    output_kind: Literal["scalar", "table", "chart", "decision"]
     scalar_fields: dict[str, dict[str, object]] | None
     table_data: dict[str, object] | None
     chart_data: dict[str, object] | None
     replay_manifest: dict[str, object]
     replay_sha256: str
+    boundary: BoundaryPair | None = None
 
 
 def _canonical_json(value: object) -> bytes:
@@ -448,10 +452,6 @@ def _audit_manifest(
         raise VerificationError("INVARIANT_VIOLATION", "Result plan hash does not match the executed plan")
     summary = candidate.pop("output", None)
     step_audit = _audit_step_evidence(candidate.pop("step_audit", []), validated)
-    if (
-        not isinstance(summary, dict) or summary.get("kind") != spec.kind or summary.get("status") != "ok"
-    ):
-        raise VerificationError("SCHEMA_INVALID", "Result summary does not match the plan")
     manifest = ResultManifest.model_validate({
         **candidate,
         "run_id": outcome.run_id,
@@ -462,11 +462,40 @@ def _audit_manifest(
         "basis_card": validated.basis_card,
         "schema_version": "rfc_0_2",
     })
+    if not isinstance(summary, dict):
+        raise VerificationError("SCHEMA_INVALID", "Result summary does not match the plan")
+    is_boundary = manifest.boundary is not None
+    if validated.plan.boundary is None and is_boundary:
+        raise VerificationError("SCHEMA_INVALID", "Unexpected boundary without a plan BoundaryRule")
+    if validated.plan.boundary is not None:
+        boundary_audit = next((entry for entry in step_audit if entry["op"] == "boundary"), None)
+        if boundary_audit is None or boundary_audit["triggered"] != is_boundary:
+            raise VerificationError("INVARIANT_VIOLATION", "Boundary trigger audit disagrees with manifest boundary")
+        if not is_boundary:
+            if validated.plan.boundary.when in {"empty_rows", "no_filing_at_cutoff"} and boundary_audit["step_row_count"] == 0:
+                raise VerificationError("INVARIANT_VIOLATION", "Empty step must trigger its BoundaryRule")
+            if validated.plan.boundary.when == "zero_average_equity" and boundary_audit["observed_value"] == "0":
+                raise VerificationError("INVARIANT_VIOLATION", "Zero average equity must trigger its BoundaryRule")
+    if spec.kind == "decision" and not is_boundary:
+        raise VerificationError("SCHEMA_INVALID", "Decision output requires a triggered boundary")
+    if is_boundary:
+        if manifest.boundary != validated.plan.boundary.outcome:
+            raise VerificationError("INVARIANT_VIOLATION", "Result boundary does not match the approved BoundaryRule")
+        if (
+            summary.get("kind") != "decision"
+            or summary.get("status") != manifest.boundary.status
+            or summary.get("reason_code") != manifest.boundary.reason_code
+        ):
+            raise VerificationError("SCHEMA_INVALID", "Boundary summary does not match the manifest boundary")
+        if manifest.tables or manifest.charts or manifest.warnings != validated.basis_card.warning_codes:
+            raise VerificationError("SCHEMA_INVALID", "Boundary manifest cannot include tables or charts")
+        return manifest, summary, step_audit
+    if summary.get("kind") != spec.kind or summary.get("status") != "ok":
+        raise VerificationError("SCHEMA_INVALID", "Result summary does not match the plan")
     if (
         len(manifest.tables) != (spec.kind != "scalar")
         or len(manifest.charts) != (spec.kind == "chart")
         or (spec.kind != "scalar" and manifest.metrics)
-        or manifest.boundary is not None
         or manifest.warnings != validated.basis_card.warning_codes
     ):
         raise VerificationError("SCHEMA_INVALID", "Result manifest entries do not match the output kind")
@@ -510,9 +539,26 @@ def _audit_step_evidence(entries: object, validated: ValidatedPlan) -> list[dict
     if not isinstance(entries, list):
         raise error
     has_diagnostics = False
+    has_boundary = False
     for entry in entries:
         if not isinstance(entry, dict) or not isinstance(step_id := entry.get("step_id"), str):
             raise error
+        if entry.get("op") == "boundary":
+            rule = plan.boundary
+            observed = entry.get("observed_value")
+            if (
+                has_boundary
+                or rule is None
+                or step_id != rule.step_id
+                or entry.keys() != {"step_id", "op", "when", "triggered", "step_row_count", "observed_value"}
+                or entry["when"] != rule.when
+                or type(entry["triggered"]) is not bool
+                or not _valid_audit_count(entry["step_row_count"])
+                or (observed is not None and not _canonical_decimal(observed))
+            ):
+                raise error
+            has_boundary = True
+            continue
         if entry.get("op") == "metric_diagnostics":
             diagnostics = entry.get("unavailable_cells")
             if (
@@ -566,9 +612,68 @@ def _audit_step_evidence(entries: object, validated: ValidatedPlan) -> list[dict
             )
         if not valid:
             raise error
-    if required:
+    if required or (plan.boundary is not None and not has_boundary):
         raise error
     return entries
+
+
+def _audit_decision(
+    manifest: ResultManifest, validated: ValidatedPlan, summary: dict, step_audit: list[dict],
+) -> dict:
+    spec = validated.plan.result
+    rule = validated.plan.boundary
+    assert rule is not None and manifest.boundary is not None
+    if summary.keys() != {"kind", "status", "reason_code", "fields"}:
+        raise VerificationError("SCHEMA_INVALID", "Decision summary has unexpected fields")
+    boundary_audit = next((entry for entry in step_audit if entry["op"] == "boundary"), None)
+    if boundary_audit is None or not boundary_audit["triggered"]:
+        raise VerificationError("INVARIANT_VIOLATION", "Boundary outcome lacks a triggered boundary audit entry")
+    if spec.fields:
+        scalar = _audit_scalar(
+            manifest, validated, {"kind": "scalar", "status": "ok", "fields": summary["fields"]},
+        )
+    else:
+        if summary["fields"] != {} or manifest.metrics:
+            raise VerificationError("SCHEMA_INVALID", "Empty decision fields must not contain metrics")
+        scalar = {}
+
+    facts = {fact.metric_id: fact for fact in manifest.metrics}
+    if rule.when == "empty_rows":
+        if boundary_audit["step_row_count"] != 0:
+            raise VerificationError("INVARIANT_VIOLATION", "empty_rows boundary requires zero matched rows")
+        for field in spec.fields:
+            value = scalar[field.field]["value"]
+            if field.type == "integer" and field.unit == "count":
+                if value != 0:
+                    raise VerificationError("INVARIANT_VIOLATION", "empty_rows count field must be zero")
+            elif value is not None:
+                raise VerificationError("INVARIANT_VIOLATION", "empty_rows non-count field must be null")
+    elif rule.when == "zero_average_equity":
+        if boundary_audit["step_row_count"] != 1 or boundary_audit["observed_value"] != "0":
+            raise VerificationError("INVARIANT_VIOLATION", "zero_average_equity requires observed zero equity")
+        steps = {step.id: step for step in validated.plan.steps}
+        roe_step = steps[rule.step_id]
+        roe_outputs = {call.output for call in roe_step.options.metrics if call.name == "roe"}
+        for field in spec.fields:
+            value = scalar[field.field]["value"]
+            if field.source_field == rule.observed_field:
+                if value is None or Decimal(str(value)) != 0:
+                    raise VerificationError("INVARIANT_VIOLATION", "Observed average equity must equal zero")
+            if field.source_field in roe_outputs:
+                fact = facts.get(field.field)
+                if value is not None or fact is None or fact.status != "unavailable" or fact.reason_code != "zero_denominator":
+                    raise VerificationError("INVARIANT_VIOLATION", "zero_average_equity requires null ROE with zero_denominator")
+    elif rule.when == "no_filing_at_cutoff":
+        if boundary_audit["step_row_count"] != 0:
+            raise VerificationError("INVARIANT_VIOLATION", "no_filing_at_cutoff requires zero visible filings")
+        for field in spec.fields:
+            value = scalar[field.field]["value"]
+            if field.type == "integer" and field.unit == "count":
+                if value != 0:
+                    raise VerificationError("INVARIANT_VIOLATION", "no_filing_at_cutoff count field must be zero")
+            elif value is not None:
+                raise VerificationError("INVARIANT_VIOLATION", "no_filing_at_cutoff cannot publish a non-null filing figure")
+    return scalar
 
 
 def _audit_step_audit_consistency(
@@ -580,6 +685,8 @@ def _audit_step_audit_consistency(
     steps = {step.id: step for step in validated.plan.steps}
     audit_by_step = {}
     for entry in step_audit:
+        if entry["op"] == "boundary":
+            continue
         if entry["op"] != "metric_diagnostics":
             audit_by_step[entry["step_id"]] = entry
             continue
@@ -711,9 +818,14 @@ def verify_and_publish(
         frozen = _frozen_datasets(run_outcome, validated, dataset_records)
         manifest, summary, step_audit = _audit_manifest(run_outcome, validated, frozen)
         scalar = table = chart = None
-        if spec.kind == "scalar":
+        effective_kind: Literal["scalar", "table", "chart", "decision"] = (
+            "decision" if manifest.boundary is not None else spec.kind
+        )
+        if effective_kind == "decision":
+            scalar = _audit_decision(manifest, validated, summary, step_audit)
+        elif effective_kind == "scalar":
             scalar = _audit_scalar(manifest, validated, summary)
-        elif spec.kind == "table":
+        elif effective_kind == "table":
             table = _audit_table(validated, summary, outputs["table.json"])
         else:
             chart = _audit_chart(validated, summary, outputs, run_id)
@@ -734,7 +846,8 @@ def verify_and_publish(
             "plan": validated.plan.model_dump(mode="json"),
             "plan_sha256": validated.plan_sha256,
             "step_audit": step_audit,
-            **({"scalar_fields": scalar} if spec.kind == "scalar" else {}),
+            **({"scalar_fields": scalar} if effective_kind in {"scalar", "decision"} else {}),
+            **({"boundary": manifest.boundary.model_dump(mode="json")} if manifest.boundary is not None else {}),
             "image_digest": run_outcome.image_digest,
             "engine_digest": manifest.engine_digest,
             "engine_version": DSL_ENGINE_VERSION,
@@ -772,7 +885,8 @@ def verify_and_publish(
             verification_level=manifest.verification_level, basis_card=manifest.basis_card,
         )
         bundle = VerifiedBundle(
-            run_id, manifest, published, destination, spec.kind, scalar, table, chart, replay, hashes["replay.json"],
+            run_id, manifest, published, destination, effective_kind, scalar, table, chart, replay,
+            hashes["replay.json"], manifest.boundary,
         )
         if _path_exists(destination):
             raise VerificationError("INFRA_ERROR", "This run already has an immutable publication")

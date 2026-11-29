@@ -3,8 +3,10 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from agent_app.dsl.validator import PlanErrorCode, PlanValidationError, ValidatedPlan, validate_plan
-from agent_app.schemas import PlanIn, ProfileOut
+from agent_app.dsl.validator import (
+    PlanErrorCode, PlanValidationError, ValidatedPlan, validate_decision, validate_plan,
+)
+from agent_app.schemas import BoundaryAnswer, PlanIn, PlanOut, ProfileOut, TerminalDecision
 
 from .base import PlannerProvider
 
@@ -23,9 +25,10 @@ def safe_plan_feedback(code: PlanErrorCode) -> str:
 
 @dataclass(frozen=True)
 class PlanningOutcome:
-    validated: ValidatedPlan
+    validated: ValidatedPlan | None
     plan_retry_count: int
     retry_errors: tuple[str, ...]
+    boundary_answer: BoundaryAnswer | None = None
 
 
 def plan_with_retries(
@@ -52,11 +55,16 @@ def plan_with_retries(
         attempt = plan_in.model_copy(update={"ctx": ctx})
         try:
             try:
-                plan = planner.propose_plan(attempt, retry_feedback=feedback, retry_index=plan_retry_count)
+                proposal = planner.propose_plan(attempt, retry_feedback=feedback, retry_index=plan_retry_count)
             except Exception:
                 raise PlanValidationError("SCHEMA_INVALID", _RETRY_MESSAGES["SCHEMA_INVALID"]) from None
+            if isinstance(proposal, TerminalDecision):
+                boundary_answer = validate_decision(proposal, ctx=ctx, profiles=profiles)
+                return PlanningOutcome(None, plan_retry_count, tuple(retry_errors), boundary_answer)
+            if not isinstance(proposal, PlanOut):
+                raise PlanValidationError("SCHEMA_INVALID", _RETRY_MESSAGES["SCHEMA_INVALID"])
             validated = validate_plan(
-                plan, ctx=ctx, profiles=profiles,
+                proposal, ctx=ctx, profiles=profiles,
                 authorized_period_end_overrides=authorized_period_end_overrides,
                 allow_explicit_zero_risk_free=allow_explicit_zero_risk_free,
             )

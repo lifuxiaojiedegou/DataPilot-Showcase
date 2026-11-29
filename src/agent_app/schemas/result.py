@@ -3,7 +3,7 @@ from typing import Annotated, Literal, Self
 from pydantic import Field, StringConstraints, field_validator, model_validator
 
 from .common import (
-    Context, Contract, Count, Currency, DecimalStr, Ids, IdStr, OmittableFieldsContract,
+    Context, Contract, Count, Currency, DecimalStr, FieldValue, Ids, IdStr, OmittableFieldsContract,
     Sha256Str, VerificationLevel,
 )
 from .plan import BasisCard, BoundaryPair, ChartSpec
@@ -112,6 +112,45 @@ class CompletedAnswer(Contract):
     status: Literal["completed", "degraded"]
     blocks: Annotated[list[AnswerBlock], Field(max_length=8)]
     published: Published
+
+
+class BoundaryObservation(Contract):
+    field: IdStr
+    value: FieldValue | Annotated[list[FieldValue], Field(max_length=100)]
+    unit: Annotated[str, StringConstraints(min_length=1, max_length=24)] | None
+
+
+class BoundaryDetails(OmittableFieldsContract):
+    missing_fields: Ids = None
+    clarification_fields: Ids = None
+    matched_rows: Count = None
+    observed_fields: Annotated[list[BoundaryObservation], Field(max_length=16)] = None
+
+
+class BoundaryAnswer(Contract):
+    outcome: BoundaryPair
+    details: BoundaryDetails
+    published: Published | None
+
+    @model_validator(mode="after")
+    def _valid_boundary_details(self) -> Self:
+        if self.outcome.reason_code == "missing_field":
+            if not self.details.missing_fields:
+                raise ValueError("missing_field requires non-empty missing_fields")
+        if self.outcome.status == "empty":
+            if self.details.matched_rows is not None and self.details.matched_rows != 0:
+                raise ValueError("empty boundary requires matched_rows == 0 when provided")
+        if self.outcome.reason_code == "ambiguous_metric":
+            if not self.details.clarification_fields:
+                raise ValueError("ambiguous_metric requires non-empty clarification_fields")
+        if self.details.observed_fields is not None:
+            names = [item.field for item in self.details.observed_fields]
+            if len(set(names)) != len(names):
+                raise ValueError("observed_fields must have unique field names")
+        return self
+
+
+Answer = CompletedAnswer | BoundaryAnswer
 
 
 class SynthesisIn(Contract):

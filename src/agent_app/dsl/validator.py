@@ -11,8 +11,8 @@ from typing import Literal
 
 from agent_app.runtime_core.metrics import METRIC_REGISTRY, metric_output_kind
 from agent_app.schemas import (
-    Alignment, BasisCard, Calendar, Context, Filter, Kind, OutputSpec, PerItemFilter, PlanOut,
-    ProfileOut, Step,
+    Alignment, BasisCard, BoundaryAnswer, BoundaryDetails, BoundaryPair, BoundaryRule, Calendar,
+    Context, Filter, Kind, OutputSpec, PerItemFilter, PlanOut, ProfileOut, Step, TerminalDecision,
 )
 
 _NUMERIC_KINDS = {"integer", "decimal"}
@@ -325,14 +325,14 @@ def _step_schema(step: Step, schema: dict[str, Kind], calendar_schema: Mapping[s
 
 def _validate_result(
     result: OutputSpec, schemas: Mapping[str, dict[str, Kind]], result_refs: Mapping[str, ColumnRef],
-    unit_checks: Sequence[UnitCheck], count_refs: set[ColumnRef],
+    unit_checks: Sequence[UnitCheck], count_refs: set[ColumnRef], *, has_boundary: bool,
 ) -> None:
-    if result.kind == "decision":
-        raise PlanValidationError("POLICY_DENIED", "Decision results are outside M2")
+    if result.kind == "decision" and not has_boundary:
+        raise PlanValidationError("SCHEMA_INVALID", "Decision output requires a BoundaryRule")
     schema = schemas.get(result.source)
     if schema is None:
         raise PlanValidationError("SCHEMA_INVALID", "The result must reference a plan step")
-    if not result.fields:
+    if not result.fields and result.kind != "decision":
         raise PlanValidationError("SCHEMA_INVALID", "The result needs at least one output field")
     fields = {item.field for item in result.fields}
     if len(fields) != len(result.fields):
@@ -341,7 +341,7 @@ def _validate_result(
     for item in result.fields:
         if item.type not in _OUTPUT_TYPES[_column(schema, item.source_field)]:
             raise PlanValidationError("TYPE_ERROR", "An output field type does not match its source column kind")
-        if result.kind == "scalar" and item.type not in _NUMERIC_FIELD_TYPES and item.unit is not None:
+        if result.kind in {"scalar", "decision"} and item.type not in _NUMERIC_FIELD_TYPES and item.unit is not None:
             raise PlanValidationError("TYPE_ERROR", "Non-numeric scalar fields must have no unit")
         if item.unit is not None:
             declared_units.setdefault(result_refs[item.source_field], set()).add(item.unit)
@@ -357,6 +357,8 @@ def _validate_result(
             raise PlanValidationError("TYPE_ERROR", f"{label} operands{output_label} must have compatible units")
     if not fields.issuperset(result.key_columns) or any(key.column_id not in fields for key in result.order_by):
         raise PlanValidationError("COLUMN_MISMATCH", "Result keys and order must refer to output field names")
+    if result.kind == "decision" and (result.key_columns or result.order_by):
+        raise PlanValidationError("SCHEMA_INVALID", "Decision output cannot declare key_columns or order_by")
     if result.kind == "table" and not result.key_columns:
         raise PlanValidationError("SCHEMA_INVALID", "A table result needs at least one key column")
 
@@ -454,6 +456,101 @@ def _basis_card(plan: PlanOut, reachable_steps: Sequence[Step]) -> BasisCard:
     )
 
 
+_PLANNING_BOUNDARIES = frozenset({
+    ("refused", "missing_field"),
+    ("refused", "unsupported_forecast"),
+    ("clarification", "ambiguous_metric"),
+})
+_BOUNDARY_OUTCOME_BY_WHEN = {
+    "empty_rows": ("empty", "no_matching_rows"),
+    "zero_average_equity": ("undefined", "zero_denominator"),
+    "no_filing_at_cutoff": ("unavailable", "no_published_report"),
+}
+
+
+def validate_decision(
+    decision: TerminalDecision, *, ctx: Context, profiles: Mapping[str, ProfileOut],
+) -> BoundaryAnswer:
+    authorized = {dataset.id for dataset in ctx.datasets}
+    for dataset_id, profile in profiles.items():
+        if dataset_id not in authorized or profile.dataset_id != dataset_id:
+            raise PlanValidationError("POLICY_DENIED", "A profile does not match an authorized dataset")
+    pair = (decision.decision.status, decision.decision.reason_code)
+    if pair not in _PLANNING_BOUNDARIES:
+        raise PlanValidationError(
+            "POLICY_DENIED", "Execution-time boundaries must be verified through DSL execution",
+        )
+    if pair == ("refused", "missing_field"):
+        if not decision.detail_ids:
+            raise PlanValidationError("SCHEMA_INVALID", "missing_field decision requires at least one missing field ID")
+        present = {
+            token
+            for profile in profiles.values()
+            for column in profile.columns
+            for token in (column.id.casefold(), column.label.strip().casefold())
+        }
+        if any(field_id.casefold() in present for field_id in decision.detail_ids):
+            raise PlanValidationError("SCHEMA_INVALID", "Claimed missing field exists in an authorized dataset")
+        details = BoundaryDetails(missing_fields=list(decision.detail_ids))
+    elif pair == ("refused", "unsupported_forecast"):
+        if decision.detail_ids:
+            raise PlanValidationError("SCHEMA_INVALID", "unsupported_forecast decision requires empty detail_ids")
+        details = BoundaryDetails()
+    else:
+        if not decision.detail_ids:
+            raise PlanValidationError("SCHEMA_INVALID", "ambiguous_metric decision requires clarification fields")
+        details = BoundaryDetails(clarification_fields=list(decision.detail_ids))
+    return BoundaryAnswer(outcome=decision.decision, details=details, published=None)
+
+
+def _validate_boundary(
+    boundary: BoundaryRule,
+    *,
+    plan: PlanOut,
+    reachable_ids: set[str],
+    step_schemas: Mapping[str, dict[str, Kind]],
+    step_datasets: Mapping[str, frozenset[str]],
+    published_at_filtered: set[str],
+    profiles: Mapping[str, ProfileOut],
+) -> None:
+    if boundary.step_id not in step_schemas or boundary.step_id not in reachable_ids:
+        raise PlanValidationError("SCHEMA_INVALID", "BoundaryRule must reference a reachable plan step")
+    expected_pair = _BOUNDARY_OUTCOME_BY_WHEN[boundary.when]
+    if (boundary.outcome.status, boundary.outcome.reason_code) != expected_pair:
+        raise PlanValidationError("SCHEMA_INVALID", "BoundaryRule outcome does not match its trigger condition")
+    if plan.result.kind not in {"scalar", "decision"}:
+        raise PlanValidationError("SCHEMA_INVALID", "BoundaryRule requires scalar or decision output")
+    step = next(item for item in plan.steps if item.id == boundary.step_id)
+    if boundary.when == "zero_average_equity":
+        if boundary.observed_field is None:
+            raise PlanValidationError("SCHEMA_INVALID", "zero_average_equity requires observed_field")
+        if _column(step_schemas[boundary.step_id], boundary.observed_field) not in _NUMERIC_KINDS:
+            raise PlanValidationError("TYPE_ERROR", "zero_average_equity observed_field must be numeric")
+        roe_aux = {
+            call.auxiliary_outputs[0]
+            for call in (step.options.metrics if step.op == "metric" else ())
+            if call.name == "roe" and call.auxiliary_outputs
+        }
+        if boundary.observed_field not in roe_aux:
+            raise PlanValidationError(
+                "SCHEMA_INVALID", "zero_average_equity must observe an roe average equity auxiliary output",
+            )
+    else:
+        if boundary.observed_field is not None:
+            raise PlanValidationError("SCHEMA_INVALID", f"{boundary.when} requires null observed_field")
+    if boundary.when == "no_filing_at_cutoff":
+        has_financial = any(
+            {"period_end", "published_at"}.issubset(
+                column.label.strip().lower() for column in profiles[dataset_id].columns
+            )
+            for dataset_id in step_datasets[boundary.step_id]
+        )
+        if not has_financial or boundary.step_id not in published_at_filtered:
+            raise PlanValidationError(
+                "POLICY_DENIED", "no_filing_at_cutoff requires a financial table filtered on published_at",
+            )
+
+
 def validate_plan(
     plan: PlanOut, *, ctx: Context, profiles: Mapping[str, ProfileOut],
     authorized_period_end_overrides: frozenset[str] = frozenset(),
@@ -463,8 +560,6 @@ def validate_plan(
     for dataset_id, profile in profiles.items():
         if dataset_id not in authorized or profile.dataset_id != dataset_id:
             raise PlanValidationError("POLICY_DENIED", "A profile does not match an authorized dataset")
-    if plan.boundary is not None:
-        raise PlanValidationError("POLICY_DENIED", "Boundary rules are outside M2")
 
     step_schemas: dict[str, dict[str, Kind]] = {}
     step_provenance: dict[str, dict[str, ColumnOrigin]] = {}
@@ -488,6 +583,13 @@ def validate_plan(
         )
     used_datasets: dict[str, None] = {}
     single_row_steps: set[str] = set()
+    published_at_filtered: set[str] = set()
+    published_at_origins = {
+        (dataset_id, column.id)
+        for dataset_id, profile in profiles.items()
+        for column in profile.columns
+        if column.label.strip().lower() == "published_at"
+    }
     plan_step_ids = {step.id for step in plan.steps}
     if len(plan_step_ids) != len(plan.steps) or plan_step_ids & authorized:
         raise PlanValidationError("SCHEMA_INVALID", "Step IDs must be distinct from each other and from dataset IDs")
@@ -605,11 +707,30 @@ def validate_plan(
         preserves_rows = step.op in {"select", "sort"} or mode == "row" or (
             step.op == "period_shift" and step.options.period_shift.keep_unmatched
         )
+        if source in published_at_filtered or (
+            step.op == "filter"
+            and any(
+                input_origins.get(pred.column_id) in published_at_origins
+                and pred.operator in {"lt", "lte", "eq"}
+                for pred in step.options.filters
+            )
+        ):
+            published_at_filtered.add(step.id)
         if whole_table or (preserves_rows and source in single_row_steps):
             single_row_steps.add(step.id)
 
-    _validate_result(plan.result, step_schemas, column_refs.get(plan.result.source, {}), unit_checks, count_refs)
-    if plan.result.kind == "scalar" and plan.result.source not in single_row_steps:
+    _validate_result(
+        plan.result, step_schemas, column_refs.get(plan.result.source, {}), unit_checks, count_refs,
+        has_boundary=plan.boundary is not None,
+    )
+    if plan.boundary is not None:
+        _validate_boundary(
+            plan.boundary, plan=plan, reachable_ids=reachable_ids, step_schemas=step_schemas,
+            step_datasets=step_datasets, published_at_filtered=published_at_filtered, profiles=profiles,
+        )
+    if (plan.result.kind == "scalar" or (plan.result.kind == "decision" and plan.result.fields)) and (
+        plan.result.source not in single_row_steps
+    ):
         raise PlanValidationError("SCHEMA_INVALID", "Scalar output requires a whole-table aggregate or metric without group_by")
     basis_card = _basis_card(plan, reachable_steps)
     canonical_plan = json.dumps(plan.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), ensure_ascii=False)

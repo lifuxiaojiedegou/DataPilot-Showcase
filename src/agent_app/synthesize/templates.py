@@ -7,7 +7,10 @@ from itertools import islice
 from pathlib import Path
 
 from agent_app.runtime_core.dsl_engine import reachable_source_ids
-from agent_app.schemas import AnswerBlock, CompletedAnswer, EvidenceRef, Filter, PlanOut, ResultManifest, Step
+from agent_app.schemas import (
+    Answer, AnswerBlock, BoundaryAnswer, BoundaryDetails, BoundaryObservation, CompletedAnswer,
+    EvidenceRef, Filter, PlanOut, ResultManifest, Step,
+)
 from agent_app.verify.verifier import VerificationError, VerifiedBundle
 
 _OPERATORS = {
@@ -199,14 +202,60 @@ def _table_diagnostics(entry: dict, limit: int) -> str:
     return prefix + details + suffix
 
 
-def synthesize_answer(bundle: VerifiedBundle) -> CompletedAnswer:
+def _boundary_answer(
+    bundle: VerifiedBundle, manifest: ResultManifest, plan: PlanOut, replay: dict,
+) -> BoundaryAnswer:
+    assert manifest.boundary is not None
+    metrics = {fact.metric_id: fact for fact in manifest.metrics}
+    observations = []
+    for field in plan.result.fields:
+        if field.type in {"string", "boolean"}:
+            value = replay["scalar_fields"][field.field]["value"]
+        else:
+            raw = metrics[field.field].canonical_value
+            if raw is None:
+                value = None
+            elif field.type == "integer":
+                value = int(raw)
+            elif field.type == "number":
+                value = float(raw)
+            else:
+                value = raw
+        observations.append(BoundaryObservation(field=field.field, value=value, unit=field.unit))
+    details_kwargs: dict[str, object] = {}
+    if manifest.boundary.status == "empty":
+        details_kwargs["matched_rows"] = 0
+    if observations:
+        details_kwargs["observed_fields"] = observations
+    published = bundle.published.model_copy(update={
+        "metric_ids": [fact.metric_id for fact in manifest.metrics],
+        "table_ids": [record.id for record in manifest.tables],
+        "chart_ids": [record.id for record in manifest.charts],
+        "warning_codes": manifest.warnings,
+        "verification_level": manifest.verification_level,
+        "basis_card": manifest.basis_card,
+    })
+    return BoundaryAnswer(
+        outcome=manifest.boundary,
+        details=BoundaryDetails(**details_kwargs),
+        published=published,
+    )
+
+
+def synthesize_answer(bundle: VerifiedBundle) -> Answer:
     directory = bundle.published_dir
     manifest = ResultManifest.model_validate_json(_verified_file(directory / "manifest.json", bundle.published.result_sha256))
     replay = json.loads(_verified_file(directory / "replay.json", bundle.replay_sha256))
     plan = PlanOut.model_validate(replay["plan"])
+    if manifest.boundary is not None:
+        return _boundary_answer(bundle, manifest, plan, replay)
     reachable = reachable_source_ids(replay["plan"])
     audit_entries = replay.get("step_audit", [])
-    step_audit = {entry["step_id"]: entry for entry in audit_entries if entry["op"] != "metric_diagnostics"}
+    step_audit = {
+        entry["step_id"]: entry
+        for entry in audit_entries
+        if entry["op"] not in {"metric_diagnostics", "boundary"}
+    }
     blocks = [_basis_block(bundle, manifest, plan, reachable, step_audit)]
     if plan.result.kind == "scalar":
         blocks.extend(_scalar_blocks(bundle, manifest, plan, replay))

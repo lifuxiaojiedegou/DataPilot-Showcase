@@ -5,25 +5,26 @@ from .common import (
     Kind, Sha256Str, VerificationLevel,
 )
 from .plan import (
-    AggregateItem, Alignment, BasisCard, BoundaryPair, BoundaryRule, Calendar,
-    ChartSpec, Cleaning, Deduplication, DslRunIn, FillRule, Filter, MetricCall,
-    MetricName, Options, OutputSpec, PerItemFilter, PeriodShift, PlanIn, PlanOut,
-    ResultField, RiskFree, SortKey, Step,
+    AggregateItem, Alignment, BasisCard, BoundaryPair, BoundaryReasonCode, BoundaryRule,
+    BoundaryStatus, Calendar, ChartSpec, Cleaning, Deduplication, DslRunIn, FillRule, Filter,
+    MetricCall, MetricName, Options, OutputSpec, PerItemFilter, PeriodShift, PlanDecision,
+    PlanIn, PlanOut, ResultField, RiskFree, SortKey, Step, TerminalDecision,
 )
 from .profile import ProfileIn, ProfileOut
 from .result import (
-    AnswerBlock, ArtifactRecord, CompletedAnswer, EvidenceRef, MetricFact,
-    Published, ResultManifest, RunOut, SynthesisIn, VerifyIn,
+    Answer, AnswerBlock, ArtifactRecord, BoundaryAnswer, BoundaryDetails, BoundaryObservation,
+    CompletedAnswer, EvidenceRef, MetricFact, Published, ResultManifest, RunOut, SynthesisIn,
+    VerifyIn,
 )
 
 __all__ = [
-    "AggregateItem", "Alignment", "AnswerBlock", "ArtifactRecord", "BasisCard",
-    "BoundaryPair", "BoundaryRule", "Calendar", "ChartSpec", "Cleaning", "Column",
-    "CompletedAnswer", "Context", "Dataset", "DecimalStr", "Deduplication",
-    "DslRunIn", "EvidenceRef", "Failure", "FailureCode", "FieldValue", "FillRule",
-    "Filter", "IdStr", "Kind", "MetricCall", "MetricFact", "MetricName", "Options",
-    "OutputSpec", "PerItemFilter", "PeriodShift", "PlanIn", "PlanOut", "ProfileIn",
-    "ProfileOut", "Published", "ResultField", "ResultManifest", "RiskFree",
-    "RunOut", "Sha256Str", "SortKey", "Step", "SynthesisIn", "VerificationLevel",
-    "VerifyIn",
+    "AggregateItem", "Alignment", "Answer", "AnswerBlock", "ArtifactRecord", "BasisCard",
+    "BoundaryAnswer", "BoundaryDetails", "BoundaryObservation", "BoundaryPair",
+    "BoundaryReasonCode", "BoundaryRule", "BoundaryStatus", "Calendar", "ChartSpec", "Cleaning",
+    "Column", "CompletedAnswer", "Context", "Dataset", "DecimalStr", "Deduplication", "DslRunIn",
+    "EvidenceRef", "Failure", "FailureCode", "FieldValue", "FillRule", "Filter", "IdStr", "Kind",
+    "MetricCall", "MetricFact", "MetricName", "Options", "OutputSpec", "PerItemFilter",
+    "PeriodShift", "PlanDecision", "PlanIn", "PlanOut", "ProfileIn", "ProfileOut", "Published",
+    "ResultField", "ResultManifest", "RiskFree", "RunOut", "Sha256Str", "SortKey", "Step",
+    "SynthesisIn", "TerminalDecision", "VerificationLevel", "VerifyIn",
 ]

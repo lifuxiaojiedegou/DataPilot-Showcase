@@ -258,12 +258,16 @@ _BOUNDARY_STATUS = {
 }
 
 
+BoundaryStatus = Literal["refused", "empty", "undefined", "clarification", "unavailable"]
+BoundaryReasonCode = Literal[
+    "missing_field", "unsupported_forecast", "no_matching_rows", "zero_denominator",
+    "ambiguous_metric", "no_published_report",
+]
+
+
 class BoundaryPair(Contract):
-    status: Literal["refused", "empty", "undefined", "clarification", "unavailable"]
-    reason_code: Literal[
-        "missing_field", "unsupported_forecast", "no_matching_rows", "zero_denominator",
-        "ambiguous_metric", "no_published_report",
-    ]
+    status: BoundaryStatus
+    reason_code: BoundaryReasonCode
 
     @model_validator(mode="after")
     def _valid_pair(self) -> Self:
@@ -317,6 +321,15 @@ class PlanOut(Contract):
     steps: Annotated[list[Step], Field(min_length=1, max_length=20)]
     result: OutputSpec
     boundary: BoundaryRule | None
+
+
+class TerminalDecision(Contract):
+    route: Literal["decision"]
+    decision: BoundaryPair
+    detail_ids: Ids
+
+
+PlanDecision = PlanOut | TerminalDecision
 
 
 class DslRunIn(Contract):

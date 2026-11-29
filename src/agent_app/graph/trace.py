@@ -5,11 +5,12 @@ import re
 from pathlib import Path
 from typing import Literal
 
-from agent_app.schemas import FailureCode, VerificationLevel
+from agent_app.schemas import BoundaryReasonCode, FailureCode, VerificationLevel
 
 StateName = Literal["PROFILE", "PLAN", "DSL_RUN", "VERIFY", "SYNTHESIZE"]
 EventName = Literal["enter", "exit", "retry", "terminal"]
 EventStatus = Literal["running", "completed", "failed", "retrying"]
+RouteName = Literal["dsl", "python", "decision"]
 
 
 class TraceWriter:
@@ -32,8 +33,8 @@ class TraceWriter:
         event: EventName,
         status: EventStatus,
         plan_retry_count: int,
-        reason_code: FailureCode | None,
-        route: Literal["dsl"] | None,
+        reason_code: FailureCode | BoundaryReasonCode | None,
+        route: RouteName | None,
         verification_level: VerificationLevel | None,
         started_at_utc: str,
         duration_ms: float | None,
