@@ -12,18 +12,20 @@ from unittest.mock import Mock
 import pytest
 
 from agent_app import eval_adapter
+from agent_app.dsl.validator import PlanValidationError
 from agent_app.eval_adapter import (
     L1_TASK_IDS, build_attempt_from_bundle, build_run_entry, build_submission, extract_extra_claims,
     numeric_result, run_l1_benchmark,
 )
 from agent_app.graph import m1_graph
 from agent_app.planner.fixtures import L1FixturePlanner
+from agent_app.planner.service import plan_with_retries
 from agent_app.runtime_core import dsl_engine
 from agent_app.runtime_core.profile import profile_csv_path
 from agent_app.sandbox.collector import collect_outputs
 from agent_app.sandbox.executor import RunResult, SandboxExecutor, SandboxInfraError
 from agent_app.sandbox.profile_runner import ProfileExecutionError, ProfileRunResult
-from agent_app.schemas import AnswerBlock, ProfileOut
+from agent_app.schemas import AnswerBlock, PlanOut, ProfileOut
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import IntakeError, ingest_csv
 from agent_app.verify import verifier
@@ -167,6 +169,64 @@ def graph_args(local_runner):
         **options, session_id="test", question="L1-01", dataset_records=[record],
         planner=Mock(wraps=L1FixturePlanner()), run_id="run_budget_test",
     )
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_graph_and_planner_enforce_period_end_override_authorization(local_runner, tmp_path, approved):
+    options, _, _ = local_runner
+    records = []
+    for dataset_id, csv in [
+        ("observations", "key,date\na,2025-01-02\n"),
+        ("financial", "key,period_end,published_at,value\na,2025-01-01,2025-01-03,7\n"),
+    ]:
+        path = tmp_path / f"{dataset_id}.csv"
+        path.write_text(csv, encoding="utf-8")
+        records.append(ingest_csv(
+            path, options["store"], options["inputs_root"], session_id="test", dataset_id=dataset_id,
+        ))
+    proposal = PlanOut.model_validate({
+        "route": "dsl", "boundary": None,
+        "steps": [{
+            "id": "aligned", "op": "align", "inputs": ["observations", "financial"], "columns": ["c04"],
+            "options": {"alignment": {
+                "mode": "asof_backward", "left_keys": ["c01"], "right_keys": ["c01"],
+                "left_time": "c02", "right_time": "c02", "tolerance_calendar_days": 1,
+                "keep_unmatched": True, "period_end_override_id": "review_approved",
+            }},
+        }],
+        "result": {
+            "kind": "table", "source": "aligned", "key_columns": ["key"], "order_by": [], "chart": None,
+            "fields": [
+                {"field": "key", "source_field": "c01", "type": "string", "unit": None, "nullable": False},
+                {"field": "value", "source_field": "right__c04", "type": "integer", "unit": None, "nullable": True},
+            ],
+        },
+    })
+    planner = Mock()
+    planner.propose_plan.return_value = proposal
+    authorization = {"authorized_period_end_overrides": frozenset({"review_approved"})} if approved else {}
+    outcome = m1_graph.run_m1_graph(
+        **options, session_id="test", question="Join observations to financial data", planner=planner,
+        dataset_records=records, max_plan_retries=0, **authorization,
+    )
+    plan_in = planner.propose_plan.call_args.args[0]
+    profiles = {
+        record.dataset_id: ProfileOut.model_validate(
+            profile_csv_path(record.stored_path, dataset_id=record.dataset_id, profile_id="prof_test")
+        ) for record in records
+    }
+    if approved:
+        assert outcome.status == "completed"
+        assert outcome.bundle.table_data["rows"] == [{"key": "a", "value": 7}]
+        assert outcome.bundle.manifest.basis_card.warning_codes == ["look_ahead_override"]
+        planning = plan_with_retries(planner, plan_in, profiles=profiles, max_retries=0, **authorization)
+        assert planning.validated.basis_card.warning_codes == ["look_ahead_override"]
+    else:
+        assert outcome.failure.code == "POLICY_DENIED"
+        assert outcome.dsl_run_count == 0
+        with pytest.raises(PlanValidationError) as exc:
+            plan_with_retries(planner, plan_in, profiles=profiles, max_retries=0)
+        assert exc.value.code == "POLICY_DENIED"
 
 
 @pytest.mark.parametrize(

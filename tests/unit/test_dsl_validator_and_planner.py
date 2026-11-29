@@ -104,11 +104,14 @@ def test_select_columns(planning_inputs, columns, code):
 @pytest.mark.parametrize(
     ("op", "options"),
     [
-        ("fillna", {"fill": [{"column_id": "c04", "value": "缺失"}]}),
+        ("period_shift", {"period_shift": {
+            "period_column": "c02", "group_keys": [], "unit": "month", "direction": "previous",
+            "offset": 1, "columns": ["c06"], "aliases": ["previous_amount"], "keep_unmatched": False,
+        }}),
         ("metric", {"metrics": [{"output": "total", "name": "sum", "fields": ["c06"], "auxiliary_outputs": []}]}),
     ],
 )
-def test_non_m1_operations_are_denied(planning_inputs, op, options):
+def test_operations_outside_m2_are_denied(planning_inputs, op, options):
     plan_in, profiles = planning_inputs
     payload = _dump_plan(plan_in)
     payload["steps"][0].update(op=op, options=options)

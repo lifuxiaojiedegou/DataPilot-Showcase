@@ -18,8 +18,11 @@ from typing import Literal
 from pydantic import ValidationError
 
 from agent_app.dsl.validator import ValidatedPlan
-from agent_app.runtime_core.dsl_engine import DSL_ENGINE_VERSION, timestamp_sort_key
-from agent_app.runtime_core.tabular import SUPPORTED_PARSER_PROFILES
+from agent_app.runtime_core.dsl_engine import (
+    DSL_ENGINE_VERSION, _is_row_preserving_post_aggregate, _match_coverage,
+    reachable_source_ids, timestamp_sort_key,
+)
+from agent_app.runtime_core.tabular import MAX_ROWS, SUPPORTED_PARSER_PROFILES
 from agent_app.sandbox.collector import CollectedOutput, OutputRejected, _parse_json, _verify_png
 from agent_app.sandbox.dsl_runner import DslRunOutcome
 from agent_app.schemas import ArtifactRecord, Dataset, Kind, OutputSpec, Published, ResultField, ResultManifest
@@ -109,10 +112,15 @@ def _audit_scalar(manifest: ResultManifest, validated: ValidatedPlan, summary: d
     if summary.keys() != {"kind", "status", "fields"}:
         raise VerificationError("SCHEMA_INVALID", "Scalar summary has unexpected fields")
     steps = {step.id: step for step in validated.plan.steps}
-    aggregate = steps[spec.source]
-    while aggregate.op in {"select", "sort"}:
-        aggregate = steps[aggregate.inputs[0]]
-    count_columns = {item.output for item in aggregate.options.aggregations if item.reducer == "count"}
+    count_columns = {field.source_field for field in spec.fields}
+    source = steps[spec.source]
+    while source.op in {"select", "sort", "metric"}:
+        if source.op in {"select", "metric"}:
+            count_columns.intersection_update(source.columns)
+        source = steps[source.inputs[0]]
+    count_columns.intersection_update(
+        item.output for item in source.options.aggregations if item.reducer == "count"
+    )
     scalar_fields = {}
     for field in spec.fields:
         entry, fact = entries[field.field], facts[field.field]
@@ -120,7 +128,6 @@ def _audit_scalar(manifest: ResultManifest, validated: ValidatedPlan, summary: d
             not isinstance(entry, dict)
             or entry.keys() != {"value", "unit", "row_count"}
             or entry["unit"] != field.unit
-            or not _valid_cell(entry["value"], field)
             or type(entry["row_count"]) is not int
             or entry["row_count"] < 0
             or fact.source_step_id != spec.source
@@ -131,6 +138,17 @@ def _audit_scalar(manifest: ResultManifest, validated: ValidatedPlan, summary: d
         ):
             raise VerificationError("SCHEMA_INVALID", "A scalar value or metric does not match its field contract")
         value, canonical_value = entry["value"], fact.canonical_value
+        if field.source_field in count_columns and (
+            fact.status != "ok"
+            or value is None
+            or canonical_value is None
+            or Decimal(canonical_value) != fact.row_count
+        ):
+            raise VerificationError(
+                "INVARIANT_VIOLATION", "Count metrics cannot be unavailable or disagree with row count"
+            )
+        if not _valid_cell(value, field):
+            raise VerificationError("SCHEMA_INVALID", "A scalar value or metric does not match its field contract")
         if value is None:
             matches = fact.status == "unavailable"
         elif fact.status != "ok" or not _canonical_decimal(canonical_value):
@@ -141,10 +159,7 @@ def _audit_scalar(manifest: ResultManifest, validated: ValidatedPlan, summary: d
             matches = field.type in {"integer", "decimal"} and str(value) == canonical_value
         if not matches:
             raise VerificationError("INVARIANT_VIOLATION", "A scalar value disagrees with its metric evidence")
-        if fact.row_count != entry["row_count"] or (
-            fact.status == "ok" and field.source_field in count_columns
-            and Decimal(canonical_value) != fact.row_count
-        ):
+        if fact.row_count != entry["row_count"]:
             raise VerificationError("INVARIANT_VIOLATION", "A scalar row count disagrees with its metric evidence")
         scalar_fields[field.field] = {"value": value, "unit": entry["unit"]}
     return scalar_fields
@@ -237,6 +252,18 @@ def _audit_table(validated: ValidatedPlan, summary: dict, output: CollectedOutpu
         or summary != {"kind": "table", "status": "ok", "total_rows": total, "truncated": truncated}
     ):
         raise VerificationError("SCHEMA_INVALID", "Table metadata does not match the output plan")
+    steps = {step.id: step for step in validated.plan.steps}
+    source = steps[spec.source]
+    while _is_row_preserving_post_aggregate(
+        source.op, cleaning_action=source.options.cleaning.action if source.op == "clean" else None,
+    ):
+        source = steps.get(source.inputs[0])
+        if source is None:
+            break
+    if source is not None and source.op == "aggregate" and source.options.group_by and (
+        total > _ROW_LIMIT or truncated
+    ):
+        raise VerificationError("INVARIANT_VIOLATION", "Published grouped aggregate exceeds 1000 groups")
     if len(rows) != min(total, _ROW_LIMIT) or truncated != (total > _ROW_LIMIT):
         raise VerificationError("INVARIANT_VIOLATION", "Table row count or truncation is inconsistent")
     _audit_rows(rows, fields, spec.key_columns, spec, validated.step_schemas[spec.source])
@@ -297,7 +324,7 @@ def _frozen_datasets(
 
 def _audit_manifest(
     outcome: DslRunOutcome, validated: ValidatedPlan, frozen: tuple[tuple[Dataset, int], ...],
-) -> tuple[ResultManifest, dict]:
+) -> tuple[ResultManifest, dict, list[dict]]:
     spec, outputs = validated.plan.result, outcome.outputs
     expected = _ARTIFACT_FILES[spec.kind] | {"result.json"}
     if expected - outputs.keys():
@@ -314,6 +341,7 @@ def _audit_manifest(
     if candidate.get("plan_sha256") != validated.plan_sha256:
         raise VerificationError("INVARIANT_VIOLATION", "Result plan hash does not match the executed plan")
     summary = candidate.pop("output", None)
+    step_audit = _audit_step_evidence(candidate.pop("step_audit", []), validated)
     if (
         not isinstance(summary, dict) or summary.get("kind") != spec.kind or summary.get("status") != "ok"
     ):
@@ -351,7 +379,66 @@ def _audit_manifest(
         )
         if chart.source_table_id != table_id or chart.chart_spec != spec.chart:
             raise VerificationError("INVARIANT_VIOLATION", "Chart evidence does not link to the approved plot data")
-    return manifest, summary
+    return manifest, summary, step_audit
+
+
+def _valid_audit_count(value: object) -> bool:
+    return type(value) is int and 0 <= value <= MAX_ROWS
+
+
+def _audit_step_evidence(entries: object, validated: ValidatedPlan) -> list[dict]:
+    plan = validated.plan
+    reachable = reachable_source_ids(plan.model_dump(mode="json"))
+    required = {}
+    for step in plan.steps:
+        if step.id not in reachable:
+            continue
+        if (
+            step.op == "fillna"
+            or (step.op == "clean" and step.options.cleaning.action == "remove")
+            or (step.op == "align" and step.options.alignment.mode == "asof_backward")
+        ):
+            required[step.id] = step.op
+
+    error = VerificationError("INVARIANT_VIOLATION", "Step audit evidence does not match the approved plan")
+    if not isinstance(entries, list):
+        raise error
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(step_id := entry.get("step_id"), str):
+            raise error
+        op = required.pop(step_id, None)
+        if op is None or entry.get("op") != op:
+            raise error
+        if op == "fillna":
+            filled = entry.get("per_column_filled")
+            valid = (
+                _valid_audit_count(entry.get("affected_rows"))
+                and isinstance(filled, dict)
+                and all(_valid_audit_count(count) for count in filled.values())
+            )
+        elif op == "clean":
+            count, keys = entry.get("removed_count"), entry.get("removed_row_keys")
+            valid = (
+                entry.get("action") == "remove"
+                and _valid_audit_count(count)
+                and isinstance(keys, list)
+                and len(keys) <= min(count, 100)
+                and all(isinstance(key, dict) for key in keys)
+            )
+        else:
+            total = entry.get("total_left_rows")
+            matched, unmatched = entry.get("matched_rows"), entry.get("unmatched_rows")
+            valid = (
+                entry.get("mode") == "asof_backward"
+                and all(_valid_audit_count(count) for count in (total, matched, unmatched))
+                and matched + unmatched == total
+                and entry.get("match_coverage") == _match_coverage(matched, total)
+            )
+        if not valid:
+            raise error
+    if required:
+        raise error
+    return entries
 
 
 def _path_exists(path: Path) -> bool:
@@ -403,7 +490,7 @@ def verify_and_publish(
         outputs = run_outcome.outputs
         spec = validated.plan.result
         frozen = _frozen_datasets(run_outcome, validated, dataset_records)
-        manifest, summary = _audit_manifest(run_outcome, validated, frozen)
+        manifest, summary, step_audit = _audit_manifest(run_outcome, validated, frozen)
         scalar = table = chart = None
         if spec.kind == "scalar":
             scalar = _audit_scalar(manifest, validated, summary)
@@ -426,6 +513,7 @@ def verify_and_publish(
             "dataset_hashes": manifest.dataset_hashes,
             "plan": validated.plan.model_dump(mode="json"),
             "plan_sha256": validated.plan_sha256,
+            "step_audit": step_audit,
             "image_digest": run_outcome.image_digest,
             "engine_digest": manifest.engine_digest,
             "engine_version": DSL_ENGINE_VERSION,

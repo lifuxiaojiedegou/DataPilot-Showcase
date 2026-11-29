@@ -34,6 +34,7 @@ def plan_with_retries(
     *,
     profiles: Mapping[str, ProfileOut],
     max_retries: int = 2,
+    authorized_period_end_overrides: frozenset[str] = frozenset(),
 ) -> PlanningOutcome:
     plan_retry_count = plan_in.ctx.plan_retry_count
     if plan_in.ctx.remaining_ms <= 0:
@@ -53,7 +54,10 @@ def plan_with_retries(
                 plan = planner.propose_plan(attempt, retry_feedback=feedback, retry_index=plan_retry_count)
             except Exception:
                 raise PlanValidationError("SCHEMA_INVALID", _RETRY_MESSAGES["SCHEMA_INVALID"]) from None
-            validated = validate_plan(plan, ctx=ctx, profiles=profiles)
+            validated = validate_plan(
+                plan, ctx=ctx, profiles=profiles,
+                authorized_period_end_overrides=authorized_period_end_overrides,
+            )
         except PlanValidationError as exc:
             if plan_retry_count >= max_retries:
                 raise PlanValidationError(exc.code, exc.hint, plan_retry_count=plan_retry_count) from None

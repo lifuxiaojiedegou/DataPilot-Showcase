@@ -90,6 +90,7 @@ def run_m1_graph(
     global_timeout_ms: int = 180_000,
     run_id: str | None = None,
     started_monotonic: float | None = None,
+    authorized_period_end_overrides: frozenset[str] = frozenset(),
 ) -> GraphRunOutcome:
     started = monotonic() if started_monotonic is None else started_monotonic
     started_utc = datetime.now(timezone.utc).isoformat()
@@ -174,7 +175,10 @@ def run_m1_graph(
         else:
             try:
                 proposal = PlanOut.model_validate(proposal.model_dump() if isinstance(proposal, PlanOut) else proposal)
-                validated = validate_plan(proposal, ctx=ctx, profiles=state["profiles"])
+                validated = validate_plan(
+                    proposal, ctx=ctx, profiles=state["profiles"],
+                    authorized_period_end_overrides=authorized_period_end_overrides,
+                )
             except PlanValidationError as exc:
                 code = exc.code
             except ValidationError:
@@ -203,6 +207,7 @@ def run_m1_graph(
             updates["dsl_outcome"] = run_dsl_plan(
                 executor, store, image_id, session_id=session_id, ctx=ctx,
                 validated=state["validated_plan"], profiles=state["profiles"], inputs_root=inputs_root,
+                authorized_period_end_overrides=authorized_period_end_overrides,
             )
         except DslRunnerError as exc:
             updates["failure"] = _failure("DSL_RUN", exc.code, "DSL execution failed")

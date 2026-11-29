@@ -42,24 +42,28 @@ def _digest(value):
 
 @pytest.fixture
 def executed(tmp_path, monkeypatch):
-    def make(kind, *, empty_sample=False, timestamp_order=False):
+    def make(kind, *, empty_sample=False, timestamp_order=False, csv_inputs=None, edit_plan=None):
         store = RunStore(tmp_path / "runs.sqlite")
         store.init_db()
         in_dir, out_dir = tmp_path / "in", tmp_path / "out"
         in_dir.mkdir()
         out_dir.mkdir()
-        csv = in_dir / "data.csv"
         csv_data = (
             "category,amount\n2026-01-01T00:30:00Z,1.00\n2026-01-01T01:00:00+02:00,2.50\n"
             if timestamp_order else "category,amount\n文具,1.00\n书籍,2.50\n"
         )
-        csv.write_text(csv_data, encoding="utf-8")
-        record = ingest_csv(csv, store, tmp_path / "snapshots", session_id="session", dataset_id="data")
+        records, profiles = [], {}
+        for dataset_id, data in (csv_inputs or {"data": csv_data}).items():
+            csv = in_dir / f"{dataset_id}.csv"
+            csv.write_text(data, encoding="utf-8")
+            records.append(ingest_csv(csv, store, tmp_path / "snapshots", session_id="session", dataset_id=dataset_id))
+            profiles[dataset_id] = ProfileOut.model_validate(
+                profile_csv_path(csv, dataset_id=dataset_id, profile_id=f"profile_{dataset_id}")
+            )
         context = Context(
-            run_id="run_verify", datasets=[record.dataset], policy_id="m1",
+            run_id="run_verify", datasets=[record.dataset for record in records], policy_id="m1",
             remaining_ms=100_000, plan_retry_count=0, heal_count=0,
         )
-        profile = ProfileOut.model_validate(profile_csv_path(csv, dataset_id="data", profile_id="profile"))
         steps = [
             {"id": "s1", "op": "filter", "inputs": ["data"], "columns": [],
              "options": {"filters": [{"column_id": "c02", "operator": "gt", "value": 0}]}},
@@ -92,26 +96,30 @@ def executed(tmp_path, monkeypatch):
                               "unit": None, "nullable": False})
         chart = {"kind": "bar", "step_id": "s2", "x": "c01", "y": "total"} if kind == "chart" else None
         order_by = [{"column_id": "category", "direction": "asc"}] if timestamp_order else []
-        plan = PlanOut.model_validate({
+        plan_data = {
             "route": "dsl", "steps": steps, "boundary": None,
             "result": {"kind": kind, "source": "s2", "fields": fields, "chart": chart,
                        "key_columns": [] if kind == "scalar" else ["category"], "order_by": order_by},
-        })
-        validated = validate_plan(plan, ctx=context, profiles={"data": profile})
+        }
+        if edit_plan is not None:
+            edit_plan(plan_data)
+        plan = PlanOut.model_validate(plan_data)
+        validated = validate_plan(plan, ctx=context, profiles=profiles)
         monkeypatch.setattr(dsl_engine, "_render_bar", _render_test_png)
         dsl_engine.execute_dsl_job({
             "mode": "dsl_run", "run_id": context.run_id, "plan": plan.model_dump(mode="json"),
             "plan_sha256": validated.plan_sha256, "basis_card": validated.basis_card.model_dump(mode="json"),
-            "datasets": [record.dataset.model_dump(mode="json")],
-            "profiles": {"data": profile.model_dump(mode="json")},
+            "datasets": [dataset.model_dump(mode="json") for dataset in context.datasets],
+            "profiles": {dataset_id: profile.model_dump(mode="json") for dataset_id, profile in profiles.items()},
         }, in_dir, out_dir)
-        store.create_run(context.run_id, session_id="session", dataset_id="data", dataset_version=record.version)
+        store.create_run(context.run_id, session_id="session", dataset_id="data", dataset_version=records[0].version)
         outcome = DslRunOutcome(
             context.run_id, "sha256:" + "b" * 64, collect_outputs(out_dir, tmp_path),
             20.0, 5.0, 10.0, 2.0, 3.0,
-            plan_sha256=validated.plan_sha256, dataset_identities=((record.dataset, record.version),),
+            plan_sha256=validated.plan_sha256,
+            dataset_identities=tuple((record.dataset, record.version) for record in records),
         )
-        return outcome, dict(validated=validated, dataset_records=[record],
+        return outcome, dict(validated=validated, dataset_records=records,
                              published_root=tmp_path / "published", store=store)
 
     return make
@@ -364,9 +372,118 @@ def test_count_value_must_match_its_sample_size(executed):
     candidate["output"]["fields"]["row_count"]["row_count"] = 1
     candidate["metrics"][1]["row_count"] = 1
     _replace_json(outcome, "result.json", candidate)
-    with pytest.raises(VerificationError, match="row count disagrees") as error:
+    with pytest.raises(VerificationError, match="disagree with row count") as error:
         verify_and_publish(outcome, **options)
     assert error.value.code == "INVARIANT_VIOLATION"
+
+
+def _difference_step(columns, left, right):
+    return {
+        "id": "difference", "op": "metric", "inputs": ["s2"], "columns": columns,
+        "options": {"metrics": [
+            {"output": "delta", "name": "difference", "fields": [left, right], "auxiliary_outputs": []},
+        ]},
+    }
+
+
+def test_rejects_unavailable_passthrough_count(executed):
+    def add_metric(plan):
+        aggregations = plan["steps"][1]["options"]["aggregations"]
+        aggregations.append({**aggregations[1], "output": "other_count"})
+        plan["steps"].append(_difference_step(["average", "rows"], "rows", "other_count"))
+        plan["result"]["source"] = "difference"
+
+    outcome, options = executed("scalar", empty_sample=True, edit_plan=add_metric)
+    candidate = outcome.outputs["result.json"].json_value
+    candidate["output"]["fields"]["row_count"]["value"] = None
+    candidate["metrics"][1].update(status="unavailable", canonical_value=None, reason_code="no_valid_rows")
+    _replace_json(outcome, "result.json", candidate)
+
+    with pytest.raises(VerificationError, match="Count metrics cannot be unavailable") as error:
+        verify_and_publish(outcome, **options)
+    assert error.value.code == "INVARIANT_VIOLATION"
+
+
+def test_rejects_truncated_grouped_aggregate_through_metric(executed):
+    def add_metric(plan):
+        aggregations = plan["steps"][1]["options"]["aggregations"]
+        aggregations.append({**aggregations[0], "output": "other_total"})
+        plan["steps"].append(_difference_step(["c01", "total"], "total", "other_total"))
+        plan["result"]["source"] = "difference"
+
+    outcome, options = executed("table", edit_plan=add_metric)
+    table = outcome.outputs["table.json"].json_value
+    table.update(total_rows=1001, truncated=True)
+    table["rows"] = [{"category": str(index), "total_amount": "1.00"} for index in range(1000)]
+    _replace_json(outcome, "table.json", table)
+    collected = outcome.outputs["table.json"]
+    candidate = outcome.outputs["result.json"].json_value
+    candidate["tables"][0].update(bytes=len(collected.data), sha256=collected.sha256)
+    candidate["output"].update(total_rows=1001, truncated=True)
+    _replace_json(outcome, "result.json", candidate)
+
+    with pytest.raises(VerificationError, match="Published grouped aggregate exceeds 1000 groups") as error:
+        verify_and_publish(outcome, **options)
+    assert error.value.code == "INVARIANT_VIOLATION"
+
+
+@pytest.mark.parametrize("fault", ["omitted", "duplicate", "unknown", "invalid_count"])
+def test_rejects_invalid_fillna_audit(executed, fault):
+    def add_fillna(plan):
+        plan["steps"].insert(0, {
+            "id": "fill", "op": "fillna", "inputs": ["data"], "columns": [],
+            "options": {"fill": [{"column_id": "c02", "value": 1}]},
+        })
+        plan["steps"][1]["inputs"] = ["fill"]
+
+    outcome, options = executed("table", edit_plan=add_fillna)
+    candidate = outcome.outputs["result.json"].json_value
+    entries = candidate["step_audit"]
+    if fault == "omitted":
+        del candidate["step_audit"]
+    elif fault == "duplicate":
+        entries.append(entries[0].copy())
+    elif fault == "unknown":
+        entries[0]["step_id"] = "s1"
+    else:
+        entries[0]["per_column_filled"]["c02"] = -1
+    _replace_json(outcome, "result.json", candidate)
+
+    with pytest.raises(VerificationError, match="Step audit evidence") as error:
+        verify_and_publish(outcome, **options)
+    assert error.value.code == "INVARIANT_VIOLATION"
+
+
+def test_basis_qualifies_dual_table_filters_and_repeated_aggregate_outputs(executed):
+    def add_right_branch(plan):
+        left_filter, left_aggregate = plan["steps"]
+        predicate = {"column_id": "c03", "operator": "gt", "value": 0}
+        left_filter["options"]["filters"] = [predicate]
+        summary = left_aggregate["options"]["aggregations"][0]
+        summary["filters"] = [predicate]
+        plan["steps"].extend([
+            {**left_filter, "id": "right_filter", "inputs": ["other"]},
+            {**left_aggregate, "id": "right_aggregate", "inputs": ["right_filter"]},
+            {
+                "id": "joined", "op": "align", "inputs": ["s2", "right_aggregate"], "columns": ["total"],
+                "options": {"alignment": {
+                    "mode": "exact", "left_time": "c01", "right_time": "c01", "left_keys": [],
+                    "right_keys": [], "keep_unmatched": False, "tolerance_calendar_days": None,
+                    "period_end_override_id": None,
+                }},
+            },
+        ])
+        plan["result"]["source"] = "joined"
+
+    csv_inputs = {
+        "data": "date,amount,quantity\n2025-01-01,1.00,1\n",
+        "other": "date,amount,quantity\n2025-01-01,2.50,2\n",
+    }
+    outcome, options = executed("table", csv_inputs=csv_inputs, edit_plan=add_right_branch)
+    answer = synthesize_answer(verify_and_publish(outcome, **options))
+    basis = answer.blocks[0].text
+    assert "data.c03 > 0，other.c03 > 0" in basis
+    assert "s2.total 应用 c03 > 0，right_aggregate.total 应用 c03 > 0" in basis
 
 
 def test_timestamp_output_order_is_audited_by_instant(executed):

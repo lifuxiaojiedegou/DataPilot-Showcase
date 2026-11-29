@@ -88,11 +88,15 @@ def run_dsl_plan(
     validated: ValidatedPlan,
     profiles: Mapping[str, ProfileOut],
     inputs_root: Path | None = None,
+    authorized_period_end_overrides: frozenset[str] = frozenset(),
 ) -> DslRunOutcome:
     started = monotonic()
     try:
         plan = validated.plan.model_copy(deep=True)
-        current = validate_plan(plan, ctx=ctx, profiles=profiles)
+        current = validate_plan(
+            plan, ctx=ctx, profiles=profiles,
+            authorized_period_end_overrides=authorized_period_end_overrides,
+        )
         if current != validated:
             raise DslRunnerError("INVARIANT_VIOLATION", "Validated plan changed before execution")
         inputs = {}

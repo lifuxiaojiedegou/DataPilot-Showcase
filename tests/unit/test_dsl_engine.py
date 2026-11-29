@@ -44,6 +44,7 @@ def _execute(plan, context, profile, in_dir, out_dir):
     dsl_engine.execute_dsl_job(ticket, in_dir, out_dir)
     candidate = _read_json(out_dir / "result.json")
     result = candidate.pop("output")
+    assert candidate.pop("step_audit") == []
     return result, ResultManifest.model_validate(candidate)
 
 

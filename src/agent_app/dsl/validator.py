@@ -1,4 +1,4 @@
-"""Check M1 plans against authorized, frozen dataset profiles."""
+"""Check DSL plans against authorized, frozen dataset profiles."""
 
 import hashlib
 import json
@@ -10,10 +10,10 @@ from math import isfinite
 from typing import Literal
 
 from agent_app.schemas import (
-    BasisCard, Context, Filter, Kind, OutputSpec, PerItemFilter, PlanOut, ProfileOut, Step,
+    Alignment, BasisCard, Calendar, Context, Filter, Kind, OutputSpec, PerItemFilter, PlanOut,
+    ProfileOut, Step,
 )
 
-M1_SUPPORTED_OPS = frozenset({"select", "filter", "sort", "aggregate"})
 _NUMERIC_KINDS = {"integer", "decimal"}
 _NUMERIC_FIELD_TYPES = {"integer", "decimal", "number"}
 _ORDERED_KINDS = _NUMERIC_KINDS | {"date", "timestamp", "text"}
@@ -31,9 +31,19 @@ _OPTIONS_BY_OP = {
     "filter": {"filters"},
     "sort": {"order_by"},
     "aggregate": {"group_by", "aggregations"},
+    "deduplicate": {"deduplicate"},
+    "fillna": {"fill"},
+    "calendar_diff": {"calendar", "date_column", "group_by"},
+    "clean": {"cleaning"},
+    "align": {"alignment"},
+    "metric": {"metrics"},
 }
+SUPPORTED_OPS = M2_SUPPORTED_OPS = M1_SUPPORTED_OPS = frozenset(_OPTIONS_BY_OP)
 
 PlanErrorCode = Literal["SCHEMA_INVALID", "COLUMN_MISMATCH", "TYPE_ERROR", "POLICY_DENIED", "BUDGET_EXHAUSTED"]
+ColumnRef = tuple[str, str]
+ColumnOrigin = ColumnRef | None
+_DIFFERENCE_UNIT_ERROR = "Difference operands and output must have compatible units"
 
 
 class PlanValidationError(ValueError):
@@ -92,10 +102,80 @@ def _validate_filters(filters: Sequence[Filter], schema: Mapping[str, Kind]) -> 
             raise PlanValidationError("TYPE_ERROR", "A filter operand does not match its column kind")
 
 
-def _step_schema(step: Step, schema: dict[str, Kind]) -> dict[str, Kind]:
+def _calendar(step: Step) -> Calendar | None:
+    if step.op == "calendar_diff":
+        return step.options.calendar
+    if step.op == "clean" and step.options.cleaning.clean_rule == "calendar_neighbor_spike":
+        return step.options.cleaning.calendar
+    return None
+
+
+def _calendar_groups(
+    schema: Mapping[str, Kind], calendar_schema: Mapping[str, Kind], calendar: Calendar,
+    date_column: str, group_by: Sequence[str], *, excluded: Sequence[str] = (),
+) -> dict[str, Kind]:
+    if _column(calendar_schema, calendar.date_column) != "date" or _column(schema, date_column) != "date":
+        raise PlanValidationError("TYPE_ERROR", "Calendar and input date columns must have date kind")
+    if not 1 <= len(group_by) <= 4 or len(set(group_by)) != len(group_by):
+        raise PlanValidationError("SCHEMA_INVALID", "Calendar operations need one to four distinct group columns")
+    if date_column in group_by or any(column_id in group_by for column_id in excluded):
+        raise PlanValidationError("SCHEMA_INVALID", "Group columns must be distinct from date and value columns")
+    return {column_id: _column(schema, column_id) for column_id in group_by}
+
+
+def _validate_alignment(
+    alignment: Alignment, left_schema: Mapping[str, Kind], right_schema: Mapping[str, Kind],
+    right_origin: ColumnOrigin, right_datasets: frozenset[str],
+    profiles: Mapping[str, ProfileOut], authorized_overrides: frozenset[str],
+) -> None:
+    if len(alignment.left_keys) != len(alignment.right_keys):
+        raise PlanValidationError("SCHEMA_INVALID", "Alignment key lists must have equal lengths")
+    for left_key, right_key in zip(alignment.left_keys, alignment.right_keys):
+        kinds = {_column(left_schema, left_key), _column(right_schema, right_key)}
+        if len(kinds) != 1 and not kinds <= _NUMERIC_KINDS:
+            raise PlanValidationError("TYPE_ERROR", "Alignment key kinds must match or both be numeric")
+    time_kind = _column(left_schema, alignment.left_time)
+    right_time_kind = _column(right_schema, alignment.right_time)
+    if time_kind not in {"date", "timestamp"} or time_kind != right_time_kind:
+        raise PlanValidationError("TYPE_ERROR", "Alignment time columns must share date or timestamp kind")
+
+    override = alignment.period_end_override_id
+    if right_origin is not None:
+        right_datasets = right_datasets | {right_origin[0]}
+    has_financial_dataset = False
+    right_label = None
+    for dataset_id in right_datasets:
+        labels = {column.id: column.label.strip().lower() for column in profiles[dataset_id].columns}
+        if {"period_end", "published_at"}.issubset(labels.values()):
+            has_financial_dataset = True
+            if right_origin is not None and right_origin[0] == dataset_id:
+                right_label = labels[right_origin[1]]
+    if has_financial_dataset:
+        approved_period_end = (
+            alignment.mode == "asof_backward" and right_label == "period_end"
+            and override is not None and override in authorized_overrides
+        )
+        if right_label != "published_at" and not approved_period_end:
+            raise PlanValidationError(
+                "POLICY_DENIED", "Financial alignment must use published_at rather than period_end or alternate dates",
+            )
+    if override is not None and override not in authorized_overrides:
+        raise PlanValidationError("POLICY_DENIED", "period_end_override_id is not authorized for this run")
+
+
+def _align_schema(step: Step, left_schema: dict[str, Kind], right_schema: dict[str, Kind]) -> dict[str, Kind]:
+    result = left_schema.copy()
+    for column_id in step.columns or right_schema:
+        name = f"right__{column_id}"
+        kind = _column(right_schema, column_id)
+        if len(name) > 64 or name in result:
+            raise PlanValidationError("COLUMN_MISMATCH", "An aligned right column is too long or collides")
+        result[name] = kind
+    return result
+
+
+def _step_schema(step: Step, schema: dict[str, Kind], calendar_schema: Mapping[str, Kind]) -> dict[str, Kind]:
     options = step.options
-    if options.model_fields_set != _OPTIONS_BY_OP[step.op]:
-        raise PlanValidationError("SCHEMA_INVALID", "Step options do not match the M1 operation")
     if step.op == "select":
         if not step.columns:
             raise PlanValidationError("SCHEMA_INVALID", "A select step needs at least one column")
@@ -109,6 +189,59 @@ def _step_schema(step: Step, schema: dict[str, Kind]) -> dict[str, Kind]:
         for key in options.order_by:
             _column(schema, key.column_id)
         return schema.copy()
+    if step.op == "deduplicate":
+        rule = options.deduplicate
+        if len(set(rule.keys)) != len(rule.keys):
+            raise PlanValidationError("SCHEMA_INVALID", "Deduplication keys must be distinct")
+        for column_id in rule.keys:
+            _column(schema, column_id)
+        for key in rule.order_by:
+            if _column(schema, key.column_id) not in _ORDERED_KINDS:
+                raise PlanValidationError("TYPE_ERROR", "Deduplication sort columns must have ordered kinds")
+        return schema.copy()
+    if step.op == "fillna":
+        if len({rule.column_id for rule in options.fill}) != len(options.fill):
+            raise PlanValidationError("SCHEMA_INVALID", "Fill rules must target distinct columns")
+        for rule in options.fill:
+            kind = _column(schema, rule.column_id)
+            if not _compatible_operand(rule.value, kind) or (kind == "integer" and type(rule.value) is not int):
+                raise PlanValidationError("TYPE_ERROR", "A fill value does not match its column kind")
+        return schema.copy()
+    if step.op == "calendar_diff":
+        group_kinds = _calendar_groups(
+            schema, calendar_schema, options.calendar, options.date_column, options.group_by,
+        )
+        return {**group_kinds, options.date_column: "date"}
+    if step.op == "clean":
+        rule = options.cleaning
+        if rule.clean_rule != "calendar_neighbor_spike" or rule.action not in {"mark", "remove"}:
+            raise PlanValidationError("POLICY_DENIED", "The cleaning rule or action is outside the M2 allowlist")
+        if len(step.columns) != 1:
+            raise PlanValidationError("SCHEMA_INVALID", "Spike cleaning needs exactly one value column")
+        if _column(schema, step.columns[0]) not in _NUMERIC_KINDS:
+            raise PlanValidationError("TYPE_ERROR", "Spike cleaning requires a numeric value column")
+        _calendar_groups(schema, calendar_schema, rule.calendar, rule.date_column, rule.group_by,
+                         excluded=step.columns)
+        if rule.action == "mark":
+            if "is_spike" in schema:
+                raise PlanValidationError("COLUMN_MISMATCH", "Spike cleaning cannot overwrite is_spike")
+            return {**schema, "is_spike": "boolean"}
+        return schema.copy()
+    if step.op == "metric":
+        result = {column_id: schema[column_id] for column_id in step.columns}
+        for call in options.metrics:
+            if call.name != "difference":
+                raise PlanValidationError("POLICY_DENIED", "The metric is outside the M2 allowlist")
+            if (len(call.fields) != 2 or call.auxiliary_outputs or call.frequency is not None
+                    or call.periods_per_year is not None or call.risk_free is not None):
+                raise PlanValidationError("SCHEMA_INVALID", "Difference requires exactly two fields and no additional parameters")
+            if call.output in result:
+                raise PlanValidationError("COLUMN_MISMATCH", "Metric output columns must be unique")
+            kinds = {_column(schema, column_id) for column_id in call.fields}
+            if not kinds <= _NUMERIC_KINDS:
+                raise PlanValidationError("TYPE_ERROR", "Difference requires numeric fields")
+            result[call.output] = "decimal" if "decimal" in kinds else "integer"
+        return result
 
     result = {column_id: _column(schema, column_id) for column_id in options.group_by}
     for item in options.aggregations:
@@ -118,7 +251,11 @@ def _step_schema(step: Step, schema: dict[str, Kind]) -> dict[str, Kind]:
         kind = _column(schema, item.column) if item.column is not None else None
         if item.reducer in {"count", "count_distinct"}:
             result[item.output] = "integer"
-        elif item.reducer in {"sum", "mean", "median", "quantile"}:
+        elif item.reducer == "sum":
+            if kind not in _NUMERIC_KINDS:
+                raise PlanValidationError("TYPE_ERROR", "The aggregate reducer requires a numeric column")
+            result[item.output] = kind
+        elif item.reducer in {"mean", "median", "quantile"}:
             if kind not in _NUMERIC_KINDS:
                 raise PlanValidationError("TYPE_ERROR", "The aggregate reducer requires a numeric column")
             result[item.output] = "decimal"
@@ -127,22 +264,34 @@ def _step_schema(step: Step, schema: dict[str, Kind]) -> dict[str, Kind]:
     return result
 
 
-def _validate_result(result: OutputSpec, schemas: Mapping[str, dict[str, Kind]]) -> None:
+def _validate_result(
+    result: OutputSpec, schemas: Mapping[str, dict[str, Kind]], result_refs: Mapping[str, ColumnRef],
+    differences: Sequence[tuple[ColumnRef, ColumnRef, ColumnRef]], count_refs: set[ColumnRef],
+) -> None:
+    if result.kind == "decision":
+        raise PlanValidationError("POLICY_DENIED", "Decision results are outside M2")
     schema = schemas.get(result.source)
     if schema is None:
         raise PlanValidationError("SCHEMA_INVALID", "The result must reference a plan step")
-    if result.kind == "decision":
-        raise PlanValidationError("POLICY_DENIED", "Decision results are outside M1")
     if not result.fields:
         raise PlanValidationError("SCHEMA_INVALID", "The result needs at least one output field")
     fields = {item.field for item in result.fields}
     if len(fields) != len(result.fields):
         raise PlanValidationError("COLUMN_MISMATCH", "Output field names must be unique")
+    declared_units: dict[ColumnRef, set[str]] = {}
     for item in result.fields:
         if item.type not in _OUTPUT_TYPES[_column(schema, item.source_field)]:
             raise PlanValidationError("TYPE_ERROR", "An output field type does not match its source column kind")
         if result.kind == "scalar" and item.type not in _NUMERIC_FIELD_TYPES:
             raise PlanValidationError("TYPE_ERROR", "Scalar fields must be representable as numeric metric facts")
+        if item.unit is not None:
+            declared_units.setdefault(result_refs[item.source_field], set()).add(item.unit)
+    for left, right, output in differences:
+        operand_units = [declared_units[ref] for ref in {left, right, output} if ref in declared_units]
+        if (left in count_refs) != (right in count_refs) or (
+            len(operand_units) > 1 and len(set().union(*operand_units)) > 1
+        ):
+            raise PlanValidationError("TYPE_ERROR", _DIFFERENCE_UNIT_ERROR)
     if not fields.issuperset(result.key_columns) or any(key.column_id not in fields for key in result.order_by):
         raise PlanValidationError("COLUMN_MISMATCH", "Result keys and order must refer to output field names")
     if result.kind == "table" and not result.key_columns:
@@ -156,7 +305,7 @@ def _validate_result(result: OutputSpec, schemas: Mapping[str, dict[str, Kind]])
     if chart is None or chart.step_id != result.source:
         raise PlanValidationError("SCHEMA_INVALID", "The chart must reference the result source step")
     if chart.kind != "bar":
-        raise PlanValidationError("POLICY_DENIED", "M1 supports bar charts only")
+        raise PlanValidationError("POLICY_DENIED", "M2 supports bar charts only")
     _column(schema, chart.x)
     if _column(schema, chart.y) not in _NUMERIC_KINDS:
         raise PlanValidationError("TYPE_ERROR", "The chart y column must be numeric")
@@ -171,15 +320,37 @@ def _validate_result(result: OutputSpec, schemas: Mapping[str, dict[str, Kind]])
         raise PlanValidationError("COLUMN_MISMATCH", "Chart keys and order must refer to plotted fields")
 
 
-def _basis_card(plan: PlanOut) -> BasisCard:
+def _output_provenance(
+    step: Step, output_schema: Mapping[str, Kind], input_origins: Mapping[str, ColumnOrigin],
+    calendar_origins: Mapping[str, ColumnOrigin],
+) -> dict[str, ColumnOrigin]:
+    origins = {column_id: input_origins.get(column_id) for column_id in output_schema}
+    if step.op == "aggregate":
+        for item in step.options.aggregations:
+            origins[item.output] = input_origins[item.column] if item.reducer in {"min", "max"} else None
+    elif step.op == "metric":
+        for call in step.options.metrics:
+            origins[call.output] = None
+    elif step.op == "calendar_diff":
+        origins[step.options.date_column] = calendar_origins[step.options.calendar.date_column]
+    return origins
+
+
+def _reachable_steps(plan: PlanOut) -> list[Step]:
     reachable_ids = {plan.result.source}
     reachable_steps = []
     for step in reversed(plan.steps):
         if step.id in reachable_ids:
             reachable_steps.append(step)
             reachable_ids.update(step.inputs)
+            calendar = _calendar(step)
+            if calendar is not None:
+                reachable_ids.add(calendar.source_step)
     reachable_steps.reverse()
+    return reachable_steps
 
+
+def _basis_card(plan: PlanOut, reachable_steps: Sequence[Step]) -> BasisCard:
     filters = [
         predicate for step in reachable_steps if step.op == "filter" for predicate in step.options.filters
     ]
@@ -187,56 +358,139 @@ def _basis_card(plan: PlanOut) -> BasisCard:
     per_item = [PerItemFilter(output=item.output, filters=item.filters) for item in items if item.filters]
     if len(filters) > 12 or len(per_item) > 12:
         raise PlanValidationError("SCHEMA_INVALID", "Reachable filters exceed BasisCard limit of 12")
+    deduplications = [step.options.deduplicate for step in reachable_steps if step.op == "deduplicate"]
+    alignments = [step.options.alignment for step in reachable_steps if step.op == "align"]
+    if len(deduplications) > 1 or len(alignments) > 1:
+        raise PlanValidationError("SCHEMA_INVALID", "BasisCard allows at most one reachable deduplication and alignment")
+    alignment = alignments[0] if alignments else None
     return BasisCard(
         filters=filters,
-        deduplication=None,
-        alignment=None,
+        deduplication=deduplications[0] if deduplications else None,
+        alignment=alignment,
         denominator="valid_non_null_rows" if any(item.reducer == "mean" for item in items) else None,
         annualization_k=None,
-        warning_codes=[],
+        warning_codes=["look_ahead_override"] if alignment and alignment.period_end_override_id is not None else [],
         step_id=plan.result.source,
         **({"per_item_filters": per_item} if per_item else {}),
     )
 
 
-def validate_plan(plan: PlanOut, *, ctx: Context, profiles: Mapping[str, ProfileOut]) -> ValidatedPlan:
+def validate_plan(
+    plan: PlanOut, *, ctx: Context, profiles: Mapping[str, ProfileOut],
+    authorized_period_end_overrides: frozenset[str] = frozenset(),
+) -> ValidatedPlan:
     authorized = {dataset.id for dataset in ctx.datasets}
     for dataset_id, profile in profiles.items():
         if dataset_id not in authorized or profile.dataset_id != dataset_id:
             raise PlanValidationError("POLICY_DENIED", "A profile does not match an authorized dataset")
     if plan.boundary is not None:
-        raise PlanValidationError("POLICY_DENIED", "Boundary rules are outside M1")
+        raise PlanValidationError("POLICY_DENIED", "Boundary rules are outside M2")
 
     step_schemas: dict[str, dict[str, Kind]] = {}
+    step_provenance: dict[str, dict[str, ColumnOrigin]] = {}
+    # Dataset dependencies survive projections, while column provenance follows individual values.
+    step_datasets: dict[str, frozenset[str]] = {}
+    # Distinguish derived columns from reused names when comparing declared units.
+    column_refs: dict[str, dict[str, ColumnRef]] = {}
+    count_refs: set[ColumnRef] = set()
+    differences: list[tuple[ColumnRef, ColumnRef, ColumnRef]] = []
+    reachable_steps = _reachable_steps(plan)
+    reachable_ids = {step.id for step in reachable_steps}
+    dataset_schemas = {dataset_id: {column.id: column.kind for column in profile.columns}
+                       for dataset_id, profile in profiles.items()}
+    dataset_provenance = {dataset_id: {column_id: (dataset_id, column_id) for column_id in schema}
+                          for dataset_id, schema in dataset_schemas.items()}
+    for dataset_id, profile in profiles.items():
+        column_refs[dataset_id] = dataset_provenance[dataset_id]
+        step_datasets[dataset_id] = frozenset({dataset_id})
+        count_refs.update(
+            (dataset_id, column.id) for column in profile.columns if column.label.strip().lower() == "count"
+        )
     used_datasets: dict[str, None] = {}
     single_row_steps: set[str] = set()
-    for step in plan.steps:
-        if step.op not in M1_SUPPORTED_OPS:
-            raise PlanValidationError("POLICY_DENIED", "The operation is outside the M1 allowlist")
-        if step.id in authorized or step.id in step_schemas or len(step.inputs) != 1:
-            raise PlanValidationError("SCHEMA_INVALID", "M1 steps need distinct IDs and exactly one input")
-        source = step.inputs[0]
+    plan_step_ids = {step.id for step in plan.steps}
+    if len(plan_step_ids) != len(plan.steps) or plan_step_ids & authorized:
+        raise PlanValidationError("SCHEMA_INVALID", "Step IDs must be distinct from each other and from dataset IDs")
+
+    def resolve(source: str) -> tuple[dict[str, Kind], Mapping[str, ColumnOrigin]]:
         if source in authorized:
-            if source not in profiles:
+            if source not in dataset_schemas:
                 raise PlanValidationError("SCHEMA_INVALID", "An input dataset is missing its profile")
-            input_schema = {column.id: column.kind for column in profiles[source].columns}
             used_datasets[source] = None
-        elif source in step_schemas:
-            input_schema = step_schemas[source]
-        elif any(source == candidate.id for candidate in plan.steps):
+            return dataset_schemas[source], dataset_provenance[source]
+        if source in step_schemas:
+            return step_schemas[source], step_provenance[source]
+        if source in plan_step_ids:
             raise PlanValidationError("SCHEMA_INVALID", "Step inputs must precede their consumers")
+        raise PlanValidationError("POLICY_DENIED", "A step references an unauthorized input")
+
+    for step in plan.steps:
+        if step.op not in SUPPORTED_OPS:
+            raise PlanValidationError("POLICY_DENIED", "The operation is outside the M2 allowlist")
+        expected_inputs = 2 if step.op == "align" else 1
+        if len(step.inputs) != expected_inputs:
+            raise PlanValidationError("SCHEMA_INVALID", "Step input count does not match the operation")
+        if step.options.model_fields_set != _OPTIONS_BY_OP[step.op]:
+            raise PlanValidationError("SCHEMA_INVALID", "Step options do not match the operation")
+
+        source = step.inputs[0]
+        input_schema, input_origins = resolve(source)
+        input_refs = column_refs[source]
+        datasets = step_datasets[source]
+        if step.op == "align":
+            right_source = step.inputs[1]
+            right_schema, right_origins = resolve(right_source)
+            right_datasets = step_datasets[right_source]
+            alignment = step.options.alignment
+            _validate_alignment(alignment, input_schema, right_schema, right_origins.get(alignment.right_time),
+                                right_datasets, profiles, authorized_period_end_overrides)
+            datasets |= right_datasets
+            output_schema = _align_schema(step, input_schema, right_schema)
+            right_columns = step.columns or right_schema
+            origins = {**input_origins, **{f"right__{column_id}": right_origins[column_id]
+                                          for column_id in right_columns}}
+            refs = {**input_refs, **{f"right__{column_id}": column_refs[right_source][column_id]
+                                     for column_id in right_columns}}
         else:
-            raise PlanValidationError("POLICY_DENIED", "A step references an unauthorized input")
-        step_schemas[step.id] = _step_schema(step, input_schema)
+            calendar = _calendar(step)
+            calendar_schema, calendar_origins = resolve(calendar.source_step) if calendar is not None else ({}, {})
+            if calendar is not None:
+                datasets |= step_datasets[calendar.source_step]
+            output_schema = _step_schema(step, input_schema, calendar_schema)
+            origins = _output_provenance(step, output_schema, input_origins, calendar_origins)
+            refs = {column_id: input_refs.get(column_id, (step.id, column_id)) for column_id in output_schema}
+            if step.op == "aggregate":
+                for item in step.options.aggregations:
+                    ref = refs[item.output] = (step.id, item.output)
+                    if item.reducer in {"count", "count_distinct"} or (
+                        item.reducer in {"min", "max", "sum"} and input_refs[item.column] in count_refs
+                        and (item.reducer != "sum" or output_schema[item.output] == "integer")
+                    ):
+                        count_refs.add(ref)
+            elif step.op == "metric":
+                for call in step.options.metrics:
+                    left, right = (input_refs[column_id] for column_id in call.fields)
+                    output = refs[call.output] = (step.id, call.output)
+                    if left in count_refs and right in count_refs:
+                        count_refs.add(output)
+                    if step.id in reachable_ids:
+                        differences.append((left, right, output))
+            elif step.op == "calendar_diff":
+                date_column = step.options.date_column
+                refs[date_column] = (step.id, date_column)
+        step_schemas[step.id] = output_schema
+        step_provenance[step.id] = origins
+        step_datasets[step.id] = datasets
+        column_refs[step.id] = refs
         if (step.op == "aggregate" and not step.options.group_by) or (
-            step.op in {"select", "sort"} and source in single_row_steps
+            step.op in {"select", "sort", "metric"} and source in single_row_steps
         ):
             single_row_steps.add(step.id)
 
-    _validate_result(plan.result, step_schemas)
+    _validate_result(plan.result, step_schemas, column_refs.get(plan.result.source, {}), differences, count_refs)
     if plan.result.kind == "scalar" and plan.result.source not in single_row_steps:
         raise PlanValidationError("SCHEMA_INVALID", "Scalar output requires a whole-table aggregate without group_by")
-    basis_card = _basis_card(plan)
+    basis_card = _basis_card(plan, reachable_steps)
     canonical_plan = json.dumps(plan.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return ValidatedPlan(plan, hashlib.sha256(canonical_plan.encode("utf-8")).hexdigest(),
                          basis_card, step_schemas, tuple(used_datasets))
