@@ -220,7 +220,7 @@ def build_attempt_from_bundle(bundle: VerifiedBundle, *, task_id: str, submissio
     return {"result": result, "evidence": {**evidence_body, "sha256": canonical_digest(evidence_body)}}
 
 
-def _build_planning_decision_attempt(answer: BoundaryAnswer, *, run_id: str) -> dict:
+def _build_planning_decision_attempt(answer: BoundaryAnswer) -> dict:
     fields: dict[str, dict[str, object]] = {}
     if answer.details.missing_fields:
         fields["missing_fields"] = {"value": list(answer.details.missing_fields)}
@@ -241,15 +241,7 @@ def _build_planning_decision_attempt(answer: BoundaryAnswer, *, run_id: str) -> 
         result["fields"] = fields
     if answer.details.clarification_fields:
         result["clarification_fields"] = list(answer.details.clarification_fields)
-    evidence_body = {
-        "run_id": run_id,
-        "verification_level": "verified_dsl",
-        "values": {},
-        "artifact_sha256": None,
-        "source_points_sha256": None,
-        "table_sha256": None,
-    }
-    return {"result": result, "evidence": {**evidence_body, "sha256": canonical_digest(evidence_body)}}
+    return {"result": result, "evidence": None}
 
 
 def build_run_entry(outcome: GraphRunOutcome, *, task_id: str, repeat: int, submission_dir: Path) -> dict:
@@ -277,7 +269,7 @@ def build_run_entry(outcome: GraphRunOutcome, *, task_id: str, repeat: int, subm
             ("clarification", "ambiguous_metric"),
         }
     ):
-        attempt = _build_planning_decision_attempt(outcome.answer, run_id=outcome.run_id)
+        attempt = _build_planning_decision_attempt(outcome.answer)
     else:
         attempt = {"result": None, "evidence": None}
     return {

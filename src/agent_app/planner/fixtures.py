@@ -509,7 +509,7 @@ def _l4_plan(task_id: str, dataset_id: str) -> PlanDecision:
                 outcome=BoundaryPair(status="empty", reason_code="no_matching_rows"),
             ),
             result=OutputSpec(
-                kind="decision", source="s2",
+                kind="scalar", source="s2",
                 fields=[
                     _field("matched_rows", "integer", "count"),
                     _field("average_amount_cny", "number", "CNY", nullable=True),
@@ -550,7 +550,7 @@ def _l4_plan(task_id: str, dataset_id: str) -> PlanDecision:
                 outcome=BoundaryPair(status="undefined", reason_code="zero_denominator"),
             ),
             result=OutputSpec(
-                kind="decision", source="s4",
+                kind="scalar", source="s4",
                 fields=[
                     _field("roe", "number", "ratio", nullable=True),
                     _field("average_equity_cny", "decimal", "CNY"),
@@ -577,7 +577,7 @@ def _l4_plan(task_id: str, dataset_id: str) -> PlanDecision:
             outcome=BoundaryPair(status="unavailable", reason_code="no_published_report"),
         ),
         result=OutputSpec(
-            kind="decision", source="s2",
+            kind="scalar", source="s2",
             fields=[_field("net_income_cny", "decimal", "CNY", nullable=True)],
             key_columns=[], order_by=[], chart=None,
         ),

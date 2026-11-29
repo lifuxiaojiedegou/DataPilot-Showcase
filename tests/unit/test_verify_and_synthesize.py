@@ -274,10 +274,11 @@ def test_publish_rolls_back_files_and_artifact_transaction(executed, monkeypatch
     assert store.list_artifacts(outcome.run_id) == []
     row = store.get_run(outcome.run_id)
     assert (row["status"], row["error_code"]) == ("FAILED", "INFRA_ERROR")
+    assert row["published_dir"] == (str(destination) if cleanup_fails else None)
 
 
-@pytest.mark.parametrize("cleanup_fails", [False, True])
-def test_startup_recovers_crash_after_publication_rename(executed, monkeypatch, tmp_path, cleanup_fails):
+@pytest.mark.parametrize("startup_cleanup_fails", [False, True])
+def test_startup_recovers_crash_after_publication_rename(executed, monkeypatch, tmp_path, startup_cleanup_fails):
     class PublicationCrash(BaseException):
         pass
 
@@ -285,12 +286,20 @@ def test_startup_recovers_crash_after_publication_rename(executed, monkeypatch, 
     store = options["store"]
     destination = options["published_root"] / outcome.run_id
     monkeypatch.setattr(store, "publish_run_artifacts", Mock(side_effect=PublicationCrash))
+    remove_tree = shutil.rmtree
 
-    with pytest.raises(PublicationCrash):
-        verify_and_publish(outcome, **options)
+    def fail_immediate_cleanup(path, *args, **kwargs):
+        if path == destination:
+            raise PermissionError("blocked during interruption")
+        return remove_tree(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", fail_immediate_cleanup)
+        with pytest.raises(PublicationCrash):
+            verify_and_publish(outcome, **options)
     assert (destination / "manifest.json").is_file()
     row = store.get_run(outcome.run_id)
-    assert (row["status"], row["published_dir"]) == ("RUNNING", str(destination))
+    assert (row["status"], row["published_dir"]) == ("INTERRUPTED", str(destination))
     assert store.list_artifacts(outcome.run_id) == []
 
     stale = destination.parent / ".publish-stale"
@@ -301,7 +310,7 @@ def test_startup_recovers_crash_after_publication_rename(executed, monkeypatch, 
     client.containers.list.return_value = []
     staging_root = tmp_path / "staging"
     lock_path = tmp_path / "sandbox.lock"
-    if cleanup_fails:
+    if startup_cleanup_fails:
         with SandboxExecutor(client, store, staging_root, lock_path=lock_path) as executor:
             monkeypatch.setattr(executor, "_remove_publication", Mock(side_effect=PermissionError("blocked")))
             with pytest.raises(SandboxInfraError, match="Startup cleanup failed: blocked"):

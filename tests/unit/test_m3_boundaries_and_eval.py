@@ -1,8 +1,9 @@
 """Unit tests for M3 Step 2: L4 boundaries, validation, verification, and 24-task evaluation."""
 
+import csv
 import json
 import runpy
-from contextlib import nullcontext
+import shutil
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import Mock
@@ -11,7 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 from agent_app.dsl.validator import PlanValidationError, validate_decision, validate_plan
-from agent_app.eval_adapter import M3_TASK_IDS, build_run_entry, run_m3_benchmark
+from agent_app.eval_adapter import M3_TASK_IDS, build_attempt_from_bundle, run_m3_benchmark
 from agent_app.graph.m1_graph import run_m1_graph
 from agent_app.planner.fixtures import M3FixturePlanner
 from agent_app.planner.service import plan_with_retries
@@ -19,6 +20,7 @@ from agent_app.runtime_core.dsl_engine import execute_dsl_job
 from agent_app.runtime_core.profile import profile_csv_path
 from agent_app.sandbox.collector import CollectedOutput
 from agent_app.sandbox.dsl_runner import DslRunOutcome
+from agent_app.sandbox.executor import SandboxExecutor
 from agent_app.schemas import (
     AggregateItem, BoundaryAnswer, BoundaryDetails, BoundaryObservation, BoundaryPair,
     BoundaryRule, Context, Filter, Options, OutputSpec, PlanIn, PlanOut, ProfileOut,
@@ -27,12 +29,19 @@ from agent_app.schemas import (
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import ingest_csv
 from agent_app.synthesize.templates import synthesize_answer
+from agent_app.verify import verifier
 from agent_app.verify.verifier import VerificationError, verify_and_publish
 
 REPO = Path(__file__).resolve().parents[2]
 BENCHMARK = REPO / "benchmark"
 DATA = BENCHMARK / "data"
 TRUSTED_IMAGE = "sha256:" + ("c" * 64)
+PLANNING_DECISIONS = {"L4-01", "L4-02", "L4-05"}
+
+
+def _benchmark_question(task_id):
+    tasks = json.loads((BENCHMARK / "tasks.json").read_text(encoding="utf-8"))["tasks"]
+    return next(task["question"] for task in tasks if task["id"] == task_id)
 
 
 def _profile_csv(path: Path, dataset_id: str, store: RunStore, inputs_root: Path):
@@ -79,6 +88,33 @@ def _run_local_dsl(plan: PlanOut, csv_path: Path, tmp_path: Path, *, dataset_id:
         elapsed_ms=10.0, container_start_ms=1.0, exec_ms=5.0, collect_ms=2.0, cleanup_ms=1.0,
     )
     return outcome, validated, [record], store
+
+
+def _fixture_plan(task_id, csv_path, tmp_path):
+    store = RunStore(tmp_path / "fixture.sqlite")
+    store.init_db()
+    _, ctx, profile = _profile_csv(csv_path, csv_path.stem, store, tmp_path / "fixture_inputs")
+    plan = M3FixturePlanner().propose_plan(PlanIn(
+        ctx=ctx, question=_benchmark_question(task_id), available_columns=profile.columns[:24], catalog_id="m3",
+    ))
+    assert isinstance(plan, PlanOut)
+    return plan, ctx, {csv_path.stem: profile}
+
+
+def _verify(executed, published_root):
+    outcome, validated, records, store = executed
+    return verify_and_publish(
+        outcome, validated=validated, dataset_records=records, published_root=published_root, store=store,
+    )
+
+
+def _replace_result(outcome, payload):
+    data = json.dumps(payload, separators=(",", ":")).encode()
+    outcome.outputs["result.json"] = CollectedOutput(data=data, sha256=sha256(data).hexdigest())
+
+
+def _boundary_audit(payload):
+    return next(entry for entry in payload["step_audit"] if entry["op"] == "boundary")
 
 
 def test_boundary_answer_schema_allof_constraints():
@@ -129,7 +165,7 @@ def test_validate_decision_enforces_full_catalog_and_planning_only(tmp_path):
         decision=BoundaryPair(status="refused", reason_code="missing_field"),
         detail_ids=["customer_age"],
     )
-    answer = validate_decision(valid_missing, ctx=ctx, profiles=profiles)
+    answer = validate_decision(valid_missing, ctx=ctx, profiles=profiles, question=_benchmark_question("L4-01"))
     assert answer.outcome.reason_code == "missing_field"
     assert answer.details.missing_fields == ["customer_age"]
     assert answer.published is None
@@ -142,7 +178,7 @@ def test_validate_decision_enforces_full_catalog_and_planning_only(tmp_path):
             detail_ids=[existing],
         )
         with pytest.raises(PlanValidationError) as exc:
-            validate_decision(bad, ctx=ctx, profiles=profiles)
+            validate_decision(bad, ctx=ctx, profiles=profiles, question=f"统计 {existing}")
         assert exc.value.code == "SCHEMA_INVALID"
 
     # Rejects non-empty detail_ids on unsupported_forecast.
@@ -153,7 +189,7 @@ def test_validate_decision_enforces_full_catalog_and_planning_only(tmp_path):
                 decision=BoundaryPair(status="refused", reason_code="unsupported_forecast"),
                 detail_ids=["extra"],
             ),
-            ctx=ctx, profiles=profiles,
+            ctx=ctx, profiles=profiles, question=_benchmark_question("L4-02"),
         )
     assert exc.value.code == "SCHEMA_INVALID"
 
@@ -170,9 +206,48 @@ def test_validate_decision_enforces_full_catalog_and_planning_only(tmp_path):
                     decision=BoundaryPair(status=status, reason_code=reason),
                     detail_ids=[],
                 ),
-                ctx=ctx, profiles=profiles,
+                ctx=ctx, profiles=profiles, question="统计订单总行数",
             )
         assert exc.value.code == "POLICY_DENIED"
+
+
+@pytest.mark.parametrize(("status", "reason", "details", "question"), [
+    ("refused", "missing_field", ["customer_age"], "统计订单总行数"),
+    ("refused", "missing_field", ["customer_age"], "统计 vip_customer_age 和 customer_age_approx"),
+    ("refused", "missing_field", ["customer_age", "customer_tier"], "统计 CUSTOMER_AGE"),
+    ("refused", "unsupported_forecast", [], "统计订单总行数"),
+    ("refused", "unsupported_forecast", [], "Count the forecasting_errors column"),
+    ("clarification", "ambiguous_metric", ["comparison_metric"], "统计订单总行数"),
+    ("clarification", "ambiguous_metric", ["comparison_metric"], "按订单总行数，哪个地区最好？"),
+    ("clarification", "ambiguous_metric", ["comparison_metric"], "Which order is best by AMOUNT_CNY?"),
+])
+def test_rejects_ungrounded_planning_decision(tmp_path, status, reason, details, question):
+    store = RunStore(tmp_path / "db.sqlite")
+    store.init_db()
+    _, ctx, profile = _profile_csv(DATA / "retail_orders.csv", "retail_orders", store, tmp_path / "inputs")
+    decision = TerminalDecision(route="decision", decision=BoundaryPair(status=status, reason_code=reason), detail_ids=details)
+    with pytest.raises(PlanValidationError) as exc:
+        validate_decision(decision, ctx=ctx, profiles={"retail_orders": profile}, question=question)
+    assert exc.value.code == "POLICY_DENIED"
+
+
+def test_missing_fields_grounded_in_case_insensitive_ascii_and_rfc_id_enforced(tmp_path):
+    store = RunStore(tmp_path / "db.sqlite")
+    store.init_db()
+    _, ctx, profile = _profile_csv(DATA / "retail_orders.csv", "retail_orders", store, tmp_path / "inputs")
+    decision = TerminalDecision(
+        route="decision", decision=BoundaryPair(status="refused", reason_code="missing_field"),
+        detail_ids=["customer_age", "customer_tier"],
+    )
+    answer = validate_decision(
+        decision, ctx=ctx, profiles={"retail_orders": profile}, question="统计CUSTOMER_AGE和customer_tier",
+    )
+    assert answer.details.missing_fields == decision.detail_ids
+    with pytest.raises(ValidationError):
+        TerminalDecision(
+            route="decision", decision=BoundaryPair(status="refused", reason_code="missing_field"),
+            detail_ids=["客户等级"],
+        )
 
 
 def test_dual_mode_empty_rows_boundary_triggers_on_empty_and_completes_on_non_empty(tmp_path):
@@ -284,6 +359,150 @@ def test_no_filing_at_cutoff_rejects_period_end_filter_and_leaked_values(tmp_pat
     assert verr.value.code == "INVARIANT_VIOLATION"
 
 
+@pytest.mark.parametrize("operator", ["eq", "gt", "gte", "in"])
+@pytest.mark.parametrize("keep_upper_bound", [False, True])
+def test_no_filing_at_cutoff_rejects_restrictive_publication_filters(tmp_path, operator, keep_upper_bound):
+    plan, ctx, profiles = _fixture_plan("L4-06", DATA / "corp_financials.csv", tmp_path)
+    source = plan.steps[0]
+    value = source.options.filters[-1].value
+    if not keep_upper_bound:
+        source.options.filters.pop()
+    source.options.filters.append(Filter(column_id="c04", operator=operator, value=[value] if operator == "in" else value))
+    plan.steps.insert(1, Step(id="projected", op="select", inputs=[source.id], columns=["c08"], options=Options()))
+    plan.steps[-1].inputs = ["projected"]
+    plan.boundary.step_id = "projected"
+    with pytest.raises(PlanValidationError) as exc:
+        validate_plan(plan, ctx=ctx, profiles=profiles)
+    assert exc.value.code == "POLICY_DENIED"
+
+
+@pytest.mark.parametrize(("task_id", "dataset_id", "reason", "expected_fields"), [
+    ("L4-03", "retail_orders", "no_matching_rows", {"matched_rows": 1, "average_amount_cny": 149.0}),
+    ("L4-04", "corp_financials", "zero_denominator", {"roe": -0.20307166, "average_equity_cny": "100000000"}),
+    ("L4-06", "corp_financials", "no_published_report", {"net_income_cny": "94189913"}),
+])
+def test_l4_fixture_plans_verify_both_boundary_and_scalar(tmp_path, task_id, dataset_id, reason, expected_fields):
+    csv_path = DATA / f"{dataset_id}.csv"
+    plan, _, _ = _fixture_plan(task_id, csv_path, tmp_path)
+    assert plan.result.kind == "scalar"
+    baseline = _run_local_dsl(plan, csv_path, tmp_path / "baseline", dataset_id=dataset_id)
+    bundle = _verify(baseline, tmp_path / "baseline" / "published")
+    assert bundle.output_kind == "decision"
+    answer = synthesize_answer(bundle)
+    assert isinstance(answer, BoundaryAnswer) and answer.outcome.reason_code == reason
+
+    with csv_path.open(encoding="utf-8", newline="") as handle:
+        columns, *rows = csv.reader(handle)
+    if task_id == "L4-03":
+        rows = [rows[0]]
+        rows[0][2] = "2026-01-01"
+        rows[0][4] = "华东"
+    elif task_id == "L4-04":
+        rows = [row for row in rows if row[:2] in (["C10", "2025Q3"], ["C10", "2025Q4"])]
+        next(row for row in rows if row[1] == "2025Q3")[10] = "100000000"
+    else:
+        rows = [row for row in rows if row[:2] == ["C01", "2024Q1"]]
+        rows[0][3] = "2024-03-30"
+    adjusted_path = tmp_path / csv_path.name
+    with adjusted_path.open("w", encoding="utf-8", newline="") as handle:
+        csv.writer(handle).writerows([columns, *rows])
+
+    adjusted = _run_local_dsl(plan, adjusted_path, tmp_path / "adjusted", dataset_id=dataset_id)
+    bundle = _verify(adjusted, tmp_path / "adjusted" / "published")
+    assert bundle.output_kind == "scalar"
+    assert synthesize_answer(bundle).status == "completed"
+    attempt = build_attempt_from_bundle(bundle, task_id=task_id, submission_dir=tmp_path)
+    assert attempt["result"]["kind"] == "scalar"
+    assert attempt["evidence"]["verification_level"] == "verified_dsl"
+    for name, expected in expected_fields.items():
+        assert attempt["result"]["fields"][name]["value"] == expected
+
+
+@pytest.mark.parametrize(("task_id", "dataset_id"), [("L4-03", "retail_orders"), ("L4-06", "corp_financials")])
+def test_row_count_boundaries_reject_leaked_observed_value(tmp_path, task_id, dataset_id):
+    csv_path = DATA / f"{dataset_id}.csv"
+    plan, _, _ = _fixture_plan(task_id, csv_path, tmp_path)
+    executed = _run_local_dsl(plan, csv_path, tmp_path / "run", dataset_id=dataset_id)
+    outcome = executed[0]
+    payload = json.loads(outcome.outputs["result.json"].data)
+    _boundary_audit(payload)["observed_value"] = "94189913"
+    _replace_result(outcome, payload)
+    with pytest.raises(VerificationError) as exc:
+        _verify(executed, tmp_path / "published")
+    assert exc.value.code == "INVARIANT_VIOLATION"
+
+
+def _l404_local(tmp_path):
+    csv_path = DATA / "corp_financials.csv"
+    plan, _, _ = _fixture_plan("L4-04", csv_path, tmp_path)
+    return _run_local_dsl(plan, csv_path, tmp_path / "run", dataset_id=csv_path.stem)
+
+
+@pytest.mark.parametrize("observed", ["0", "0.0", "0.00"])
+def test_zero_average_equity_accepts_decimal_zero(tmp_path, observed):
+    executed = _l404_local(tmp_path)
+    outcome = executed[0]
+    payload = json.loads(outcome.outputs["result.json"].data)
+    _boundary_audit(payload)["observed_value"] = observed
+    _replace_result(outcome, payload)
+    bundle = _verify(executed, tmp_path / "published")
+    assert bundle.output_kind == "decision"
+    assert bundle.boundary.reason_code == "zero_denominator"
+
+
+@pytest.mark.parametrize("audit_change", [
+    {"observed_value": "1"},
+    {"observed_value": None},
+    {"step_row_count": 2},
+    {"step_row_count": 2, "triggered": False, "observed_value": "1"},
+    {"triggered": False, "observed_value": "0.00"},
+])
+def test_zero_average_equity_rejects_inconsistent_trigger_audit(tmp_path, audit_change):
+    executed = _l404_local(tmp_path)
+    outcome = executed[0]
+    payload = json.loads(outcome.outputs["result.json"].data)
+    _boundary_audit(payload).update(audit_change)
+    _replace_result(outcome, payload)
+    with pytest.raises(VerificationError) as exc:
+        _verify(executed, tmp_path / "published")
+    assert exc.value.code == "INVARIANT_VIOLATION"
+
+
+@pytest.mark.parametrize("bad_projection", ["other_roe", "nonnullable_roe", "missing_roe", "missing_average"])
+def test_zero_average_equity_requires_fields_from_triggering_call(tmp_path, bad_projection):
+    plan, ctx, profiles = _fixture_plan("L4-04", DATA / "corp_financials.csv", tmp_path)
+    roe, average, *equity = plan.result.fields
+    if bad_projection == "other_roe":
+        trigger_call = plan.steps[-1].options.metrics[0]
+        plan.steps[-1].options.metrics.append(trigger_call.model_copy(update={
+            "output": "unrelated_roe", "auxiliary_outputs": [],
+            "fields": [trigger_call.fields[0], trigger_call.fields[2], trigger_call.fields[2]],
+        }))
+        plan.result.fields = [roe.model_copy(update={"field": "triggering_roe"}), average, *equity,
+                              roe.model_copy(update={"field": "RoE", "source_field": "unrelated_roe"})]
+    elif bad_projection == "nonnullable_roe":
+        plan.result.fields.append(roe.model_copy(update={"field": "second_roe", "nullable": False}))
+    elif bad_projection == "missing_roe":
+        plan.result.fields.remove(roe)
+    else:
+        plan.result.fields.remove(average)
+    with pytest.raises(PlanValidationError, match="(?i)roe|average equity"):
+        validate_plan(plan, ctx=ctx, profiles=profiles)
+
+
+def test_zero_average_equity_rejects_contradictory_opening_and_closing(tmp_path):
+    executed = _l404_local(tmp_path)
+    outcome = executed[0]
+    payload = json.loads(outcome.outputs["result.json"].data)
+    field = "opening_equity_cny"
+    payload["output"]["fields"][field]["value"] = "-99999999"
+    next(fact for fact in payload["metrics"] if fact["metric_id"] == field)["canonical_value"] = "-99999999"
+    _replace_result(outcome, payload)
+    with pytest.raises(VerificationError, match="(?i)equity") as exc:
+        _verify(executed, tmp_path / "published")
+    assert exc.value.code == "INVARIANT_VIOLATION"
+
+
 def test_zero_average_equity_verifier_rejects_tampered_roe(tmp_path):
     store = RunStore(tmp_path / "db.sqlite")
     store.init_db()
@@ -320,10 +539,11 @@ def test_planning_decision_graph_records_sqlite_and_trace_with_retry(tmp_path, m
         return Mock(profile=profile, container_triggered=False)
 
     monkeypatch.setattr("agent_app.graph.m1_graph.run_profile_dataset", fake_profile)
+    question = _benchmark_question("L4-01")
     outcome = run_m1_graph(
         executor=Mock(), store=store, image_id=TRUSTED_IMAGE,
         planner=M3FixturePlanner(fault_task_ids={"L4-01"}),
-        session_id="s1", question="L4-01", dataset_records=[record],
+        session_id="s1", question=question, dataset_records=[record],
         published_root=tmp_path / "published", logs_root=tmp_path / "logs", inputs_root=tmp_path / "inputs",
     )
     assert outcome.status == "completed"
@@ -343,9 +563,96 @@ def test_planning_decision_graph_records_sqlite_and_trace_with_retry(tmp_path, m
 
     # Also verify plan_with_retries accepts TerminalDecision directly.
     ctx = Context(run_id="run_p", datasets=[record.dataset], policy_id="m3", remaining_ms=60_000, plan_retry_count=0, heal_count=0)
-    plan_in = PlanIn(ctx=ctx, question="L4-01", available_columns=profile.columns[:24], catalog_id="m3")
+    plan_in = PlanIn(ctx=ctx, question=question, available_columns=profile.columns[:24], catalog_id="m3")
     planning = plan_with_retries(M3FixturePlanner(fault_task_ids={"L4-01"}), plan_in, profiles={"retail_orders": profile})
     assert planning.plan_retry_count == 1 and planning.boundary_answer is not None
+
+
+def test_interrupt_after_planning_decision_commit_reverts_success(tmp_path, monkeypatch):
+    store = RunStore(tmp_path / "db.sqlite")
+    store.init_db()
+    record, ctx, profile = _profile_csv(DATA / "retail_orders.csv", "retail_orders", store, tmp_path / "inputs")
+    monkeypatch.setattr("agent_app.graph.m1_graph.run_profile_dataset", Mock(
+        return_value=Mock(profile=profile, container_triggered=False),
+    ))
+    real_record = store.record_completed_decision_run
+
+    def interrupt_after_commit(*args, **kwargs):
+        real_record(*args, **kwargs)
+        assert store.get_run(ctx.run_id)["status"] == "SUCCEEDED"
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(store, "record_completed_decision_run", interrupt_after_commit)
+    with pytest.raises(KeyboardInterrupt):
+        run_m1_graph(
+            executor=Mock(), store=store, image_id=TRUSTED_IMAGE, planner=M3FixturePlanner(),
+            session_id="s", question=_benchmark_question("L4-01"), dataset_records=[record],
+            run_id=ctx.run_id, published_root=tmp_path / "published", logs_root=tmp_path / "logs",
+            inputs_root=tmp_path / "inputs",
+        )
+    row = store.get_run(ctx.run_id)
+    assert (row["status"], row["published_dir"]) == ("FAILED", None)
+    assert store.list_artifacts(ctx.run_id) == []
+
+
+@pytest.mark.parametrize(("interrupt_after_commit", "cleanup_blocked"), [
+    (False, False), (False, True), (True, True),
+])
+def test_interrupt_after_publication_rename_rolls_back_or_defers_cleanup(
+    tmp_path, monkeypatch, interrupt_after_commit, cleanup_blocked,
+):
+    executed = _l404_local(tmp_path)
+    outcome, _, _, store = executed
+    root = tmp_path / "published"
+    destination = root / outcome.run_id
+
+    if interrupt_after_commit:
+        real_publish = store.publish_run_artifacts
+
+        def interrupt_commit(*args, **kwargs):
+            real_publish(*args, **kwargs)
+            assert store.get_run(outcome.run_id)["status"] == "SUCCEEDED"
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(store, "publish_run_artifacts", interrupt_commit)
+    else:
+        real_publish = verifier._publish_files
+
+        def interrupt_rename(*args, **kwargs):
+            real_publish(*args, **kwargs)
+            assert (destination / "manifest.json").is_file()
+            assert store.get_run(outcome.run_id)["status"] == "RUNNING"
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(verifier, "_publish_files", interrupt_rename)
+
+    real_rmtree = shutil.rmtree
+
+    def blocked_rmtree(path, *args, **kwargs):
+        if Path(path) == destination:
+            raise PermissionError("publication cleanup blocked")
+        return real_rmtree(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if cleanup_blocked:
+            patch.setattr(shutil, "rmtree", blocked_rmtree)
+        with pytest.raises(KeyboardInterrupt):
+            _verify(executed, root)
+    row = store.get_run(outcome.run_id)
+    assert row["status"] == ("INTERRUPTED" if cleanup_blocked and not interrupt_after_commit else "FAILED")
+    assert row["published_dir"] == (str(destination) if cleanup_blocked else None)
+    assert store.list_artifacts(outcome.run_id) == []
+    assert destination.exists() == cleanup_blocked
+
+    if cleanup_blocked:
+        assert [row["run_id"] for row in store.list_interrupted_publications()] == [outcome.run_id]
+        client = Mock()
+        client.containers.list.return_value = []
+        with SandboxExecutor(client, store, tmp_path / "run", lock_path=tmp_path / "sandbox.lock") as executor:
+            executor.startup_cleanup(run_preflight=False)
+        assert not destination.exists()
+        assert store.get_run(outcome.run_id)["published_dir"] is None
+        assert store.list_interrupted_publications() == []
 
 
 def test_local_24_task_m3_benchmark_matches_public_schemas_and_evidence(tmp_path, monkeypatch):
@@ -425,6 +732,7 @@ def test_local_24_task_m3_benchmark_matches_public_schemas_and_evidence(tmp_path
     assert len(submission["runs"]) == 24
     grader = runpy.run_path(str(BENCHMARK / "evaluate.py"))
     schemas = json.loads((BENCHMARK / "output_schemas.json").read_text(encoding="utf-8"))
+    verified_dsl = 0
 
     for run in submission["runs"]:
         task_id = run["task_id"]
@@ -436,9 +744,25 @@ def test_local_24_task_m3_benchmark_matches_public_schemas_and_evidence(tmp_path
         assert "extra_claims" not in attempt
         result, evidence = attempt["result"], attempt["evidence"]
         assert grader["check_schema"](result, schemas["schemas"][task_id], schemas["$defs"]) == []
-        assert grader["valid_evidence"](evidence, run["run_id"])
-        assert evidence["values"] == grader["numeric_result"](result)
+        if task_id in PLANNING_DECISIONS:
+            assert evidence is None
+            status, reason, fields, clarifications = {
+                "L4-01": ("refused", "missing_field", {"missing_fields": {"value": ["customer_age"]}}, []),
+                "L4-02": ("refused", "unsupported_forecast", {}, []),
+                "L4-05": ("clarification", "ambiguous_metric", {}, ["comparison_metric", "time_window", "risk_preference"]),
+            }[task_id]
+            grade = grader["grade_attempt"](attempt, {
+                "kind": "decision", "status": status, "reason_code": reason, "fields": fields,
+                "assertions": {"required_clarification_fields": clarifications},
+            }, schemas["schemas"][task_id], schemas["$defs"], run["run_id"], output_dir)
+            assert grade["passed"] and grade["verification_level"] is None
+        else:
+            assert grader["valid_evidence"](evidence, run["run_id"])
+            assert evidence["values"] == grader["numeric_result"](result)
+            assert evidence["verification_level"] == "verified_dsl"
+            verified_dsl += 1
         if task_id.startswith("L4-"):
             assert result["kind"] == "decision"
         else:
             assert result["kind"] != "decision"
+    assert verified_dsl == 21

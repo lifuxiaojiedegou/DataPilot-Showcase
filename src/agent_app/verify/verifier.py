@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import time
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -471,11 +472,6 @@ def _audit_manifest(
         boundary_audit = next((entry for entry in step_audit if entry["op"] == "boundary"), None)
         if boundary_audit is None or boundary_audit["triggered"] != is_boundary:
             raise VerificationError("INVARIANT_VIOLATION", "Boundary trigger audit disagrees with manifest boundary")
-        if not is_boundary:
-            if validated.plan.boundary.when in {"empty_rows", "no_filing_at_cutoff"} and boundary_audit["step_row_count"] == 0:
-                raise VerificationError("INVARIANT_VIOLATION", "Empty step must trigger its BoundaryRule")
-            if validated.plan.boundary.when == "zero_average_equity" and boundary_audit["observed_value"] == "0":
-                raise VerificationError("INVARIANT_VIOLATION", "Zero average equity must trigger its BoundaryRule")
     if spec.kind == "decision" and not is_boundary:
         raise VerificationError("SCHEMA_INVALID", "Decision output requires a triggered boundary")
     if is_boundary:
@@ -554,8 +550,18 @@ def _audit_step_evidence(entries: object, validated: ValidatedPlan) -> list[dict
                 or entry["when"] != rule.when
                 or type(entry["triggered"]) is not bool
                 or not _valid_audit_count(entry["step_row_count"])
-                or (observed is not None and not _canonical_decimal(observed))
             ):
+                raise error
+            row_count, triggered = entry["step_row_count"], entry["triggered"]
+            if rule.when in {"empty_rows", "no_filing_at_cutoff"}:
+                valid = observed is None and triggered == (row_count == 0)
+            elif row_count != 1:
+                valid = observed is None and not triggered
+            elif observed is None:
+                valid = not triggered
+            else:
+                valid = _canonical_decimal(observed) and triggered == (Decimal(observed) == 0)
+            if not valid:
                 raise error
             has_boundary = True
             continue
@@ -649,20 +655,37 @@ def _audit_decision(
             elif value is not None:
                 raise VerificationError("INVARIANT_VIOLATION", "empty_rows non-count field must be null")
     elif rule.when == "zero_average_equity":
-        if boundary_audit["step_row_count"] != 1 or boundary_audit["observed_value"] != "0":
+        observed = boundary_audit["observed_value"]
+        if boundary_audit["step_row_count"] != 1 or not _canonical_decimal(observed) or Decimal(observed) != 0:
             raise VerificationError("INVARIANT_VIOLATION", "zero_average_equity requires observed zero equity")
-        steps = {step.id: step for step in validated.plan.steps}
-        roe_step = steps[rule.step_id]
-        roe_outputs = {call.output for call in roe_step.options.metrics if call.name == "roe"}
+        average_equity = Decimal(observed)
+        refs = validated.zero_average_equity_refs
+        if refs is None:
+            raise VerificationError("INVARIANT_VIOLATION", "zero_average_equity requires validated ROE provenance")
+        published_refs = {field.field: refs.result_refs[field.source_field] for field in spec.fields}
+        if not {refs.roe_ref, refs.avg_ref}.issubset(published_refs.values()):
+            raise VerificationError("INVARIANT_VIOLATION", "zero_average_equity must publish its ROE and average equity")
+        equities = {}
         for field in spec.fields:
-            value = scalar[field.field]["value"]
-            if field.source_field == rule.observed_field:
-                if value is None or Decimal(str(value)) != 0:
-                    raise VerificationError("INVARIANT_VIOLATION", "Observed average equity must equal zero")
-            if field.source_field in roe_outputs:
-                fact = facts.get(field.field)
+            name = field.field
+            ref, value = published_refs[name], scalar[name]["value"]
+            if name.casefold() == "roe" and (ref != refs.roe_ref or value is not None):
+                raise VerificationError("INVARIANT_VIOLATION", "The published ROE must be null and bind to the triggering ROE")
+            if ref == refs.roe_ref:
+                fact = facts.get(name)
                 if value is not None or fact is None or fact.status != "unavailable" or fact.reason_code != "zero_denominator":
                     raise VerificationError("INVARIANT_VIOLATION", "zero_average_equity requires null ROE with zero_denominator")
+            if ref == refs.avg_ref and (value is None or Decimal(str(value)) != average_equity):
+                raise VerificationError("INVARIANT_VIOLATION", "Published average equity must equal observed zero equity")
+            if ref in {refs.opening_ref, refs.closing_ref}:
+                if value is None:
+                    raise VerificationError("INVARIANT_VIOLATION", "Published opening and closing equity must be available")
+                equity = Decimal(str(value))
+                if equities.setdefault(ref, equity) != equity:
+                    raise VerificationError("INVARIANT_VIOLATION", "Repeated projections of equity must agree")
+        opening, closing = equities.get(refs.opening_ref), equities.get(refs.closing_ref)
+        if opening is not None and closing is not None and (opening + closing) / Decimal(2) != average_equity:
+            raise VerificationError("INVARIANT_VIOLATION", "Opening and closing equity do not average to observed equity")
     elif rule.when == "no_filing_at_cutoff":
         if boundary_audit["step_row_count"] != 0:
             raise VerificationError("INVARIANT_VIOLATION", "no_filing_at_cutoff requires zero visible filings")
@@ -810,6 +833,7 @@ def verify_and_publish(
     if _path_exists(destination):
         raise VerificationError("INFRA_ERROR", "This run already has an immutable publication")
     created = False
+    attached = False
     try:
         if run_outcome.plan_sha256 != validated.plan_sha256:
             raise VerificationError("INVARIANT_VIOLATION", "Executed plan hash does not match the plan being published")
@@ -893,6 +917,7 @@ def verify_and_publish(
         if check_budget is not None:
             check_budget()
         store.attach_publication(run_id, destination)
+        attached = True
         _publish_files(root, destination, files, check_budget)
         created = True
         if check_budget is not None:
@@ -910,13 +935,39 @@ def verify_and_publish(
             error = VerificationError("INFRA_ERROR", "Could not publish the audited result")
         try:
             try:
-                if created:
-                    shutil.rmtree(destination)
+                if created or (attached and _path_exists(destination)):
+                    with suppress(FileNotFoundError):
+                        shutil.rmtree(destination)
             finally:
-                if created or not _path_exists(destination):
+                dir_gone = not _path_exists(destination)
+                if created or dir_gone:
                     store.update_run_outcome(run_id, "FAILED", error.code, error.hint, expected_status="RUNNING")
+                    if attached and dir_gone:
+                        store.clear_publication_dir(run_id)
         except (OSError, sqlite3.Error, RuntimeError, ValueError) as recovery_error:
             raise VerificationError("INFRA_ERROR", "Could not roll back the failed publication") from recovery_error
         if error is exc:
             raise
         raise error from exc
+    except BaseException:
+        with suppress(BaseException):
+            error_code, error_hint = "INFRA_ERROR", "Publication was interrupted"
+            if created or (attached and _path_exists(destination)):
+                with suppress(OSError):
+                    shutil.rmtree(destination)
+            dir_gone = not _path_exists(destination)
+            existing = store.get_run(run_id)
+            if existing is not None and existing["status"] == "SUCCEEDED":
+                if store.list_artifacts(run_id):
+                    store.revoke_run_artifacts(run_id, error_code, error_hint)
+                else:
+                    store.update_run_outcome(run_id, "FAILED", error_code, error_hint, expected_status="SUCCEEDED")
+                if dir_gone:
+                    store.clear_publication_dir(run_id)
+            elif existing is not None and existing["status"] == "RUNNING":
+                if dir_gone:
+                    store.update_run_outcome(run_id, "FAILED", error_code, error_hint, expected_status="RUNNING")
+                    store.clear_publication_dir(run_id)
+                else:
+                    store.mark_runs_interrupted([run_id])
+        raise

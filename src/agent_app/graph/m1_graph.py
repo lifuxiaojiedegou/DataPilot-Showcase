@@ -198,7 +198,9 @@ def run_m1_graph(
                     decision = TerminalDecision.model_validate(
                         proposal.model_dump() if isinstance(proposal, TerminalDecision) else proposal,
                     )
-                    boundary_answer = validate_decision(decision, ctx=ctx, profiles=state["profiles"])
+                    boundary_answer = validate_decision(
+                        decision, ctx=ctx, profiles=state["profiles"], question=plan_in.question,
+                    )
                     if remaining_ms() == 0:
                         return {**updates, "failure": _budget_failure("PLAN")}
                     first = records[0] if records else None
@@ -269,8 +271,9 @@ def run_m1_graph(
             try:
                 shutil.rmtree(bundle.published_dir)
             except FileNotFoundError:
-                if bundle.published_dir.exists():
+                if bundle.published_dir.exists() or bundle.published_dir.is_symlink():
                     raise
+            store.clear_publication_dir(bundle.run_id)
         except (OSError, sqlite3.Error, ValueError):
             return _failure(node, "INFRA_ERROR", "Could not roll back the failed publication")
         published_bundle = None
@@ -420,12 +423,34 @@ def run_m1_graph(
     except BaseException:
         with suppress(BaseException):
             failure = _failure("VERIFY", "INFRA_ERROR", "Graph execution aborted by infrastructure failure")
+            existing = store.get_run(run_id)
             if published_bundle is not None:
                 revoke_publication(published_bundle, "VERIFY", failure)
-            elif decision_recorded:
-                store.update_run_outcome(run_id, "FAILED", failure.code, failure.hint, expected_status="SUCCEEDED")
+            elif existing is None:
+                store.record_failed_run(run_id, session_id=session_id, error_code=failure.code, error_hint=failure.hint)
             else:
-                ensure_failed_run_recorded(failure)
+                publication = Path(existing["published_dir"]) if existing["published_dir"] else None
+                dir_gone = True
+                if publication is not None:
+                    with suppress(OSError):
+                        shutil.rmtree(publication)
+                    dir_gone = not (publication.exists() or publication.is_symlink())
+                if existing["status"] == "SUCCEEDED":
+                    if store.list_artifacts(run_id):
+                        store.revoke_run_artifacts(run_id, failure.code, failure.hint)
+                    else:
+                        store.update_run_outcome(
+                            run_id, "FAILED", failure.code, failure.hint, expected_status="SUCCEEDED",
+                        )
+                elif existing["status"] == "RUNNING":
+                    if dir_gone:
+                        store.update_run_outcome(
+                            run_id, "FAILED", failure.code, failure.hint, expected_status="RUNNING",
+                        )
+                    else:
+                        store.mark_runs_interrupted([run_id])
+                if publication is not None and dir_gone:
+                    store.clear_publication_dir(run_id)
         raise
     return GraphRunOutcome(
         trace_id=trace.trace_id, run_id=run_id, status=status, plan_retry_count=result["plan_retry_count"],

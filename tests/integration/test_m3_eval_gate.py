@@ -83,7 +83,7 @@ def test_live_m3_24_task_eval_gate(sandbox):
         attempt, = graded[task_id]["attempts"]
         assert graded[task_id]["run_id"] == outcome.run_id
         assert attempt["passed"] is True, (task_id, attempt)
-        assert attempt["verification_level"] == "verified_dsl"
+        assert attempt["verification_level"] == (None if is_planning_decision else "verified_dsl")
 
         if is_planning_decision:
             assert outcome.bundle is None
@@ -116,6 +116,7 @@ def test_live_m3_24_task_eval_gate(sandbox):
     summary = report["summary"]
     assert summary["n"] == 24
     assert summary["pass_at_1"] == {"passed": 24, "rate": 1.0}
+    assert summary["verification_levels"] == {"sandbox_audited": 0, "verified_dsl": 21}
     numeric = summary["numeric_hallucination"]
     assert numeric["tasks"]["bad"] == numeric["claims"]["bad"] == 0
     coverage = numeric["coverage"]

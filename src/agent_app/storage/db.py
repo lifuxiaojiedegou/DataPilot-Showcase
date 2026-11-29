@@ -270,6 +270,15 @@ class RunStore:
             if update.rowcount != 1:
                 raise ValueError(f"Run {run_id} cannot attach a publication")
 
+    def clear_publication_dir(self, run_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """UPDATE runs SET published_dir = NULL, updated_at_utc = ?
+                WHERE run_id = ? AND status != 'SUCCEEDED'
+                    AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.run_id = runs.run_id)""",
+                (_utc_now(), run_id),
+            )
+
     def finish_run(
         self,
         run_id: str,
@@ -427,7 +436,7 @@ class RunStore:
         with self._connect() as connection:
             return connection.execute(
                 """SELECT run_id, published_dir FROM runs
-                WHERE status = 'INTERRUPTED' AND published_dir IS NOT NULL
+                WHERE status IN ('INTERRUPTED', 'FAILED') AND published_dir IS NOT NULL
                     AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.run_id = runs.run_id)"""
             ).fetchall()
 
@@ -436,6 +445,7 @@ class RunStore:
         with self._connect() as connection:
             connection.executemany(
                 """UPDATE runs SET published_dir = NULL, updated_at_utc = ?
-                WHERE run_id = ? AND status = 'INTERRUPTED'""",
+                WHERE run_id = ? AND status IN ('INTERRUPTED', 'FAILED') AND published_dir IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.run_id = runs.run_id)""",
                 ((now, run_id) for run_id in run_ids),
             )

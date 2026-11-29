@@ -59,7 +59,7 @@ def plan_with_retries(
             except Exception:
                 raise PlanValidationError("SCHEMA_INVALID", _RETRY_MESSAGES["SCHEMA_INVALID"]) from None
             if isinstance(proposal, TerminalDecision):
-                boundary_answer = validate_decision(proposal, ctx=ctx, profiles=profiles)
+                boundary_answer = validate_decision(proposal, ctx=ctx, profiles=profiles, question=plan_in.question)
                 return PlanningOutcome(None, plan_retry_count, tuple(retry_errors), boundary_answer)
             if not isinstance(proposal, PlanOut):
                 raise PlanValidationError("SCHEMA_INVALID", _RETRY_MESSAGES["SCHEMA_INVALID"])
