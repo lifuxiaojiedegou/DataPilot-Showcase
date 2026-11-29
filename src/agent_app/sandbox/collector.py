@@ -33,6 +33,10 @@ class OutputRejected(ValueError):
     pass
 
 
+class InvalidOutputFormat(OutputRejected):
+    pass
+
+
 @dataclass(frozen=True)
 class CollectedOutput:
     data: bytes
@@ -94,13 +98,13 @@ def _unique_object(items: list[tuple[str, object]]) -> dict:
     result = {}
     for key, value in items:
         if key in result:
-            raise OutputRejected("JSON contains a duplicate key")
+            raise InvalidOutputFormat("JSON contains a duplicate key")
         result[key] = value
     return result
 
 
 def _reject_nonfinite(_value: str) -> None:
-    raise OutputRejected("JSON contains a non-finite number")
+    raise InvalidOutputFormat("JSON contains a non-finite number")
 
 
 def _finite_float(value: str) -> float:
@@ -121,16 +125,18 @@ def _parse_json(data: bytes, name: str) -> object:
     except OutputRejected:
         raise
     except (ValueError, RecursionError) as exc:
-        raise OutputRejected(f"Invalid UTF-8 JSON in {name}") from exc
+        raise InvalidOutputFormat(f"Invalid UTF-8 JSON in {name}") from exc
 
 
 def _verify_ihdr(payload: memoryview) -> int:
     if len(payload) != 13:
-        raise OutputRejected("Invalid PNG IHDR length")
+        raise InvalidOutputFormat("Invalid PNG IHDR length")
     width, height, depth, color, compression, filtering, interlace = struct.unpack(
         ">IIBBBBB", payload
     )
-    if not (width and height) or width * height > PNG_MAX_PIXELS:
+    if not (width and height):
+        raise InvalidOutputFormat("Invalid PNG dimensions")
+    if width * height > PNG_MAX_PIXELS:
         raise OutputRejected("PNG dimensions exceed policy")
     if (
         depth not in _PNG_BIT_DEPTHS.get(color, set())
@@ -138,13 +144,13 @@ def _verify_ihdr(payload: memoryview) -> int:
         or filtering != 0
         or interlace not in (0, 1)
     ):
-        raise OutputRejected("Invalid PNG IHDR fields")
+        raise InvalidOutputFormat("Invalid PNG IHDR fields")
     return color
 
 
 def _verify_png(data: bytes, deadline: float | None) -> None:
     if not data.startswith(_PNG_SIGNATURE):
-        raise OutputRejected("Invalid PNG signature")
+        raise InvalidOutputFormat("Invalid PNG signature")
     raw = memoryview(data)
     offset = len(_PNG_SIGNATURE)
     color = None
@@ -157,36 +163,36 @@ def _verify_png(data: bytes, deadline: float | None) -> None:
         length, kind = struct.unpack_from(">I4s", raw, offset)
         end = offset + 8 + length
         if end + 4 > len(data) or not kind.isalpha() or not kind[2:3].isupper():
-            raise OutputRejected("Invalid PNG chunk structure")
+            raise InvalidOutputFormat("Invalid PNG chunk structure")
         crc = struct.unpack_from(">I", raw, end)[0]
         if zlib.crc32(raw[offset + 4:end]) != crc:
-            raise OutputRejected("Invalid PNG chunk CRC")
+            raise InvalidOutputFormat("Invalid PNG chunk CRC")
         payload = raw[offset + 8:end]
         if color is None:
             if kind != b"IHDR":
-                raise OutputRejected("PNG must start with IHDR")
+                raise InvalidOutputFormat("PNG must start with IHDR")
             color = _verify_ihdr(payload)
         elif kind == b"IHDR":
-            raise OutputRejected("PNG contains multiple IHDR chunks")
+            raise InvalidOutputFormat("PNG contains multiple IHDR chunks")
         elif kind == b"PLTE":
             if has_palette or has_idat or color in (0, 4) or not (0 < length <= 768 and length % 3 == 0):
-                raise OutputRejected("Invalid PNG palette")
+                raise InvalidOutputFormat("Invalid PNG palette")
             has_palette = True
         elif kind == b"IDAT":
             if idat_finished or (color == 3 and not has_palette):
-                raise OutputRejected("Invalid PNG IDAT order")
+                raise InvalidOutputFormat("Invalid PNG IDAT order")
             has_idat = True
             has_image_data |= length > 0
         elif kind == b"IEND":
             if length != 0 or end + 4 != len(data) or not has_image_data:
-                raise OutputRejected("Invalid PNG IEND or missing image data")
+                raise InvalidOutputFormat("Invalid PNG IEND or missing image data")
             return
         elif kind[0:1].isupper():
-            raise OutputRejected("Unknown critical PNG chunk")
+            raise InvalidOutputFormat("Unknown critical PNG chunk")
         if has_idat and kind != b"IDAT":
             idat_finished = True
         offset = end + 4
-    raise OutputRejected("PNG is missing IEND")
+    raise InvalidOutputFormat("PNG is missing IEND")
 
 
 def _validated_directory(out_dir: Path, staging_root: Path) -> Path:

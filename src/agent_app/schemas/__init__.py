@@ -1,4 +1,4 @@
-"""Pydantic contracts for the Local MVP Path A."""
+"""Pydantic contracts for the Local MVP."""
 
 from .common import (
     Column, Context, Dataset, DecimalStr, Failure, FailureCode, FieldValue, IdStr,
@@ -6,9 +6,9 @@ from .common import (
 )
 from .plan import (
     AggregateItem, Alignment, BasisCard, BoundaryPair, BoundaryReasonCode, BoundaryRule,
-    BoundaryStatus, Calendar, ChartSpec, Cleaning, Deduplication, DslRunIn, FillRule, Filter,
+    BoundaryStatus, Calendar, Candidate, ChartSpec, Cleaning, CodegenIn, Deduplication, DslRunIn, FillRule, Filter, HealIn,
     MetricCall, MetricName, Options, OutputSpec, PerItemFilter, PeriodShift, PlanDecision,
-    PlanIn, PlanOut, ResultField, RiskFree, SortKey, Step, TerminalDecision,
+    PlanIn, PlanOut, PythonIntent, ResultField, RiskFree, RunIn, SortKey, Step, TerminalDecision,
 )
 from .profile import ProfileIn, ProfileOut
 from .result import (
@@ -20,11 +20,11 @@ from .result import (
 __all__ = [
     "AggregateItem", "Alignment", "Answer", "AnswerBlock", "ArtifactRecord", "BasisCard",
     "BoundaryAnswer", "BoundaryDetails", "BoundaryObservation", "BoundaryPair",
-    "BoundaryReasonCode", "BoundaryRule", "BoundaryStatus", "Calendar", "ChartSpec", "Cleaning",
+    "BoundaryReasonCode", "BoundaryRule", "BoundaryStatus", "Calendar", "Candidate", "ChartSpec", "Cleaning", "CodegenIn",
     "Column", "CompletedAnswer", "Context", "Dataset", "DecimalStr", "Deduplication", "DslRunIn",
-    "EvidenceRef", "Failure", "FailureCode", "FieldValue", "FillRule", "Filter", "IdStr", "Kind",
+    "EvidenceRef", "Failure", "FailureCode", "FieldValue", "FillRule", "Filter", "HealIn", "IdStr", "Kind",
     "MetricCall", "MetricFact", "MetricName", "Options", "OutputSpec", "PerItemFilter",
     "PeriodShift", "PlanDecision", "PlanIn", "PlanOut", "ProfileIn", "ProfileOut", "Published",
-    "ResultField", "ResultManifest", "RiskFree", "RunOut", "Sha256Str", "SortKey", "Step",
+    "PythonIntent", "ResultField", "ResultManifest", "RiskFree", "RunIn", "RunOut", "Sha256Str", "SortKey", "Step",
     "SynthesisIn", "TerminalDecision", "VerificationLevel", "VerifyIn",
 ]

@@ -12,7 +12,7 @@ from typing import Literal
 from agent_app.runtime_core.metrics import METRIC_REGISTRY, metric_output_kind
 from agent_app.schemas import (
     Alignment, BasisCard, BoundaryAnswer, BoundaryDetails, BoundaryPair, BoundaryRule, Calendar,
-    Context, Filter, Kind, OutputSpec, PerItemFilter, PlanOut, ProfileOut, Step, TerminalDecision,
+    Context, Filter, Kind, OutputSpec, PerItemFilter, PlanOut, ProfileOut, PythonIntent, Step, TerminalDecision,
 )
 
 _NUMERIC_KINDS = {"integer", "decimal"}
@@ -42,6 +42,10 @@ _OPTIONS_BY_OP = {
     "period_shift": {"period_shift"},
 }
 SUPPORTED_OPS = M2_SUPPORTED_OPS = M1_SUPPORTED_OPS = frozenset(_OPTIONS_BY_OP)
+REGISTERED_PYTHON_INVARIANTS: frozenset[str] = frozenset({
+    "finite_numbers", "non_negative", "bounded_0_1", "bounded_neg1_1",
+    "monotonic_non_decreasing", "sum_equals_one", "row_keys_in_source", "published_at_alignment",
+})
 
 PlanErrorCode = Literal["SCHEMA_INVALID", "COLUMN_MISMATCH", "TYPE_ERROR", "POLICY_DENIED", "BUDGET_EXHAUSTED"]
 ColumnRef = tuple[str, str]
@@ -75,6 +79,87 @@ class ValidatedPlan:
     step_schemas: dict[str, dict[str, Kind]]
     used_dataset_ids: tuple[str, ...]
     zero_average_equity_refs: ZeroAverageEquityColumnRefs | None = None
+
+
+@dataclass(frozen=True)
+class ValidatedPythonIntent:
+    intent: PythonIntent
+    plan_sha256: str
+    basis_card: BasisCard
+    used_dataset_ids: tuple[str, ...]
+    invariants: tuple[str, ...]
+
+
+def _validate_python_output(result: OutputSpec) -> None:
+    if result.kind == "decision":
+        raise PlanValidationError("SCHEMA_INVALID", "Python requires scalar, table, or chart output")
+    names = {field.field for field in result.fields}
+    if not names or len(names) != len(result.fields):
+        raise PlanValidationError("SCHEMA_INVALID", "Python output needs unique, non-empty fields")
+    if result.kind == "scalar" and any(
+        field.unit is not None and field.type not in _NUMERIC_FIELD_TYPES for field in result.fields
+    ):
+        raise PlanValidationError("TYPE_ERROR", "Non-numeric scalar fields must have no unit")
+    keys = set(result.key_columns) | {key.column_id for key in result.order_by}
+    if not keys <= names:
+        raise PlanValidationError("COLUMN_MISMATCH", "Result keys and order must refer to output field names")
+    if result.kind == "table" and not result.key_columns:
+        raise PlanValidationError("SCHEMA_INVALID", "A table result needs at least one key column")
+    chart = result.chart
+    if result.kind != "chart":
+        if chart is not None:
+            raise PlanValidationError("SCHEMA_INVALID", "Chart metadata requires a chart result")
+        return
+    if chart is None or chart.step_id != result.source or chart.x == chart.y:
+        raise PlanValidationError("SCHEMA_INVALID", "The chart requires distinct axes and the result source")
+    if chart.kind != "bar":
+        raise PlanValidationError("POLICY_DENIED", "Python supports bar charts only")
+    x_fields = [field for field in result.fields if field.source_field == chart.x]
+    y_fields = [field for field in result.fields if field.source_field == chart.y]
+    if len(x_fields) != 1 or len(y_fields) != 1:
+        raise PlanValidationError("COLUMN_MISMATCH", "Each chart axis must map to exactly one output field")
+    if y_fields[0].type not in _NUMERIC_FIELD_TYPES:
+        raise PlanValidationError("TYPE_ERROR", "The chart y field must be numeric")
+    if not keys <= {x_fields[0].field, y_fields[0].field}:
+        raise PlanValidationError("COLUMN_MISMATCH", "Chart keys and order must refer to plotted fields")
+
+
+def validate_python_intent(
+    intent: PythonIntent, *, ctx: Context, profiles: Mapping[str, ProfileOut],
+    authorized_python_approvals: frozenset[str] = frozenset(),
+    authorized_period_end_overrides: frozenset[str] = frozenset(),
+) -> ValidatedPythonIntent:
+    dataset_ids = tuple(dataset.id for dataset in ctx.datasets)
+    if any(dataset_id not in dataset_ids or profile.dataset_id != dataset_id
+           for dataset_id, profile in profiles.items()):
+        raise PlanValidationError("POLICY_DENIED", "A profile does not match an authorized dataset")
+    if intent.approval_id not in authorized_python_approvals:
+        raise PlanValidationError("POLICY_DENIED", "Python route requires explicit run-bound approval")
+    if not REGISTERED_PYTHON_INVARIANTS.issuperset(intent.invariants):
+        raise PlanValidationError("POLICY_DENIED", "Python intent declares an unregistered invariant")
+    if set(dataset_ids) != profiles.keys():
+        raise PlanValidationError("SCHEMA_INVALID", "An authorized dataset is missing its profile")
+    _validate_python_output(intent.result)
+    basis = intent.basis_card
+    alignment = basis.alignment
+    if alignment is not None and any(
+        {"period_end", "published_at"} <= {
+            name for column in profile.columns for name in (column.id, column.label.strip().lower())
+        }
+        for profile in profiles.values()
+    ) and "published_at_alignment" not in intent.invariants:
+        raise PlanValidationError("POLICY_DENIED", "Financial alignment requires the published_at_alignment invariant")
+    override = alignment.period_end_override_id if alignment is not None else None
+    if override is not None and override not in authorized_period_end_overrides:
+        raise PlanValidationError("POLICY_DENIED", "period_end_override_id is not authorized for this run")
+    if (override is not None) != ("look_ahead_override" in basis.warning_codes):
+        raise PlanValidationError("SCHEMA_INVALID", "look_ahead_override must match the approved period-end override")
+    canonical = json.dumps(
+        intent.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+    )
+    return ValidatedPythonIntent(
+        intent, hashlib.sha256(canonical.encode("utf-8")).hexdigest(), basis, dataset_ids, tuple(intent.invariants),
+    )
 
 
 def _column(schema: Mapping[str, Kind], column_id: str | None) -> Kind:

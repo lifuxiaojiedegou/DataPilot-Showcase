@@ -1,5 +1,6 @@
 """Fixed entrypoint and smoke probes for the Local MVP sandbox."""
 
+import builtins
 import csv
 import json
 import os
@@ -8,6 +9,8 @@ import socket
 import sys
 import time
 import warnings
+from hashlib import sha256
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 from runtime_core import PROXY_ENV_KEYS
@@ -176,6 +179,55 @@ def prepare_matplotlib():
     os.environ["HOME"] = "/tmp"
 
 
+def python_error(code, status, message):
+    print(f"PYTHON_ERROR:{code}:{message}", file=sys.stderr)
+    raise SystemExit(status) from None
+
+
+def python_run(ticket):
+    csv.field_size_limit(64 * MIB)
+    candidate_path = IN_DIR / "candidate.py"
+    try:
+        raw = candidate_path.read_bytes()
+        if sha256(raw).hexdigest() != ticket["code_sha256"]:
+            python_error("POLICY_DENIED", 2, "Candidate hash mismatch")
+        raw.decode("utf-8")
+        if ticket["intent"]["result"]["kind"] == "chart":
+            prepare_matplotlib()
+
+        spec = spec_from_file_location("sandbox_candidate", candidate_path)
+        module = module_from_spec(spec)
+        context = {
+            key: ticket[key]
+            for key in ("run_id", "attempt", "datasets", "profiles", "intent", "basis_card")
+        }
+        sys.modules[spec.name] = module
+        try:
+            spec.loader.exec_module(module)
+            module.run(IN_DIR, OUT_DIR, context)
+        finally:
+            sys.modules.pop(spec.name, None)
+    except Exception as exc:
+        # Exception arguments can contain source cell values. Report only the type
+        # and a fixed diagnostic for the operation that failed.
+        if isinstance(exc, (SyntaxError, NameError)):
+            code, status, message = "SYNTAX_ERROR", 2, "Invalid syntax or unresolved name"
+        elif isinstance(exc, KeyError):
+            code, status, message = "COLUMN_MISMATCH", 2, "Required mapping key is missing"
+        elif isinstance(exc, FileNotFoundError):
+            code, status, message = "MISSING_OUTPUT", 5, "Required file is missing"
+        elif isinstance(exc, MemoryError):
+            code, status, message = "RESOURCE_LIMIT", 3, "Candidate exceeded its memory limit"
+        else:
+            code, status, message = "TYPE_ERROR", 2, "Candidate operation failed"
+        exception_type = type(exc).__name__
+        if getattr(builtins, exception_type, None) is not type(exc):
+            exception_type = "Exception"
+        python_error(code, status, f"{exception_type}: {message}")
+    if not (OUT_DIR / "result.json").exists():
+        python_error("MISSING_OUTPUT", 5, "Candidate did not write result.json")
+
+
 def main():
     ticket = json.loads((JOB_DIR / "ticket.json").read_text(encoding="utf-8"))
     mode = ticket["mode"]
@@ -234,6 +286,8 @@ def main():
         except DslExecutionError as exc:
             print(f"DSL_ERROR:EXEC_ERROR:{exc}", file=sys.stderr)
             raise SystemExit(2) from None
+    elif mode == "python_run":
+        python_run(ticket)
     else:
         raise ValueError(f"Unknown ticket mode: {mode}")
 

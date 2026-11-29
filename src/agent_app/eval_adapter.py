@@ -14,7 +14,7 @@ from agent_app.graph.m1_graph import GraphRunOutcome, run_m1_graph
 from agent_app.planner.base import PlannerProvider
 from agent_app.planner.fixtures import L1FixturePlanner, M2FixturePlanner, M3FixturePlanner
 from agent_app.sandbox.executor import SandboxExecutor
-from agent_app.schemas import BoundaryAnswer, CompletedAnswer, EvidenceRef, PlanOut, ResultManifest
+from agent_app.schemas import BoundaryAnswer, CompletedAnswer, EvidenceRef, PlanOut, PythonIntent, ResultManifest
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import ingest_csv
 from agent_app.synthesize.templates import _scalar_replay_text, synthesize_answer
@@ -143,13 +143,15 @@ def _read_verified(path: Path, expected_sha256: str) -> bytes:
 def _scalar_fields(bundle: VerifiedBundle, manifest: ResultManifest) -> dict:
     # The manifest stores canonical numeric strings and the replay holds verified text and booleans.
     replay = json.loads(_read_verified(bundle.published_dir / "replay.json", bundle.replay_sha256))
-    if replay["run_id"] != manifest.run_id or canonical_digest(replay["plan"]) != manifest.plan_sha256:
+    is_python = replay.get("route") == "python"
+    plan_payload = replay["intent" if is_python else "plan"]
+    if replay["run_id"] != manifest.run_id or canonical_digest(plan_payload) != manifest.plan_sha256:
         raise ValueError("Published replay plan does not match the verified manifest")
-    plan = PlanOut.model_validate(replay["plan"])
+    plan = PythonIntent.model_validate(plan_payload) if is_python else PlanOut.model_validate(plan_payload)
     metrics = {metric.metric_id: metric for metric in manifest.metrics}
     fields = {}
     for field in plan.result.fields:
-        if field.type in {"string", "boolean"}:
+        if field.type in {"string", "boolean", "array"}:
             value = replay["scalar_fields"][field.field]["value"]
         else:
             value = metrics[field.field].canonical_value
@@ -282,7 +284,7 @@ def build_run_entry(outcome: GraphRunOutcome, *, task_id: str, repeat: int, subm
         "input_tokens": 0,
         "output_tokens": 0,
         "cost_usd": 0.0,
-        "attempts": [attempt],
+        "attempts": [{"result": None, "evidence": None} for _ in range(outcome.heal_count)] + [attempt],
     }
 
 

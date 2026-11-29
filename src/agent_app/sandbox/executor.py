@@ -26,6 +26,7 @@ from agent_app.storage.db import RunStore
 
 from .collector import (
     CollectedOutput,
+    InvalidOutputFormat,
     OutQuotaExceeded,
     OutputRejected,
     UnsafeOutputEntry,
@@ -108,6 +109,8 @@ class RunResult:
     exec_ms: float = 0.0
     collect_ms: float = 0.0
     cleanup_ms: float = 0.0
+    oom: bool = False
+    container_triggered: bool = False
 
 
 class _LogReader:
@@ -410,16 +413,20 @@ class SandboxExecutor:
         container = reader = None
         creation_requested = started = exited = recorded = False
         try:
-            if mode not in ("smoke", "profile", "dsl_run"):
+            if mode not in ("smoke", "profile", "dsl_run", "python_run"):
                 raise PolicyDenied("Unknown ticket mode")
-            if mode == "dsl_run":
+            if mode in ("dsl_run", "python_run"):
                 run_id = run_id or ticket.get("run_id", f"run_{result.run_id}")
                 if not isinstance(run_id, str) or re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", run_id) is None:
-                    raise PolicyDenied("DSL ticket requires a valid run ID")
+                    name = "DSL" if mode == "dsl_run" else "Python"
+                    raise PolicyDenied(f"{name} ticket requires a valid run ID")
                 result.run_id = run_id
                 ticket = {**ticket, "run_id": run_id}
+                if mode == "python_run":
+                    ticket["attempt"] = attempt
             stage = result.staging_dir = Path(tempfile.mkdtemp(dir=self.staging_root))
-            self.store.create_run(
+            start_run = self.store.start_run_attempt if mode == "python_run" else self.store.create_run
+            start_run(
                 result.run_id, session_id=session_id, dataset_id=dataset_id,
                 dataset_version=dataset_version, attempt=attempt, staging_dir=stage,
             )
@@ -449,6 +456,7 @@ class SandboxExecutor:
             }
             kwargs = container_kwargs(image_id, mounts, labels)
             creation_requested = True
+            result.container_triggered = True
             container = self.client.containers.create(**kwargs)
             result.container_id = container.id
             self.store.attach_container(result.run_id, container.id, str(stage))
@@ -463,7 +471,8 @@ class SandboxExecutor:
                 exited = True
                 state = container.attrs["State"]
                 result.exit_code = state["ExitCode"]
-                if state["OOMKilled"] or result.exit_code == 137:
+                result.oom = state["OOMKilled"] or result.exit_code == 137
+                if result.oom:
                     result.error_code = "RESOURCE_LIMIT"
                     result.error_hint = f"Container exited with {result.exit_code}, OOMKilled={state['OOMKilled']}"
                 elif result.exit_code:
@@ -499,7 +508,9 @@ class SandboxExecutor:
             if not safe_to_collect:
                 self.admission_open = False
             else:
-                self._collect_and_finish(result, recorded, finalize_on_success=finalize_on_success)
+                self._collect_and_finish(
+                    result, recorded, finalize_on_success=finalize_on_success, python_run=mode == "python_run",
+                )
         return result
 
     def _wait(self, container, out_dir, reader, deadline, cancel) -> None:
@@ -532,7 +543,7 @@ class SandboxExecutor:
                 raise
 
     def _collect_and_finish(
-        self, result: RunResult, recorded: bool, *, finalize_on_success: bool = True,
+        self, result: RunResult, recorded: bool, *, finalize_on_success: bool = True, python_run: bool = False,
     ) -> None:
         try:
             if result.error_code is None and result.exit_code == 0 and result.staging_dir is not None:
@@ -544,7 +555,11 @@ class SandboxExecutor:
                         deadline=start + config.TIMEOUT_COLLECT_SEC,
                     )
                 except OutputRejected as exc:
-                    result.error_code, result.error_hint = "POLICY_DENIED", str(exc)
+                    if python_run and isinstance(exc, InvalidOutputFormat):
+                        result.error_code = "SCHEMA_INVALID"
+                    else:
+                        result.error_code = "POLICY_DENIED"
+                    result.error_hint = str(exc)
                 except TimeoutError as exc:
                     result.error_code, result.error_hint = "TIMEOUT", str(exc)
                 finally:
@@ -561,6 +576,10 @@ class SandboxExecutor:
                     status = "SUCCEEDED"
                 else:
                     status = "CANCELLED" if result.error_code == "CANCELLED" else "FAILED"
+                if python_run and result.error_code == "POLICY_DENIED":
+                    result.error_hint = "Python sandbox policy rejected the run"
+                if python_run and result.error_code == "INFRA_ERROR":
+                    result.error_hint = "Python sandbox infrastructure failed"
                 self.store.finish_run(result.run_id, status, result.error_code, result.error_hint)
         except Exception as exc:
             self.admission_open = False

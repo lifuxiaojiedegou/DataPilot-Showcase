@@ -1,4 +1,4 @@
-"""Render verified DSL evidence with fixed answer templates."""
+"""Render published evidence with fixed answer templates."""
 
 import json
 from collections import defaultdict
@@ -9,7 +9,7 @@ from pathlib import Path
 from agent_app.runtime_core.dsl_engine import reachable_source_ids
 from agent_app.schemas import (
     Answer, AnswerBlock, BoundaryAnswer, BoundaryDetails, BoundaryObservation, CompletedAnswer,
-    EvidenceRef, Filter, PlanOut, ResultManifest, Step,
+    EvidenceRef, Filter, OutputSpec, PlanOut, PythonIntent, ResultManifest, Step,
 )
 from agent_app.verify.verifier import VerificationError, VerifiedBundle
 
@@ -148,17 +148,72 @@ def _basis_block(
     )
 
 
-def _scalar_replay_text(name: str, value: str | bool | None, field_count: int) -> str:
+def _python_basis_block(bundle: VerifiedBundle, manifest: ResultManifest, replay: dict) -> AnswerBlock:
+    basis = manifest.basis_card
+    conditions = [_render_filter(predicate) for predicate in basis.filters]
+    for item in basis.per_item_filters or ():
+        conditions.extend(f"{item.output} 应用 {_render_filter(predicate)}" for predicate in item.filters)
+    deduplication = "不适用"
+    if rule := basis.deduplication:
+        keys = "、".join(rule.keys)
+        order = "、".join(f"{key.column_id} {key.direction}" for key in rule.order_by)
+        deduplication = f"按 {keys} 去重，以 {order} 排序并保留" + ("首行" if rule.keep == "first" else "末行")
+    alignment = "不适用"
+    if rule := basis.alignment:
+        keys = "、".join(f"{left} = {right}" for left, right in zip(rule.left_keys, rule.right_keys)) or "无"
+        relation = ">=" if rule.mode == "asof_backward" else "="
+        tolerance = f"，容差 {rule.tolerance_calendar_days} 天" if rule.tolerance_calendar_days is not None else ""
+        alignment = f"{rule.mode} {rule.left_time} {relation} {rule.right_time}{tolerance}，连接键 {keys}"
+    annualization = f"K = {basis.annualization_k}" if basis.annualization_k is not None else "不适用"
+    warnings = sorted(basis.warning_codes, key=lambda code: code != "look_ahead_override")
+    invariants = "、".join(replay["invariants_checked"])
+    prefix = "验证级别 sandbox_audited。结果通过沙箱隔离、结构、类型、单位和已声明不变量检查，公式与数值未经独立复算。"
+    suffix = f"已检不变量 {invariants}。"
+    details = (
+        ("筛选条件", "、".join(conditions) or "无", 120),
+        ("去重", deduplication, 72),
+        ("时点对齐", alignment, 150),
+        ("分母", basis.denominator or "不适用", 128),
+        ("年化期数", annualization, 16),
+        ("警告", "、".join(warnings) or "无", 80),
+    )
+    available = 800 - len(prefix + suffix) - sum(len(label) + 2 for label, _, _ in details)
+    values = [_shorten(value, min(limit, available // len(details))) for _, value, limit in details]
+    # Give spare space to longer conditions and alignment descriptions.
+    available -= sum(map(len, values))
+    for index, (_, value, limit) in enumerate(details):
+        size = min(len(value), limit, len(values[index]) + available)
+        available -= size - len(values[index])
+        values[index] = _shorten(value, size)
+    return AnswerBlock(
+        claim_id="basis",
+        text=prefix + "".join(f"{label} {value}。" for (label, _, _), value in zip(details, values)) + suffix,
+        evidence=[
+            EvidenceRef(
+                run_id=bundle.run_id, artifact_id=bundle.published.result_id,
+                artifact_sha256=bundle.published.result_sha256, entry_id="basis",
+            ),
+            EvidenceRef(
+                run_id=bundle.run_id, artifact_id=bundle.published.replay_id,
+                artifact_sha256=bundle.replay_sha256, entry_id="intent",
+            ),
+        ],
+    )
+
+
+def _scalar_replay_text(name: str, value: object, field_count: int) -> str:
     if value is None:
         return f"{name} 不可用"
-    rendered = json.dumps(value) if type(value) is bool else value
+    rendered = json.dumps(value, ensure_ascii=False) if isinstance(value, (bool, list)) else value
     return _shorten(f"{name} 为 {rendered}", 800 // field_count - 1)
 
 
-def _scalar_blocks(bundle: VerifiedBundle, manifest: ResultManifest, plan: PlanOut, replay: dict) -> list[AnswerBlock]:
-    fields = iter(plan.result.fields)
+def _scalar_blocks(
+    bundle: VerifiedBundle, manifest: ResultManifest, spec: OutputSpec, replay: dict,
+) -> list[AnswerBlock]:
+    fields = iter(spec.fields)
     metrics = {fact.metric_id: fact for fact in manifest.metrics}
-    chunk_size = (len(plan.result.fields) + 6) // 7
+    chunk_size = (len(spec.fields) + 6) // 7
     blocks = []
     while group := list(islice(fields, chunk_size)):
         values, evidence = [], []
@@ -246,20 +301,26 @@ def synthesize_answer(bundle: VerifiedBundle) -> Answer:
     directory = bundle.published_dir
     manifest = ResultManifest.model_validate_json(_verified_file(directory / "manifest.json", bundle.published.result_sha256))
     replay = json.loads(_verified_file(directory / "replay.json", bundle.replay_sha256))
-    plan = PlanOut.model_validate(replay["plan"])
-    if manifest.boundary is not None:
-        return _boundary_answer(bundle, manifest, plan, replay)
-    reachable = reachable_source_ids(replay["plan"])
-    audit_entries = replay.get("step_audit", [])
-    step_audit = {
-        entry["step_id"]: entry
-        for entry in audit_entries
-        if entry["op"] not in {"metric_diagnostics", "boundary"}
-    }
-    blocks = [_basis_block(bundle, manifest, plan, reachable, step_audit)]
-    if plan.result.kind == "scalar":
-        blocks.extend(_scalar_blocks(bundle, manifest, plan, replay))
-    elif plan.result.kind == "table":
+    if replay.get("route") == "python":
+        spec = PythonIntent.model_validate(replay["intent"]).result
+        audit_entries = []
+        blocks = [_python_basis_block(bundle, manifest, replay)]
+    else:
+        plan = PlanOut.model_validate(replay["plan"])
+        if manifest.boundary is not None:
+            return _boundary_answer(bundle, manifest, plan, replay)
+        spec = plan.result
+        reachable = reachable_source_ids(replay["plan"])
+        audit_entries = replay.get("step_audit", [])
+        step_audit = {
+            entry["step_id"]: entry
+            for entry in audit_entries
+            if entry["op"] not in {"metric_diagnostics", "boundary"}
+        }
+        blocks = [_basis_block(bundle, manifest, plan, reachable, step_audit)]
+    if spec.kind == "scalar":
+        blocks.extend(_scalar_blocks(bundle, manifest, spec, replay))
+    elif spec.kind == "table":
         table, = manifest.tables
         data = json.loads(_verified_file(directory / "table.json", table.sha256))
         preview = f"，工件中保留 {len(data['rows'])} 行" if data["truncated"] else ""

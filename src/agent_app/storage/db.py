@@ -218,7 +218,9 @@ class RunStore:
                 ),
             )
 
-    def record_failed_run(self, run_id: str, *, session_id: str, error_code: str, error_hint: str) -> None:
+    def record_failed_run(
+        self, run_id: str, *, session_id: str, error_code: str, error_hint: str, attempt: int = 1,
+    ) -> None:
         now = _utc_now()
         with self._connect() as connection:
             connection.execute(
@@ -226,10 +228,46 @@ class RunStore:
                 INSERT INTO runs (
                     run_id, session_id, status, attempt, error_code, error_hint,
                     created_at_utc, updated_at_utc, finished_at_utc
-                ) VALUES (?, ?, 'FAILED', 1, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, 'FAILED', ?, ?, ?, ?, ?, ?)
                 """,
-                (run_id, session_id, error_code, error_hint, now, now, now),
+                (run_id, session_id, attempt, error_code, error_hint, now, now, now),
             )
+
+    def start_run_attempt(
+        self,
+        run_id: str,
+        *,
+        session_id: str,
+        dataset_id: str | None = None,
+        dataset_version: int | None = None,
+        attempt: int = 1,
+        staging_dir: str | Path | None = None,
+    ) -> None:
+        now = _utc_now()
+        staging = str(staging_dir) if staging_dir is not None else None
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            update = connection.execute(
+                """
+                INSERT INTO runs (
+                    run_id, session_id, dataset_id, dataset_version, status,
+                    attempt, staging_dir, created_at_utc, updated_at_utc
+                ) VALUES (?, ?, ?, ?, 'RUNNING', ?, ?, ?, ?)
+                ON CONFLICT (run_id) DO UPDATE SET
+                    status = 'RUNNING', attempt = excluded.attempt, container_id = NULL,
+                    staging_dir = excluded.staging_dir, published_dir = NULL,
+                    error_code = NULL, error_hint = NULL, finished_at_utc = NULL,
+                    updated_at_utc = excluded.updated_at_utc
+                WHERE runs.status = 'FAILED' AND runs.attempt < excluded.attempt
+                    AND runs.session_id = excluded.session_id
+                    AND runs.dataset_id IS excluded.dataset_id
+                    AND runs.dataset_version IS excluded.dataset_version
+                    AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.run_id = runs.run_id)
+                """,
+                (run_id, session_id, dataset_id, dataset_version, attempt, staging, now, now),
+            )
+            if update.rowcount != 1:
+                raise ValueError(f"Run {run_id} cannot start attempt {attempt}")
 
     def record_completed_decision_run(
         self, run_id: str, *, session_id: str, dataset_id: str | None = None, dataset_version: int | None = None,
@@ -260,23 +298,26 @@ class RunStore:
             if update.rowcount != 1:
                 raise ValueError(f"Run {run_id} cannot attach a container")
 
-    def attach_publication(self, run_id: str, published_dir: str | Path) -> None:
+    def attach_publication(
+        self, run_id: str, published_dir: str | Path, *, expected_attempt: int | None = None,
+    ) -> None:
         with self._connect() as connection:
             update = connection.execute(
                 """UPDATE runs SET published_dir = ?, updated_at_utc = ?
-                WHERE run_id = ? AND status = 'RUNNING'""",
-                (str(published_dir), _utc_now(), run_id),
+                WHERE run_id = ? AND status = 'RUNNING' AND (? IS NULL OR attempt = ?)""",
+                (str(published_dir), _utc_now(), run_id, expected_attempt, expected_attempt),
             )
             if update.rowcount != 1:
                 raise ValueError(f"Run {run_id} cannot attach a publication")
 
-    def clear_publication_dir(self, run_id: str) -> None:
+    def clear_publication_dir(self, run_id: str, *, expected_attempt: int | None = None) -> None:
         with self._connect() as connection:
             connection.execute(
                 """UPDATE runs SET published_dir = NULL, updated_at_utc = ?
                 WHERE run_id = ? AND status != 'SUCCEEDED'
+                    AND (? IS NULL OR attempt = ?)
                     AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.run_id = runs.run_id)""",
-                (_utc_now(), run_id),
+                (_utc_now(), run_id, expected_attempt, expected_attempt),
             )
 
     def finish_run(
@@ -310,6 +351,7 @@ class RunStore:
         error_hint: str | None = None,
         *,
         expected_status: str | None = None,
+        expected_attempt: int | None = None,
     ) -> None:
         if status == "RUNNING":
             raise ValueError("A finished run requires a terminal status")
@@ -321,9 +363,12 @@ class RunStore:
                     updated_at_utc = ?, finished_at_utc = COALESCE(finished_at_utc, ?)
                 WHERE run_id = ? AND (
                     (? IS NULL AND finished_at_utc IS NOT NULL) OR status = ?
-                )
+                ) AND (? IS NULL OR attempt = ?)
                 """,
-                (status, error_code, error_hint, now, now, run_id, expected_status, expected_status),
+                (
+                    status, error_code, error_hint, now, now, run_id, expected_status, expected_status,
+                    expected_attempt, expected_attempt,
+                ),
             )
             if update.rowcount != 1:
                 raise ValueError(f"Run {run_id} is not {expected_status or 'finished'}")
@@ -356,6 +401,7 @@ class RunStore:
 
     def publish_run_artifacts(
         self, run_id: str, artifacts: Iterable[tuple[str, str, int, Path | str]],
+        *, expected_attempt: int | None = None,
     ) -> None:
         now = _utc_now()
         with self._connect() as connection:
@@ -363,9 +409,9 @@ class RunStore:
                 """
                 UPDATE runs SET status = 'SUCCEEDED', error_code = NULL, error_hint = NULL,
                     updated_at_utc = ?, finished_at_utc = ?
-                WHERE run_id = ? AND status = 'RUNNING'
+                WHERE run_id = ? AND status = 'RUNNING' AND (? IS NULL OR attempt = ?)
                 """,
-                (now, now, run_id),
+                (now, now, run_id, expected_attempt, expected_attempt),
             )
             if update.rowcount != 1:
                 raise ValueError(f"Run {run_id} is not running")
@@ -377,15 +423,17 @@ class RunStore:
                 ((run_id, name, sha256, size, str(path), now) for name, sha256, size, path in artifacts),
             )
 
-    def revoke_run_artifacts(self, run_id: str, error_code: str, error_hint: str) -> None:
+    def revoke_run_artifacts(
+        self, run_id: str, error_code: str, error_hint: str, *, expected_attempt: int | None = None,
+    ) -> None:
         now = _utc_now()
         with self._connect() as connection:
             update = connection.execute(
                 """
                 UPDATE runs SET status = 'FAILED', error_code = ?, error_hint = ?, updated_at_utc = ?
-                WHERE run_id = ? AND status = 'SUCCEEDED'
+                WHERE run_id = ? AND status = 'SUCCEEDED' AND (? IS NULL OR attempt = ?)
                 """,
-                (error_code, error_hint, now, run_id),
+                (error_code, error_hint, now, run_id, expected_attempt, expected_attempt),
             )
             if update.rowcount != 1:
                 raise ValueError(f"Run {run_id} is not successful")
@@ -403,7 +451,9 @@ class RunStore:
                 "SELECT * FROM runs WHERE status = 'RUNNING'"
             ).fetchall()
 
-    def mark_runs_interrupted(self, run_ids: Iterable[str]) -> None:
+    def mark_runs_interrupted(
+        self, run_ids: Iterable[str], *, expected_attempt: int | None = None,
+    ) -> None:
         now = _utc_now()
         with self._connect() as connection:
             connection.executemany(
@@ -411,9 +461,9 @@ class RunStore:
                 UPDATE runs SET
                     status = 'INTERRUPTED', error_code = 'INTERRUPTED',
                     updated_at_utc = ?, finished_at_utc = ?
-                WHERE run_id = ? AND status = 'RUNNING'
+                WHERE run_id = ? AND status = 'RUNNING' AND (? IS NULL OR attempt = ?)
                 """,
-                ((now, now, run_id) for run_id in run_ids),
+                ((now, now, run_id, expected_attempt, expected_attempt) for run_id in run_ids),
             )
 
     def list_interrupted_staging(self) -> list[sqlite3.Row]:

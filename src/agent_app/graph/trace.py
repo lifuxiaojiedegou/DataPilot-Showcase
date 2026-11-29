@@ -7,7 +7,7 @@ from typing import Literal
 
 from agent_app.schemas import BoundaryReasonCode, FailureCode, VerificationLevel
 
-StateName = Literal["PROFILE", "PLAN", "DSL_RUN", "VERIFY", "SYNTHESIZE"]
+StateName = Literal["PROFILE", "PLAN", "DSL_RUN", "CODEGEN", "SANDBOX_RUN", "SELF_HEAL", "VERIFY", "SYNTHESIZE"]
 EventName = Literal["enter", "exit", "retry", "terminal"]
 EventStatus = Literal["running", "completed", "failed", "retrying"]
 RouteName = Literal["dsl", "python", "decision"]
@@ -40,15 +40,20 @@ class TraceWriter:
         duration_ms: float | None,
         container_triggered: bool,
         image_digest: str | None,
+        attempt: int = 1,
+        heal_count: int = 0,
+        error_fingerprint: str | None = None,
     ) -> None:
         record = {
             "trace_id": self.trace_id, "run_id": self.run_id, "event_seq": self.event_seq + 1,
-            "state": state, "event": event, "status": status, "attempt": 1,
-            "plan_retry_count": plan_retry_count, "heal_count": 0, "reason_code": reason_code,
+            "state": state, "event": event, "status": status, "attempt": attempt,
+            "plan_retry_count": plan_retry_count, "heal_count": heal_count, "reason_code": reason_code,
             "route": route, "verification_level": verification_level, "started_at_utc": started_at_utc,
             "duration_ms": duration_ms, "container_triggered": container_triggered,
             "image_digest": image_digest,
         }
+        if route == "python" or error_fingerprint is not None:
+            record["error_fingerprint"] = error_fingerprint
         line = json.dumps(record, allow_nan=False, ensure_ascii=False)
         with self.path.open("a", encoding="utf-8", newline="\n") as stream:
             stream.write(line + "\n")

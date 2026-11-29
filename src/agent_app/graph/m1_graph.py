@@ -1,4 +1,4 @@
-"""Run the offline M1 pipeline through five explicit LangGraph nodes."""
+"""Run the offline analysis pipeline through explicit LangGraph nodes."""
 
 import re
 import shutil
@@ -18,20 +18,26 @@ from pydantic import ValidationError
 
 from agent_app import config
 from agent_app.dsl.validator import (
-    PlanErrorCode, PlanValidationError, ValidatedPlan, validate_decision, validate_plan,
+    PlanErrorCode, PlanValidationError, ValidatedPlan, ValidatedPythonIntent,
+    validate_decision, validate_plan, validate_python_intent,
 )
-from agent_app.planner.base import PlannerProvider
+from agent_app.planner.base import CodegenProvider, PlannerProvider
 from agent_app.planner.service import safe_plan_feedback
 from agent_app.sandbox.dsl_runner import DslRunOutcome, DslRunnerError, run_dsl_plan
 from agent_app.sandbox.executor import SandboxExecutor
 from agent_app.sandbox.profile_runner import ProfileExecutionError, project_columns_for_plan, run_profile_dataset
+from agent_app.sandbox.python_check import CheckedCandidate, PythonShapeError, check_python_candidate
+from agent_app.sandbox.python_runner import (
+    RETRIABLE_PYTHON_CODES, PythonRunOutcome, PythonRunnerError, make_failure, run_python_candidate,
+)
 from agent_app.schemas import (
-    Answer, BoundaryAnswer, Context, Failure, FailureCode, PlanIn, PlanOut, ProfileOut, TerminalDecision,
+    Answer, BoundaryAnswer, Candidate, CodegenIn, Context, Failure, FailureCode, HealIn, PlanIn, PlanOut,
+    ProfileOut, PythonIntent, TerminalDecision,
 )
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import DatasetRecord, IntakeError
 from agent_app.synthesize.templates import synthesize_answer
-from agent_app.verify.verifier import VerificationError, VerifiedBundle, verify_and_publish
+from agent_app.verify.verifier import VerificationError, VerifiedBundle, verify_and_publish, verify_and_publish_python
 
 from .trace import EventName, EventStatus, RouteName, StateName, TraceWriter
 
@@ -50,6 +56,8 @@ class GraphRunOutcome:
     bundle: VerifiedBundle | None
     answer: Answer | None
     failure: Failure | None
+    python_run_count: int = 0
+    attempts: tuple[dict[str, object], ...] = ()
 
 
 class _State(TypedDict, total=False):
@@ -57,6 +65,7 @@ class _State(TypedDict, total=False):
     profiles: dict[str, ProfileOut]
     plan_in: PlanIn
     validated_plan: ValidatedPlan
+    validated_intent: ValidatedPythonIntent
     route: RouteName
     plan_retry_count: int
     pending_retry: bool
@@ -65,6 +74,14 @@ class _State(TypedDict, total=False):
     dsl_run_count: int
     container_triggered: bool
     dsl_outcome: DslRunOutcome
+    python_outcome: PythonRunOutcome | None
+    python_run_count: int
+    heal_count: int
+    attempts: tuple[dict[str, object], ...]
+    candidate: Candidate | None
+    checked_candidate: CheckedCandidate | None
+    pending_heal: Failure | None
+    seen_fingerprints: frozenset[tuple[str, StateName, str]]
     bundle: VerifiedBundle | None
     answer: Answer
     failure: Failure
@@ -98,26 +115,36 @@ def run_m1_graph(
     started_monotonic: float | None = None,
     authorized_period_end_overrides: frozenset[str] = frozenset(),
     allow_explicit_zero_risk_free: bool = False,
+    codegen: CodegenProvider | None = None,
+    authorized_python_approvals: frozenset[str] = frozenset(),
+    max_heals: int = 2,
 ) -> GraphRunOutcome:
     started = monotonic() if started_monotonic is None else started_monotonic
     started_utc = datetime.now(timezone.utc).isoformat()
     if not 0 <= max_plan_retries <= 2:
         raise ValueError("max_plan_retries must be between zero and two")
+    if not 0 <= max_heals <= 2:
+        raise ValueError("max_heals must be between zero and two")
     if run_id is None:
         run_id = f"run_{uuid4().hex}"
     trace = TraceWriter(logs_root, trace_id=f"trace_{uuid4().hex}", run_id=run_id)
     records = tuple(dataset_records)
     published_bundle: VerifiedBundle | None = None
     decision_recorded = False
+    python_route = False
+    python_outcome: PythonRunOutcome | None = None
 
     def remaining_ms() -> int:
         return max(0, int(global_timeout_ms - (monotonic() - started) * 1000))
 
-    def ensure_failed_run_recorded(failure: Failure) -> None:
+    def ensure_failed_run_recorded(failure: Failure, *, attempt: int) -> None:
         existing = store.get_run(run_id)
         if existing is None:
-            store.record_failed_run(run_id, session_id=session_id, error_code=failure.code, error_hint=failure.hint)
-        elif existing["status"] == "RUNNING":
+            store.record_failed_run(
+                run_id, session_id=session_id, error_code=failure.code, error_hint=failure.hint,
+                **({"attempt": attempt} if python_route else {}),
+            )
+        elif existing["status"] == "RUNNING" and not python_route:
             store.update_run_outcome(run_id, "FAILED", failure.code, failure.hint, expected_status="RUNNING")
 
     def profile(state: _State) -> _State:
@@ -165,6 +192,7 @@ def run_m1_graph(
         return updates
 
     def plan(state: _State) -> _State:
+        nonlocal decision_recorded, python_route
         budget = remaining_ms()
         if budget == 0:
             return {"failure": _budget_failure("PLAN"), "pending_retry": False}
@@ -181,7 +209,9 @@ def run_m1_graph(
             updates["plan_retry_count"] = count
             write_event({**state, **updates}, "PLAN", "retry", "retrying", datetime.now(timezone.utc).isoformat(), None)
         try:
-            proposal = planner.propose_plan(plan_in, retry_feedback=state.get("retry_feedback"), retry_index=count)
+            proposal = planner.propose_plan(
+                plan_in.model_copy(deep=True), retry_feedback=state.get("retry_feedback"), retry_index=count,
+            )
         except PlanValidationError as exc:
             code = exc.code
         except ValidationError:
@@ -189,12 +219,36 @@ def run_m1_graph(
         except Exception:
             return {**updates, "failure": _failure("PLAN", "PROVIDER_ERROR", "Planner provider failed")}
         else:
+            if isinstance(proposal, PythonIntent) or (isinstance(proposal, dict) and proposal.get("route") == "python"):
+                python_route = True
+                updates["route"] = "python"
+                raw = proposal.model_dump() if isinstance(proposal, PythonIntent) else proposal
+                approval_id = raw.get("approval_id")
+                if not isinstance(approval_id, str) or approval_id not in authorized_python_approvals:
+                    return {**updates, "failure": _failure(
+                        "PLAN", "POLICY_DENIED", "Python route requires explicit run-bound approval",
+                    )}
+                try:
+                    validated_intent = validate_python_intent(
+                        PythonIntent.model_validate(raw), ctx=ctx, profiles=state["profiles"],
+                        authorized_python_approvals=authorized_python_approvals,
+                        authorized_period_end_overrides=authorized_period_end_overrides,
+                    )
+                except PlanValidationError as exc:
+                    return {**updates, "failure": _failure("PLAN", exc.code, exc.hint)}
+                except ValidationError:
+                    return {**updates, "failure": _failure("PLAN", "SCHEMA_INVALID", "Python intent failed validation")}
+                if remaining_ms() == 0:
+                    return {**updates, "failure": _budget_failure("PLAN")}
+                return {
+                    **updates, "validated_intent": validated_intent,
+                    "retry_feedback": None, "retry_code": None,
+                }
             try:
                 is_decision = isinstance(proposal, TerminalDecision) or (
                     isinstance(proposal, dict) and proposal.get("route") == "decision"
                 )
                 if is_decision:
-                    nonlocal decision_recorded
                     decision = TerminalDecision.model_validate(
                         proposal.model_dump() if isinstance(proposal, TerminalDecision) else proposal,
                     )
@@ -264,6 +318,118 @@ def run_m1_graph(
         updates.update(dsl_run_count=state["dsl_run_count"] + 1, container_triggered=True)
         return updates
 
+    def python_context(state: _State, budget: int) -> Context:
+        return state["plan_in"].ctx.model_copy(deep=True, update={
+            "remaining_ms": budget, "plan_retry_count": state["plan_retry_count"],
+            "heal_count": state["heal_count"],
+        })
+
+    def python_failure(
+        state: _State, stage: StateName, failure: Failure, *, run_details: dict[str, object] | None = None,
+        retriable: bool = True,
+    ) -> _State:
+        attempt: dict[str, object] = {
+            "attempt": state["heal_count"] + 1, "stage": stage, "status": "failed",
+            "error_code": failure.code, "error_fingerprint": failure.digest,
+        }
+        if checked := state.get("checked_candidate"):
+            attempt.update(code_id=checked.code_id, code_sha256=checked.code_sha256)
+        if run_details:
+            attempt.update(run_details)
+        updates: _State = {"attempts": (*state["attempts"], attempt), "pending_heal": None}
+        key = (failure.code, stage, failure.digest)
+        seen = state["seen_fingerprints"]
+        if (
+            retriable and failure.code in RETRIABLE_PYTHON_CODES and state["heal_count"] < max_heals
+            and key not in seen and remaining_ms() > 0
+        ):
+            return {**updates, "pending_heal": failure, "seen_fingerprints": seen | {key}}
+        return {**updates, "failure": failure}
+
+    def request_candidate(state: _State, *, healing: bool = False) -> _State:
+        stage = "SELF_HEAL" if healing else "CODEGEN"
+        budget = remaining_ms()
+        if budget == 0:
+            return {"failure": _budget_failure(stage), "pending_heal": None}
+        if codegen is None:
+            return python_failure(state, stage, make_failure("INFRA_ERROR", stage, "Codegen provider is unavailable"))
+        updates: _State = {"candidate": None, "checked_candidate": None, "pending_heal": None}
+        intent = state["validated_intent"].intent.model_copy(deep=True)
+        if healing:
+            failure = state["pending_heal"]
+            assert failure is not None
+            if state["heal_count"] >= max_heals:
+                return {"failure": failure, "pending_heal": None}
+            updates["heal_count"] = state["heal_count"] + 1
+            previous = state.get("candidate")
+            ctx = python_context({**state, **updates}, budget)
+            request = HealIn(
+                ctx=ctx, plan=intent, previous_candidate=previous.model_copy(deep=True) if previous else None,
+                failure=failure.model_copy(deep=True),
+            )
+            write_event(
+                {**state, "heal_count": updates["heal_count"]}, "SELF_HEAL", "retry", "retrying",
+                datetime.now(timezone.utc).isoformat(), None,
+            )
+        else:
+            request = CodegenIn(ctx=python_context(state, budget), plan=intent, sdk_version="sandbox_py_v1")
+        current = {**state, **updates}
+        try:
+            if isinstance(request, HealIn):
+                proposal = codegen.heal_code(request)
+            else:
+                proposal = codegen.generate_code(request)
+        except ValidationError:
+            failure = make_failure("SCHEMA_INVALID", "CODEGEN", "Provider candidate failed schema validation")
+        except Exception:
+            failure = make_failure("PROVIDER_ERROR", stage, "Codegen provider failed")
+            return {**updates, **python_failure(current, stage, failure)}
+        else:
+            try:
+                candidate = Candidate.model_validate(proposal.model_dump() if isinstance(proposal, Candidate) else proposal)
+                updates["candidate"] = candidate
+                updates["checked_candidate"] = check_python_candidate(candidate)
+            except ValidationError:
+                failure = make_failure("SCHEMA_INVALID", "CODEGEN", "Provider candidate failed schema validation")
+            except PythonShapeError as exc:
+                failure = make_failure(exc.code, "CODEGEN", exc.hint)
+            else:
+                if remaining_ms() == 0:
+                    return {**updates, **python_failure(current, stage, _budget_failure(stage))}
+                return updates
+        return {**updates, **python_failure(current, "CODEGEN", failure)}
+
+    def sandbox_run(state: _State) -> _State:
+        nonlocal python_outcome
+        python_outcome = None
+        updates: _State = {"python_outcome": None}
+        budget = remaining_ms()
+        if budget == 0:
+            return {**updates, **python_failure(state, "SANDBOX_RUN", _budget_failure("SANDBOX_RUN"))}
+        candidate, checked = state["candidate"], state["checked_candidate"]
+        assert candidate is not None and checked is not None
+        try:
+            python_outcome = run_python_candidate(
+                executor, store, image_id, session_id=session_id, ctx=python_context(state, budget),
+                validated=state["validated_intent"], profiles=state["profiles"], candidate=candidate,
+                checked=checked, attempt=state["heal_count"] + 1, dataset_records=records,
+                inputs_root=inputs_root, authorized_python_approvals=authorized_python_approvals,
+                authorized_period_end_overrides=authorized_period_end_overrides,
+                deadline_monotonic=started + global_timeout_ms / 1000,
+            )
+        except PythonRunnerError as exc:
+            if exc.container_triggered:
+                updates.update(python_run_count=state["python_run_count"] + 1, container_triggered=True)
+            failure = Failure(code=exc.code, hint=exc.hint, digest=exc.error_fingerprint)
+            details = {"container_id": exc.container_id, "exit_code": exc.exit_code, "oom": exc.oom}
+            return {**updates, **python_failure(
+                state, "SANDBOX_RUN", failure, run_details=details, retriable=exc.retriable,
+            )}
+        return {
+            "python_outcome": python_outcome, "python_run_count": state["python_run_count"] + 1,
+            "container_triggered": True,
+        }
+
     def revoke_publication(bundle: VerifiedBundle, node: StateName, failure: Failure) -> Failure:
         nonlocal published_bundle
         try:
@@ -281,15 +447,24 @@ def run_m1_graph(
 
     def verify(state: _State) -> _State:
         nonlocal published_bundle
-        outcome = state["dsl_outcome"]
+        python = state["route"] == "python"
+        outcome = state.get("python_outcome") if python else state["dsl_outcome"]
+        assert outcome is not None
         if outcome.run_id != run_id:
-            return {"failure": _failure("VERIFY", "INVARIANT_VIOLATION", "DSL run identity changed")}
+            return {"failure": _failure("VERIFY", "INVARIANT_VIOLATION", "Execution run identity changed")}
         if remaining_ms() == 0:
             failure = _budget_failure("VERIFY")
             try:
-                store.update_run_outcome(run_id, "FAILED", failure.code, failure.hint, expected_status="RUNNING")
+                store.update_run_outcome(
+                    run_id, "FAILED", failure.code, failure.hint, expected_status="RUNNING",
+                    **({"expected_attempt": outcome.attempt} if isinstance(outcome, PythonRunOutcome) else {}),
+                )
             except (sqlite3.Error, ValueError):
-                failure = _failure("VERIFY", "INFRA_ERROR", "Could not finalize the expired DSL run")
+                failure = _failure("VERIFY", "INFRA_ERROR", "Could not finalize the expired execution")
+            if isinstance(outcome, PythonRunOutcome):
+                return python_failure(state, "VERIFY", failure, run_details={
+                    "container_id": outcome.container_id, "exit_code": outcome.exit_code,
+                })
             return {"failure": failure}
 
         def check_budget() -> None:
@@ -298,18 +473,37 @@ def run_m1_graph(
                 raise VerificationError(failure.code, failure.hint)
 
         try:
-            bundle = verify_and_publish(
-                outcome, validated=state["validated_plan"], dataset_records=records,
-                published_root=published_root, store=store, check_budget=check_budget,
-            )
+            if isinstance(outcome, PythonRunOutcome):
+                bundle = verify_and_publish_python(
+                    outcome, validated=state["validated_intent"], dataset_records=records,
+                    inputs_root=inputs_root, published_root=published_root, store=store,
+                    attempt_logs=state["attempts"], check_budget=check_budget,
+                )
+            else:
+                bundle = verify_and_publish(
+                    outcome, validated=state["validated_plan"], dataset_records=records,
+                    published_root=published_root, store=store, check_budget=check_budget,
+                )
             published_bundle = bundle
         except VerificationError as exc:
+            if isinstance(outcome, PythonRunOutcome):
+                code = exc.code if exc.code in get_args(FailureCode) else "INFRA_ERROR"
+                return python_failure(
+                    state, "VERIFY", make_failure(code, "VERIFY", exc.hint),
+                    run_details={"container_id": outcome.container_id, "exit_code": outcome.exit_code},
+                )
             if exc.code == "BUDGET_EXHAUSTED":
                 return {"failure": _budget_failure("VERIFY")}
             return {"failure": _failure("VERIFY", exc.code, "DSL result verification failed")}
         if remaining_ms() == 0:
             failure = revoke_publication(bundle, "VERIFY", _budget_failure("VERIFY"))
+            if isinstance(outcome, PythonRunOutcome):
+                return {**python_failure(state, "VERIFY", failure, run_details={
+                    "container_id": outcome.container_id, "exit_code": outcome.exit_code,
+                }), "bundle": None}
             return {"failure": failure, "bundle": None}
+        if isinstance(outcome, PythonRunOutcome):
+            return {"bundle": bundle, "attempts": tuple(bundle.replay_manifest["attempts"])}
         return {"bundle": bundle}
 
     def synthesize(state: _State) -> _State:
@@ -336,9 +530,9 @@ def run_m1_graph(
         utc: str, duration: float | None,
     ) -> None:
         bundle = state.get("bundle")
-        failure = state.get("failure")
+        failure = state.get("failure") or state.get("pending_heal")
         answer = state.get("answer")
-        outcome = state.get("dsl_outcome")
+        outcome = state.get("python_outcome") or state.get("dsl_outcome")
         triggered = state["container_triggered"]
         digest = outcome.image_digest if outcome else image_id if triggered else None
         reason_code = (
@@ -355,6 +549,8 @@ def run_m1_graph(
             verification_level=bundle.published.verification_level if bundle else None,
             started_at_utc=utc, duration_ms=duration, container_triggered=triggered,
             image_digest=digest if digest and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) else None,
+            attempt=state["heal_count"] + 1, heal_count=state["heal_count"],
+            error_fingerprint=failure.digest if failure and route == "python" else None,
         )
 
     def traced(name: StateName, handler):
@@ -364,7 +560,7 @@ def run_m1_graph(
             write_event(state, name, "enter", "running", utc, None)
             updates = handler(state)
             current = {**state, **updates}
-            retry = name == "PLAN" and bool(updates.get("pending_retry"))
+            retry = bool(updates.get("pending_retry") or updates.get("pending_heal"))
             duration = (monotonic() - start) * 1000
             status = "failed" if current.get("failure") else "retrying" if retry else "completed"
             write_event(current, name, "exit", status, utc, duration)
@@ -375,34 +571,57 @@ def run_m1_graph(
     def after_profile(state: _State) -> Literal["PLAN", "__end__"]:
         return END if state.get("failure") else "PLAN"
 
-    def after_plan(state: _State) -> Literal["PLAN", "DSL_RUN", "__end__"]:
+    def after_plan(state: _State) -> Literal["PLAN", "DSL_RUN", "CODEGEN", "__end__"]:
         if state.get("failure"):
             return END
         if state.get("pending_retry"):
             return "PLAN"
+        if state.get("route") == "python":
+            return "CODEGEN"
         return END if state.get("route") == "decision" else "DSL_RUN"
 
     def after_dsl(state: _State) -> Literal["VERIFY", "__end__"]:
         return END if state.get("failure") else "VERIFY"
 
-    def after_verify(state: _State) -> Literal["SYNTHESIZE", "__end__"]:
-        return END if state.get("failure") else "SYNTHESIZE"
+    def after_codegen(state: _State) -> Literal["SANDBOX_RUN", "SELF_HEAL", "__end__"]:
+        if state.get("failure"):
+            return END
+        return "SELF_HEAL" if state.get("pending_heal") else "SANDBOX_RUN"
+
+    def after_run(state: _State) -> Literal["VERIFY", "SELF_HEAL", "__end__"]:
+        if state.get("failure"):
+            return END
+        return "SELF_HEAL" if state.get("pending_heal") else "VERIFY"
+
+    def after_verify(state: _State) -> Literal["SYNTHESIZE", "SELF_HEAL", "__end__"]:
+        if state.get("failure"):
+            return END
+        return "SELF_HEAL" if state.get("pending_heal") else "SYNTHESIZE"
 
     graph = StateGraph(_State)
     graph.add_node("PROFILE", traced("PROFILE", profile))
     graph.add_node("PLAN", traced("PLAN", plan))
     graph.add_node("DSL_RUN", traced("DSL_RUN", dsl_run))
+    graph.add_node("CODEGEN", traced("CODEGEN", request_candidate))
+    graph.add_node("SANDBOX_RUN", traced("SANDBOX_RUN", sandbox_run))
+    graph.add_node("SELF_HEAL", traced("SELF_HEAL", lambda state: request_candidate(state, healing=True)))
     graph.add_node("VERIFY", traced("VERIFY", verify))
     graph.add_node("SYNTHESIZE", traced("SYNTHESIZE", synthesize))
     graph.add_edge(START, "PROFILE")
     graph.add_conditional_edges("PROFILE", after_profile)
     graph.add_conditional_edges("PLAN", after_plan)
     graph.add_conditional_edges("DSL_RUN", after_dsl)
+    graph.add_conditional_edges("CODEGEN", after_codegen)
+    graph.add_conditional_edges("SANDBOX_RUN", after_run)
+    graph.add_conditional_edges("SELF_HEAL", after_codegen)
     graph.add_conditional_edges("VERIFY", after_verify)
     graph.add_edge("SYNTHESIZE", END)
 
     try:
-        result = graph.compile().invoke({"plan_retry_count": 0, "dsl_run_count": 0, "container_triggered": False})
+        result = graph.compile().invoke({
+            "plan_retry_count": 0, "dsl_run_count": 0, "container_triggered": False, "heal_count": 0,
+            "python_run_count": 0, "attempts": (), "seen_fingerprints": frozenset(),
+        })
         elapsed = (monotonic() - started) * 1000
         if not result.get("failure") and int(global_timeout_ms - elapsed) <= 0:
             if bundle := result.get("bundle"):
@@ -418,7 +637,7 @@ def run_m1_graph(
             elapsed = (monotonic() - started) * 1000
         status = "failed" if result.get("failure") else "completed"
         if status == "failed":
-            ensure_failed_run_recorded(result["failure"])
+            ensure_failed_run_recorded(result["failure"], attempt=result["heal_count"] + 1)
         write_event(result, result["last_node"], "terminal", status, started_utc, elapsed)
     except BaseException:
         with suppress(BaseException):
@@ -428,7 +647,10 @@ def run_m1_graph(
                 revoke_publication(published_bundle, "VERIFY", failure)
             elif existing is None:
                 store.record_failed_run(run_id, session_id=session_id, error_code=failure.code, error_hint=failure.hint)
-            else:
+            elif not python_route or (
+                python_outcome is not None and existing["attempt"] == python_outcome.attempt
+                and existing["container_id"] == python_outcome.container_id
+            ):
                 publication = Path(existing["published_dir"]) if existing["published_dir"] else None
                 dir_gone = True
                 if publication is not None:
@@ -454,7 +676,8 @@ def run_m1_graph(
         raise
     return GraphRunOutcome(
         trace_id=trace.trace_id, run_id=run_id, status=status, plan_retry_count=result["plan_retry_count"],
-        heal_count=0, dsl_run_count=result["dsl_run_count"], container_triggered=result["container_triggered"],
+        heal_count=result["heal_count"], dsl_run_count=result["dsl_run_count"],
+        container_triggered=result["container_triggered"], python_run_count=result["python_run_count"],
         elapsed_ms=elapsed, trace_path=trace.path, bundle=result.get("bundle"), answer=result.get("answer"),
-        failure=result.get("failure"),
+        failure=result.get("failure"), attempts=result["attempts"],
     )

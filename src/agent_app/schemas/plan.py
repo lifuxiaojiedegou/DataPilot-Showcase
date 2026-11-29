@@ -4,7 +4,7 @@ from typing import Annotated, Literal, Self
 from pydantic import AfterValidator, Field, StringConstraints, model_validator
 
 from .common import (
-    Column, Context, Contract, Currency, FieldValue, FiniteNumber, FourIds, Ids, IdStr,
+    Column, Context, Contract, Currency, Failure, FieldValue, FiniteNumber, FourIds, Ids, IdStr,
     OmittableFieldsContract, ScalarValue, Sha256Str, ShortStr, Text,
 )
 
@@ -329,7 +329,17 @@ class TerminalDecision(Contract):
     detail_ids: Ids
 
 
-PlanDecision = PlanOut | TerminalDecision
+class PythonIntent(Contract):
+    route: Literal["python"]
+    goal: Text
+    outside_dsl_reason: IdStr
+    approval_id: IdStr
+    result: OutputSpec
+    basis_card: BasisCard
+    invariants: Annotated[Ids, Field(min_length=1, max_length=12)]
+
+
+PlanDecision = PlanOut | PythonIntent | TerminalDecision
 
 
 class DslRunIn(Contract):
@@ -337,3 +347,33 @@ class DslRunIn(Contract):
     plan: PlanOut
     plan_sha256: Sha256Str
     basis_card: BasisCard
+
+
+class CodegenIn(Contract):
+    ctx: Context
+    plan: PythonIntent
+    sdk_version: IdStr
+
+
+class Candidate(Contract):
+    python: Annotated[str, StringConstraints(min_length=1, max_length=12288)]
+
+    @model_validator(mode="after")
+    def _byte_limit(self) -> Self:
+        if len(self.python.encode("utf-8")) > 12288:
+            raise ValueError("Candidate must fit within 12 KiB of UTF-8")
+        return self
+
+
+class RunIn(Contract):
+    ctx: Context
+    attempt: Annotated[int, Field(ge=1, le=3)]
+    plan_sha256: Sha256Str
+    code_id: IdStr
+
+
+class HealIn(Contract):
+    ctx: Context
+    plan: PythonIntent
+    previous_candidate: Candidate | None
+    failure: Failure

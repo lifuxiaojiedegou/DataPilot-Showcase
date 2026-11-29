@@ -1,5 +1,8 @@
-"""Audit the collected DSL result against the approved plan before publication."""
+"""Audit collected results against approved contracts before publication."""
 
+from __future__ import annotations
+
+import csv
 import hashlib
 import json
 import math
@@ -7,31 +10,39 @@ import re
 import shutil
 import sqlite3
 import time
-from collections.abc import Callable, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import ValidationError
 
-from agent_app.dsl.validator import ValidatedPlan
+from agent_app.config import INPUT_MAX_BYTES
+from agent_app.dsl.validator import ValidatedPlan, ValidatedPythonIntent
 from agent_app.runtime_core.dsl_engine import (
     DSL_ENGINE_VERSION, _is_row_preserving_post_aggregate, _match_coverage,
     reachable_source_ids, timestamp_sort_key,
 )
 from agent_app.runtime_core.metrics import METRIC_REGISTRY
-from agent_app.runtime_core.tabular import MAX_ROWS, SUPPORTED_PARSER_PROFILES
+from agent_app.runtime_core.profile import _HEADER_CONTROLS
+from agent_app.runtime_core.tabular import (
+    MAX_ROWS, SUPPORTED_PARSER_PROFILES, TabularInputError, TabularLimitError, iter_tabular_rows,
+)
 from agent_app.sandbox.collector import CollectedOutput, OutputRejected, _parse_json, _verify_png
 from agent_app.sandbox.dsl_runner import DslRunOutcome
 from agent_app.schemas import (
-    ArtifactRecord, BoundaryPair, Dataset, Kind, OutputSpec, Published, ResultField, ResultManifest, Step,
+    ArtifactRecord, BoundaryPair, Dataset, Kind, MetricFact, OutputSpec, Published, ResultField,
+    ResultManifest, Step,
 )
 from agent_app.storage.db import RunStore
-from agent_app.storage.intake import DatasetRecord
+from agent_app.storage.intake import DatasetRecord, IntakeError, load_authorized_dataset_bytes
+
+if TYPE_CHECKING:
+    from agent_app.sandbox.python_runner import PythonRunOutcome
 
 _RUN_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 _IMAGE_DIGEST = re.compile(r"sha256:([0-9a-f]{64})")
@@ -107,6 +118,16 @@ def _valid_cell(value: object, field: ResultField) -> bool:
     if field.type == "number":
         return type(value) is float and math.isfinite(value)
     return type(value) is {"integer": int, "string": str, "boolean": bool}[field.type]
+
+
+def _valid_python_cell(value: object, field: ResultField) -> bool:
+    if value is None:
+        return field.nullable
+    if field.type == "array":
+        return isinstance(value, list)
+    if field.type == "number" and type(value) is int:
+        return True
+    return _valid_cell(value, field)
 
 
 def _audit_temporal_value(value: str, kind: Kind, output_kind: Literal["scalar", "table"]) -> None:
@@ -288,6 +309,8 @@ def _comparable(value: object, field: ResultField, source_kind: Kind | None = No
         return None
     if field.type == "decimal":
         return Decimal(value)
+    if field.type == "array":
+        return _canonical_json(value)
     if source_kind == "timestamp":
         try:
             return timestamp_sort_key(datetime.fromisoformat(value))
@@ -298,15 +321,17 @@ def _comparable(value: object, field: ResultField, source_kind: Kind | None = No
 
 def _audit_rows(
     rows: list, fields: dict[str, ResultField], key_columns: Sequence[str], spec: OutputSpec,
-    source_schema: dict[str, Kind],
+    source_schema: dict[str, Kind] | None = None,
 ) -> None:
     keys_seen = set()
     previous = None
+    valid_cell = _valid_cell if source_schema is not None else _valid_python_cell
+    source_schema = source_schema or {}
     for row in rows:
         if (
             not isinstance(row, dict)
             or row.keys() != fields.keys()
-            or any(not _valid_cell(row[name], field) for name, field in fields.items())
+            or any(not valid_cell(row[name], field) for name, field in fields.items())
         ):
             raise VerificationError("SCHEMA_INVALID", "A result row does not match its declared fields")
         if key_columns:
@@ -317,7 +342,7 @@ def _audit_rows(
         current = []
         for sort_key in spec.order_by:
             field = fields[sort_key.column_id]
-            current.append(_comparable(row[field.field], field, source_schema[field.source_field]))
+            current.append(_comparable(row[field.field], field, source_schema.get(field.source_field)))
         if previous is not None:
             for before, after, sort_key in zip(previous, current, spec.order_by):
                 if before == after:
@@ -328,8 +353,7 @@ def _audit_rows(
         previous = current
 
 
-def _audit_table(validated: ValidatedPlan, summary: dict, output: CollectedOutput) -> dict:
-    spec = validated.plan.result
+def _read_table(spec: OutputSpec, summary: dict, output: CollectedOutput) -> dict:
     table = _read_json(output, "table.json")
     if table.keys() != {"columns", "key_columns", "units", "total_rows", "truncated", "rows"}:
         raise VerificationError("SCHEMA_INVALID", "Table artifact fields do not match the contract")
@@ -349,9 +373,23 @@ def _audit_table(validated: ValidatedPlan, summary: dict, output: CollectedOutpu
         or total < 0
         or type(truncated) is not bool
         or type(summary.get("total_rows")) is not int
+        or type(summary.get("truncated")) is not bool
         or summary != {"kind": "table", "status": "ok", "total_rows": total, "truncated": truncated}
     ):
         raise VerificationError("SCHEMA_INVALID", "Table metadata does not match the output plan")
+    return table
+
+
+def _check_table_size(table: dict) -> None:
+    rows, total, truncated = table["rows"], table["total_rows"], table["truncated"]
+    if len(rows) != min(total, _ROW_LIMIT) or truncated != (total > _ROW_LIMIT):
+        raise VerificationError("INVARIANT_VIOLATION", "Table row count or truncation is inconsistent")
+
+
+def _audit_table(validated: ValidatedPlan, summary: dict, output: CollectedOutput) -> dict:
+    spec = validated.plan.result
+    table = _read_table(spec, summary, output)
+    rows, total, truncated = table["rows"], table["total_rows"], table["truncated"]
     steps = {step.id: step for step in validated.plan.steps}
     source = steps[spec.source]
     while _is_row_preserving_post_aggregate(source.model_dump(mode="json")):
@@ -368,9 +406,9 @@ def _audit_table(validated: ValidatedPlan, summary: dict, output: CollectedOutpu
         and (total > _ROW_LIMIT or truncated)
     ):
         raise VerificationError("INVARIANT_VIOLATION", "Published grouped metric exceeds 1000 groups")
-    if len(rows) != min(total, _ROW_LIMIT) or truncated != (total > _ROW_LIMIT):
-        raise VerificationError("INVARIANT_VIOLATION", "Table row count or truncation is inconsistent")
+    _check_table_size(table)
     source_schema = validated.step_schemas[spec.source]
+    fields = {field.field: field for field in spec.fields}
     _audit_rows(rows, fields, spec.key_columns, spec, source_schema)
     for field in spec.fields:
         if source_schema[field.source_field] == "date":
@@ -381,8 +419,10 @@ def _audit_table(validated: ValidatedPlan, summary: dict, output: CollectedOutpu
     return {**table, "table_sha256": _sha256(_canonical_json(rows))}
 
 
-def _audit_chart(validated: ValidatedPlan, summary: dict, outputs: dict, run_id: str) -> dict:
-    spec = validated.plan.result
+def _audit_chart(
+    spec: OutputSpec, summary: dict, outputs: dict, run_id: str,
+    source_schema: dict[str, Kind] | None = None,
+) -> dict:
     plot = _read_json(outputs["plot-data.json"], "plot-data.json")
     _verify_png(outputs["chart.png"].data, None)
     x = next(field for field in spec.fields if field.source_field == spec.chart.x)
@@ -404,7 +444,8 @@ def _audit_chart(validated: ValidatedPlan, summary: dict, outputs: dict, run_id:
         or any(key.column_id not in plotted for key in spec.order_by)
     ):
         raise VerificationError("SCHEMA_INVALID", "Chart metadata does not match the output plan")
-    _audit_rows(points, plotted, spec.key_columns or [x.field], spec, validated.step_schemas[spec.source])
+    key_columns = (spec.key_columns or [x.field]) if source_schema is not None else spec.key_columns
+    _audit_rows(points, plotted, key_columns, spec, source_schema)
     if any(point[x.field] is None or point[y.field] is None for point in points):
         raise VerificationError("SCHEMA_INVALID", "A bar chart coordinate is null")
     return {
@@ -416,7 +457,9 @@ def _audit_chart(validated: ValidatedPlan, summary: dict, outputs: dict, run_id:
 
 
 def _frozen_datasets(
-    outcome: DslRunOutcome, validated: ValidatedPlan, records: Sequence[DatasetRecord],
+    outcome: DslRunOutcome | PythonRunOutcome,
+    validated: ValidatedPlan | ValidatedPythonIntent,
+    records: Sequence[DatasetRecord],
 ) -> tuple[tuple[Dataset, int], ...]:
     reported = {record.dataset_id: (record.dataset, record.version) for record in records}
     frozen = outcome.dataset_identities
@@ -816,6 +859,100 @@ def _publish_files(
                 time.sleep(0.02 * (2**attempt))
 
 
+@contextmanager
+def _publication(
+    run_id: str, published_root: Path, store: RunStore, check_budget: Callable[[], None] | None,
+    *, expected_attempt: int | None = None,
+) -> Iterator[tuple[Path, Callable[[dict[str, bytes], dict[str, str]], None]]]:
+    if not _RUN_ID.fullmatch(run_id):
+        raise VerificationError("INFRA_ERROR", "The run identity is invalid")
+    root = Path(published_root).resolve()
+    destination = root / run_id
+    if _path_exists(destination):
+        raise VerificationError("INFRA_ERROR", "This run already has an immutable publication")
+    attempt_filter = {} if expected_attempt is None else {"expected_attempt": expected_attempt}
+    created = False
+    attached = False
+
+    def owns_attempt() -> bool:
+        if expected_attempt is None:
+            return True
+        current = store.get_run(run_id)
+        return current is not None and current["attempt"] == expected_attempt
+
+    def commit(files: dict[str, bytes], hashes: dict[str, str]) -> None:
+        nonlocal attached, created
+        if _path_exists(destination):
+            raise VerificationError("INFRA_ERROR", "This run already has an immutable publication")
+        if check_budget is not None:
+            check_budget()
+        store.attach_publication(run_id, destination, **attempt_filter)
+        attached = True
+        _publish_files(root, destination, files, check_budget)
+        created = True
+        if check_budget is not None:
+            check_budget()
+        store.publish_run_artifacts(run_id, (
+            (name, hashes[name], len(content), destination / name) for name, content in files.items()
+        ), **attempt_filter)
+
+    try:
+        yield destination, commit
+    except Exception as exc:
+        if isinstance(exc, VerificationError):
+            error = exc
+        elif isinstance(exc, (ValidationError, OutputRejected)):
+            error = VerificationError("SCHEMA_INVALID", "Result artifacts failed schema validation")
+        else:
+            error = VerificationError("INFRA_ERROR", "Could not publish the audited result")
+        try:
+            if owns_attempt():
+                try:
+                    if created or (attached and _path_exists(destination)):
+                        with suppress(FileNotFoundError):
+                            shutil.rmtree(destination)
+                finally:
+                    dir_gone = not _path_exists(destination)
+                    if created or dir_gone:
+                        store.update_run_outcome(
+                            run_id, "FAILED", error.code, error.hint, expected_status="RUNNING", **attempt_filter,
+                        )
+                        if attached and dir_gone:
+                            store.clear_publication_dir(run_id, **attempt_filter)
+        except (OSError, sqlite3.Error, RuntimeError, ValueError) as recovery_error:
+            raise VerificationError("INFRA_ERROR", "Could not roll back the failed publication") from recovery_error
+        if error is exc:
+            raise
+        raise error from exc
+    except BaseException:
+        with suppress(BaseException):
+            if owns_attempt():
+                error_code, error_hint = "INFRA_ERROR", "Publication was interrupted"
+                if created or (attached and _path_exists(destination)):
+                    with suppress(OSError):
+                        shutil.rmtree(destination)
+                dir_gone = not _path_exists(destination)
+                existing = store.get_run(run_id)
+                if existing is not None and existing["status"] == "SUCCEEDED":
+                    if store.list_artifacts(run_id):
+                        store.revoke_run_artifacts(run_id, error_code, error_hint, **attempt_filter)
+                    else:
+                        store.update_run_outcome(
+                            run_id, "FAILED", error_code, error_hint, expected_status="SUCCEEDED", **attempt_filter,
+                        )
+                    if dir_gone:
+                        store.clear_publication_dir(run_id, **attempt_filter)
+                elif existing is not None and existing["status"] == "RUNNING":
+                    if dir_gone:
+                        store.update_run_outcome(
+                            run_id, "FAILED", error_code, error_hint, expected_status="RUNNING", **attempt_filter,
+                        )
+                        store.clear_publication_dir(run_id, **attempt_filter)
+                    else:
+                        store.mark_runs_interrupted([run_id], **attempt_filter)
+        raise
+
+
 def verify_and_publish(
     run_outcome: DslRunOutcome,
     *,
@@ -826,15 +963,7 @@ def verify_and_publish(
     check_budget: Callable[[], None] | None = None,
 ) -> VerifiedBundle:
     run_id = run_outcome.run_id
-    if not _RUN_ID.fullmatch(run_id):
-        raise VerificationError("INFRA_ERROR", "The run identity is invalid")
-    root = Path(published_root).resolve()
-    destination = root / run_id
-    if _path_exists(destination):
-        raise VerificationError("INFRA_ERROR", "This run already has an immutable publication")
-    created = False
-    attached = False
-    try:
+    with _publication(run_id, published_root, store, check_budget) as (destination, commit):
         if run_outcome.plan_sha256 != validated.plan_sha256:
             raise VerificationError("INVARIANT_VIOLATION", "Executed plan hash does not match the plan being published")
         outputs = run_outcome.outputs
@@ -852,7 +981,7 @@ def verify_and_publish(
         elif effective_kind == "table":
             table = _audit_table(validated, summary, outputs["table.json"])
         else:
-            chart = _audit_chart(validated, summary, outputs, run_id)
+            chart = _audit_chart(spec, summary, outputs, run_id, validated.step_schemas[spec.source])
         _audit_step_audit_consistency(validated, step_audit, table=table, scalar=scalar)
 
         files = {name: item.data for name, item in outputs.items() if name != "result.json"}
@@ -912,62 +1041,463 @@ def verify_and_publish(
             run_id, manifest, published, destination, effective_kind, scalar, table, chart, replay,
             hashes["replay.json"], manifest.boundary,
         )
-        if _path_exists(destination):
-            raise VerificationError("INFRA_ERROR", "This run already has an immutable publication")
-        if check_budget is not None:
-            check_budget()
-        store.attach_publication(run_id, destination)
-        attached = True
-        _publish_files(root, destination, files, check_budget)
-        created = True
-        if check_budget is not None:
-            check_budget()
-        store.publish_run_artifacts(run_id, (
-            (name, hashes[name], len(content), destination / name) for name, content in files.items()
-        ))
+        commit(files, hashes)
         return bundle
-    except Exception as exc:
-        if isinstance(exc, VerificationError):
-            error = exc
-        elif isinstance(exc, (ValidationError, OutputRejected)):
-            error = VerificationError("SCHEMA_INVALID", "Result artifacts failed schema validation")
-        else:
-            error = VerificationError("INFRA_ERROR", "Could not publish the audited result")
+
+
+def _audit_python_scalar(
+    spec: OutputSpec, summary: dict, plan_sha256: str,
+) -> tuple[dict[str, dict[str, object]], list[MetricFact]]:
+    entries = summary.get("fields")
+    if (
+        summary.keys() != {"kind", "status", "fields"}
+        or not isinstance(entries, dict)
+        or entries.keys() != {field.field for field in spec.fields}
+    ):
+        raise VerificationError("SCHEMA_INVALID", "Scalar fields do not match the output intent")
+    scalar = {}
+    facts = []
+    for field in spec.fields:
+        entry = entries[field.field]
+        if (
+            not isinstance(entry, dict)
+            or entry.keys() != {"value", "unit", "row_count"}
+            or entry["unit"] != field.unit
+            or type(entry["row_count"]) is not int
+            or entry["row_count"] < 0
+            or not _valid_python_cell(entry["value"], field)
+        ):
+            raise VerificationError("SCHEMA_INVALID", "A scalar value does not match its field contract")
+        value = entry["value"]
+        scalar[field.field] = {"value": value, "unit": field.unit}
+        if field.type not in _NUMERIC_FIELD_TYPES:
+            continue
+        canonical = None
+        if value is not None:
+            number = Decimal(str(value))
+            canonical = "0" if number.is_zero() else format(number, "f")
+            if not _canonical_decimal(canonical):
+                raise VerificationError("SCHEMA_INVALID", "A scalar number cannot be represented as a metric")
+        unit = (field.unit or "unitless").lower()
+        if not _RUN_ID.fullmatch(unit):
+            unit = "percent" if unit == "%" else f"unit_{_sha256(unit.encode('utf-8'))[:16]}"
+        facts.append(MetricFact(
+            metric_id=field.field,
+            function_version="sandbox_py_v1",
+            canonical_value=canonical,
+            unit=unit,
+            currency="CNY" if field.unit == "CNY" else None,
+            period=None,
+            row_count=entry["row_count"],
+            basis_id=f"basis_{plan_sha256[:16]}",
+            source_step_id=spec.source,
+            status="unavailable" if value is None else "ok",
+            reason_code="candidate_null" if value is None else None,
+        ))
+    return scalar, facts
+
+
+def _source_column(header: list[str], name: str) -> int | None:
+    for index in range(len(header)):
+        if name == f"c{index + 1:02d}":
+            return index
+    labels = [_HEADER_CONTROLS.sub(" ", label).strip()[:128].casefold() for label in header]
+    matches = [index for index, label in enumerate(labels) if name == label]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _source_value(cells: list, index: int) -> str | None:
+    if index >= len(cells) or cells[index].issue is not None:
+        return None
+    return cells[index].text
+
+
+@contextmanager
+def _open_audit_source(
+    record: DatasetRecord, *, dataset_bytes: Mapping[str, bytes] | None, inputs_root: Path | None,
+    store: RunStore, session_id: str,
+) -> Iterator[Iterator[list]]:
+    try:
+        raw = None if dataset_bytes is None else dataset_bytes.get(record.dataset_id)
+        if raw is None:
+            authorized, raw = load_authorized_dataset_bytes(
+                store, session_id=session_id, dataset_id=record.dataset_id,
+                version=record.version, inputs_root=inputs_root,
+            )
+            if authorized != record:
+                raise VerificationError("INFRA_ERROR", "The audit dataset registration changed")
+        if len(raw) != record.byte_size or _sha256(raw) != record.sha256:
+            raise VerificationError("INFRA_ERROR", "The audit dataset does not match its frozen hash")
+        if csv.field_size_limit() < INPUT_MAX_BYTES:
+            csv.field_size_limit(INPUT_MAX_BYTES)
+        with TemporaryDirectory(prefix="python-audit-") as directory:
+            path = Path(directory) / "snapshot"
+            path.write_bytes(raw)
+            with closing(iter_tabular_rows(
+                path, parser_profile_id=record.parser_profile_id, sheet=record.sheet,
+            )) as rows:
+                yield rows
+    except IntakeError as exc:
+        raise VerificationError(exc.code, "Could not read the authorized audit dataset") from exc
+    except TabularInputError as exc:
+        raise VerificationError("INPUT_INVALID", "Could not parse the frozen audit dataset") from exc
+    except TabularLimitError as exc:
+        raise VerificationError("RESOURCE_LIMIT", "The audit dataset exceeds parser limits") from exc
+
+
+def _key_token(value: object, field: ResultField) -> object:
+    if value is not None and field.type in _NUMERIC_FIELD_TYPES:
+        return Decimal(str(value))
+    return _comparable(value, field)
+
+
+def _source_key(value: str | None, field: ResultField) -> object:
+    if value is None or not value.strip():
+        return None
+    if field.type == "string":
+        return value
+    if field.type in _NUMERIC_FIELD_TYPES:
+        parsed = Decimal(value)
+        if not parsed.is_finite() or (field.type == "integer" and parsed != parsed.to_integral_value()):
+            raise ValueError("Invalid numeric source key")
+        return parsed
+    if field.type == "boolean" and value.strip().casefold() in {"true", "false"}:
+        return value.strip().casefold() == "true"
+    if field.type == "array":
+        parsed = json.loads(value)
+        if isinstance(parsed, list):
+            return _canonical_json(parsed)
+    raise ValueError("Invalid source key")
+
+
+def _audit_source_keys(
+    spec: OutputSpec, table: dict | None, records: Sequence[DatasetRecord],
+    open_source: Callable, check_budget: Callable[[], None] | None,
+) -> None:
+    if table is None:
+        raise VerificationError("INVARIANT_VIOLATION", "row_keys_in_source requires a table")
+    fields = {field.field: field for field in spec.fields}
+    keys = [fields[name] for name in spec.key_columns]
+    remaining = {tuple(_key_token(row[field.field], field) for field in keys) for row in table["rows"]}
+    for record in records:
+        if not remaining:
+            break
+        with open_source(record) as source:
+            header = next(source)
+            indices = [_source_column(header, field.source_field) for field in keys]
+            if None in indices:
+                continue
+            for index, cells in enumerate(source):
+                if check_budget is not None and index % 1024 == 0:
+                    check_budget()
+                try:
+                    key = tuple(
+                        _source_key(_source_value(cells, source_index), field)
+                        for source_index, field in zip(indices, keys)
+                    )
+                except (InvalidOperation, ValueError, RecursionError):
+                    continue
+                remaining.discard(key)
+                if not remaining:
+                    break
+    if remaining:
+        raise VerificationError("INVARIANT_VIOLATION", "A published row key is absent from the frozen inputs")
+
+
+_DISCLOSURE_COLUMNS = ("company_id", "period_end", "published_at")
+_DISCLOSURE_DATES = ("period_end", "published_at", "as_of_date")
+
+
+def _audit_disclosures(
+    entries: list[dict], validated: ValidatedPythonIntent, table: dict | None,
+    records: Sequence[DatasetRecord], open_source: Callable, check_budget: Callable[[], None] | None,
+) -> None:
+    if not entries:
+        raise VerificationError("INVARIANT_VIOLATION", "Published alignment requires a disclosure audit")
+    alignment = validated.basis_card.alignment
+    overridden = alignment is not None and alignment.period_end_override_id is not None
+    tolerance = alignment.tolerance_calendar_days if alignment is not None else None
+    pending: dict[int, set[tuple[str, ...]]] = {}
+    for entry in entries:
+        if (
+            entry.keys() != {*_DISCLOSURE_COLUMNS, "as_of_date", "source_row_index"}
+            or type(entry["source_row_index"]) is not int
+            or not 1 <= entry["source_row_index"] <= MAX_ROWS
+            or not isinstance(entry["company_id"], str)
+            or not entry["company_id"]
+        ):
+            raise VerificationError("INVARIANT_VIOLATION", "A disclosure audit entry has invalid fields")
         try:
-            try:
-                if created or (attached and _path_exists(destination)):
-                    with suppress(FileNotFoundError):
-                        shutil.rmtree(destination)
-            finally:
-                dir_gone = not _path_exists(destination)
-                if created or dir_gone:
-                    store.update_run_outcome(run_id, "FAILED", error.code, error.hint, expected_status="RUNNING")
-                    if attached and dir_gone:
-                        store.clear_publication_dir(run_id)
-        except (OSError, sqlite3.Error, RuntimeError, ValueError) as recovery_error:
-            raise VerificationError("INFRA_ERROR", "Could not roll back the failed publication") from recovery_error
-        if error is exc:
-            raise
-        raise error from exc
-    except BaseException:
-        with suppress(BaseException):
-            error_code, error_hint = "INFRA_ERROR", "Publication was interrupted"
-            if created or (attached and _path_exists(destination)):
-                with suppress(OSError):
-                    shutil.rmtree(destination)
-            dir_gone = not _path_exists(destination)
-            existing = store.get_run(run_id)
-            if existing is not None and existing["status"] == "SUCCEEDED":
-                if store.list_artifacts(run_id):
-                    store.revoke_run_artifacts(run_id, error_code, error_hint)
-                else:
-                    store.update_run_outcome(run_id, "FAILED", error_code, error_hint, expected_status="SUCCEEDED")
-                if dir_gone:
-                    store.clear_publication_dir(run_id)
-            elif existing is not None and existing["status"] == "RUNNING":
-                if dir_gone:
-                    store.update_run_outcome(run_id, "FAILED", error_code, error_hint, expected_status="RUNNING")
-                    store.clear_publication_dir(run_id)
-                else:
-                    store.mark_runs_interrupted([run_id])
-        raise
+            dates = [entry[key] for key in _DISCLOSURE_DATES]
+            if any(not isinstance(value, str) or _DATE.fullmatch(value) is None for value in dates):
+                raise ValueError
+            _, published_at, cutoff = map(date.fromisoformat, dates)
+        except ValueError as exc:
+            raise VerificationError("INVARIANT_VIOLATION", "A disclosure audit date is invalid") from exc
+        days = (cutoff - published_at).days
+        if not overridden and (days < 0 or (tolerance is not None and days > tolerance)):
+            raise VerificationError("INVARIANT_VIOLATION", "A disclosure falls outside the approved time window")
+        pending.setdefault(entry["source_row_index"], set()).add(tuple(entry[key] for key in _DISCLOSURE_COLUMNS))
+
+    for record in records:
+        if not pending:
+            break
+        with open_source(record) as source:
+            header = next(source)
+            indices = [_source_column(header, name) for name in _DISCLOSURE_COLUMNS]
+            if None in indices:
+                continue
+            last = max(pending)
+            for index, cells in enumerate(source, 1):
+                if check_budget is not None and index % 1024 == 0:
+                    check_budget()
+                if index in pending:
+                    pending[index].discard(tuple(_source_value(cells, column) for column in indices))
+                    if not pending[index]:
+                        del pending[index]
+                if index >= last or not pending:
+                    break
+    if pending:
+        raise VerificationError("INVARIANT_VIOLATION", "A disclosure audit row disagrees with the frozen input")
+    if table is None:
+        return
+    spec = validated.intent.result
+    visible = {}
+    for name in (*_DISCLOSURE_COLUMNS, "as_of_date"):
+        column = next((field.field for field in spec.fields if field.field == name or field.source_field == name), None)
+        if column is not None:
+            visible[name] = column
+    if "company_id" not in visible:
+        return
+    value_columns = set(table["columns"]) - set(spec.key_columns) - set(visible.values())
+    matched = {tuple(entry[name] for name in visible) for entry in entries}
+    for row in table["rows"]:
+        if any(row[name] is not None for name in value_columns) and not any(
+            all(row[column] is None or str(row[column]) == observed
+                for column, observed in zip(visible.values(), match))
+            and row[visible["company_id"]] is not None
+            for match in matched
+        ):
+            raise VerificationError("INVARIANT_VIOLATION", "A published company row lacks verified disclosure evidence")
+
+
+def _sum_is_one(values: Sequence[Decimal]) -> bool:
+    with localcontext() as context:
+        digits = max((value.adjusted() for value in values), default=0)
+        exponent = min((value.as_tuple().exponent for value in values), default=0)
+        context.prec = max(16, digits - exponent + 8)
+        return abs(sum(values, Decimal(0)) - Decimal(1)) <= Decimal("1e-6")
+
+
+def _audit_python_invariants(
+    validated: ValidatedPythonIntent, *, scalar: dict | None, table: dict | None, chart: dict | None,
+    disclosures: list[dict], records: Sequence[DatasetRecord], open_source: Callable,
+    check_budget: Callable[[], None] | None,
+) -> None:
+    spec = validated.intent.result
+    if scalar is not None:
+        rows = [{name: entry["value"] for name, entry in scalar.items()}]
+    elif table is not None:
+        rows = table["rows"]
+    else:
+        rows = chart["points"]
+    names = [field.field for field in spec.fields if field.type in _NUMERIC_FIELD_TYPES]
+    numbers = {name: [Decimal(str(row[name])) for row in rows if row.get(name) is not None] for name in names}
+    all_numbers = [value for column in numbers.values() for value in column]
+    if chart is not None:
+        series = [numbers[chart["y"]]]
+    elif table is not None:
+        series = [numbers[name] for name in names if name not in spec.key_columns]
+    else:
+        series = [all_numbers]
+
+    for name in validated.invariants:
+        if check_budget is not None:
+            check_budget()
+        if name == "row_keys_in_source":
+            _audit_source_keys(spec, table, records, open_source, check_budget)
+        elif name == "published_at_alignment":
+            _audit_disclosures(disclosures, validated, table, records, open_source, check_budget)
+        else:
+            if name == "finite_numbers":
+                valid = all(value.is_finite() for value in all_numbers)
+            elif name == "non_negative":
+                valid = all(value >= 0 for value in all_numbers)
+            elif name == "bounded_0_1":
+                valid = all(0 <= value <= 1 for value in all_numbers)
+            elif name == "bounded_neg1_1":
+                valid = all(-1 <= value <= 1 for value in all_numbers)
+            elif name == "monotonic_non_decreasing":
+                valid = scalar is None and all(
+                    before <= after for values in series for before, after in zip(values, values[1:])
+                )
+            elif name == "sum_equals_one":
+                valid = bool(series) and all(_sum_is_one(values) for values in series)
+            else:
+                valid = False
+            if not valid:
+                raise VerificationError("INVARIANT_VIOLATION", f"Published values fail {name}")
+
+
+def verify_and_publish_python(
+    run_outcome: PythonRunOutcome,
+    *,
+    validated: ValidatedPythonIntent,
+    dataset_records: Sequence[DatasetRecord],
+    dataset_bytes: Mapping[str, bytes] | None = None,
+    inputs_root: Path | None = None,
+    published_root: Path,
+    store: RunStore,
+    attempt_logs: Sequence[dict[str, object]] = (),
+    check_budget: Callable[[], None] | None = None,
+) -> VerifiedBundle:
+    run_id = run_outcome.run_id
+    try:
+        run = store.get_run(run_id)
+    except sqlite3.Error as exc:
+        raise VerificationError("INFRA_ERROR", "Could not read the current sandbox attempt") from exc
+    if run is None or run["status"] != "RUNNING" or run["attempt"] != run_outcome.attempt:
+        raise VerificationError("INFRA_ERROR", "Publication requires the current running sandbox attempt")
+    with _publication(
+        run_id, published_root, store, check_budget, expected_attempt=run_outcome.attempt,
+    ) as (destination, commit):
+        if (
+            _sha256(_canonical_json(validated.intent.model_dump(mode="json"))) != validated.plan_sha256
+            or run_outcome.plan_sha256 != validated.plan_sha256
+            or validated.intent.basis_card != validated.basis_card
+            or tuple(validated.intent.invariants) != validated.invariants
+        ):
+            raise VerificationError("INVARIANT_VIOLATION", "The executed Python intent changed before verification")
+        frozen = _frozen_datasets(run_outcome, validated, dataset_records)
+        engine_digest = run_outcome.image_digest.removeprefix("sha256:")
+        if (
+            re.fullmatch(r"[0-9a-f]{64}", engine_digest) is None
+            or re.fullmatch(r"[0-9a-f]{64}", run_outcome.code_sha256) is None
+            or run_outcome.code_id != f"code_{run_outcome.code_sha256[:16]}"
+            or run_outcome.exit_code != 0
+        ):
+            raise VerificationError("INFRA_ERROR", "The trusted Python execution identity is invalid")
+        if check_budget is not None:
+            check_budget()
+
+        spec, outputs = validated.intent.result, run_outcome.outputs
+        expected = _ARTIFACT_FILES[spec.kind] | {"result.json"}
+        if expected - outputs.keys():
+            raise VerificationError("MISSING_OUTPUT", "A required Python result file is missing")
+        if outputs.keys() != expected:
+            raise VerificationError("SCHEMA_INVALID", "The sandbox produced unexpected result files")
+        if any(_sha256(item.data) != item.sha256 for item in outputs.values()):
+            raise VerificationError("INVARIANT_VIOLATION", "A collected file failed its hash check")
+
+        candidate = _read_json(outputs["result.json"], "result.json")
+        summary = candidate.get("output")
+        if (
+            candidate.keys() - {"output", "disclosure_audit"}
+            or not isinstance(summary, dict)
+            or summary.get("kind") != spec.kind
+            or summary.get("status") != "ok"
+        ):
+            raise VerificationError("SCHEMA_INVALID", "The Python result does not match the output intent")
+        check_disclosure = "published_at_alignment" in validated.invariants
+        disclosures = candidate.get("disclosure_audit", [])
+        if not isinstance(disclosures, list) or any(not isinstance(entry, dict) for entry in disclosures):
+            code = "INVARIANT_VIOLATION" if check_disclosure else "SCHEMA_INVALID"
+            raise VerificationError(code, "The disclosure audit must be a list of objects")
+
+        artifact_ids = {"result": "manifest.json", "replay": "replay.json"}
+
+        def artifact(name: str, artifact_id: str, media_type: str = "application/json", **details) -> ArtifactRecord:
+            collected = outputs[name]
+            artifact_ids[artifact_id] = name
+            return ArtifactRecord(
+                id=artifact_id, sha256=collected.sha256, bytes=len(collected.data),
+                media_type=media_type, source_step_id=spec.source, **details,
+            )
+
+        scalar = table = chart = None
+        facts, tables, charts = [], [], []
+        if spec.kind == "scalar":
+            scalar, facts = _audit_python_scalar(spec, summary, validated.plan_sha256)
+        elif spec.kind == "table":
+            table = _read_table(spec, summary, outputs["table.json"])
+            _check_table_size(table)
+            fields = {field.field: field for field in spec.fields}
+            _audit_rows(table["rows"], fields, spec.key_columns, spec)
+            table["table_sha256"] = _sha256(_canonical_json(table["rows"]))
+            tables.append(artifact("table.json", "table"))
+        else:
+            chart = _audit_chart(spec, summary, outputs, run_id)
+            tables.append(artifact("plot-data.json", "plot_data"))
+            charts.append(artifact(
+                "chart.png", "chart", "image/png", source_table_id="plot_data", chart_spec=spec.chart,
+            ))
+
+        def open_source(record: DatasetRecord):
+            return _open_audit_source(
+                record, dataset_bytes=dataset_bytes, inputs_root=inputs_root,
+                store=store, session_id=run["session_id"],
+            )
+
+        _audit_python_invariants(
+            validated, scalar=scalar, table=table, chart=chart, disclosures=disclosures,
+            records=dataset_records, open_source=open_source, check_budget=check_budget,
+        )
+        manifest = ResultManifest(
+            schema_version="rfc_0_2", run_id=run_id,
+            dataset_hashes=[dataset.sha256 for dataset, _ in frozen],
+            plan_sha256=validated.plan_sha256, engine_digest=engine_digest,
+            metrics=facts, tables=tables, charts=charts,
+            warnings=validated.basis_card.warning_codes, verification_level="sandbox_audited",
+            basis_card=validated.basis_card, boundary=None,
+        )
+        files = {name: item.data for name, item in outputs.items() if name != "result.json"}
+        files["manifest.json"] = _canonical_json(manifest.model_dump(mode="json"))
+        hashes = {name: _sha256(content) for name, content in files.items()}
+        replay = {
+            "run_id": run_id,
+            "schema_version": manifest.schema_version,
+            "route": "python",
+            "datasets": [dict(dataset.model_dump(mode="json"), version=version) for dataset, version in frozen],
+            "dataset_hashes": manifest.dataset_hashes,
+            "intent": validated.intent.model_dump(mode="json"),
+            "plan_sha256": validated.plan_sha256,
+            "code_sha256": run_outcome.code_sha256,
+            "code_id": run_outcome.code_id,
+            "invariants_checked": list(validated.invariants),
+            **({"scalar_fields": scalar} if scalar is not None else {}),
+            **({"disclosure_audit": disclosures} if check_disclosure else {}),
+            "image_digest": run_outcome.image_digest,
+            "engine_digest": engine_digest,
+            "dependency_lock": {"image_digest": run_outcome.image_digest},
+            "timezone": None,
+            "random_seed": None,
+            "sort": [key.model_dump(mode="json") for key in spec.order_by],
+            "attempts": [*attempt_logs, {
+                "attempt": run_outcome.attempt,
+                "source": "python",
+                "status": "succeeded",
+                "container_id": run_outcome.container_id,
+                "exit_code": run_outcome.exit_code,
+                "elapsed_ms": run_outcome.elapsed_ms,
+                "container_start_ms": run_outcome.container_start_ms,
+                "exec_ms": run_outcome.exec_ms,
+                "collect_ms": run_outcome.collect_ms,
+                "cleanup_ms": run_outcome.cleanup_ms,
+            }],
+            "verification_level": manifest.verification_level,
+            "artifact_hashes": hashes.copy(),
+            "artifact_ids": artifact_ids,
+        }
+        files["replay.json"] = _canonical_json(replay)
+        hashes["replay.json"] = _sha256(files["replay.json"])
+        published = Published(
+            result_id="result", result_sha256=hashes["manifest.json"],
+            metric_ids=[fact.metric_id for fact in facts], table_ids=[record.id for record in tables],
+            chart_ids=[record.id for record in charts], replay_id="replay", warning_codes=manifest.warnings,
+            verification_level=manifest.verification_level, basis_card=manifest.basis_card,
+        )
+        bundle = VerifiedBundle(
+            run_id, manifest, published, destination, spec.kind, scalar, table, chart, replay, hashes["replay.json"],
+        )
+        commit(files, hashes)
+        return bundle
