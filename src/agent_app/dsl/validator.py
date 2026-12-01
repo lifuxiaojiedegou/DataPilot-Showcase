@@ -249,17 +249,17 @@ def _validate_alignment(
             has_financial_dataset = True
             if right_origin is not None and right_origin[0] == dataset_id:
                 right_label = labels[right_origin[1]]
-    if has_financial_dataset:
-        approved_period_end = (
-            alignment.mode == "asof_backward" and right_label == "period_end"
-            and override is not None and override in authorized_overrides
-        )
-        if right_label != "published_at" and not approved_period_end:
+    if override is not None:
+        if not (has_financial_dataset and alignment.mode == "asof_backward" and right_label == "period_end"):
             raise PlanValidationError(
-                "POLICY_DENIED", "Financial alignment must use published_at rather than period_end or alternate dates",
+                "POLICY_DENIED", "period_end_override_id is only permitted for period_end asof_backward alignment",
             )
-    if override is not None and override not in authorized_overrides:
-        raise PlanValidationError("POLICY_DENIED", "period_end_override_id is not authorized for this run")
+        if override not in authorized_overrides:
+            raise PlanValidationError("POLICY_DENIED", "period_end_override_id is not authorized for this run")
+    elif has_financial_dataset and right_label != "published_at":
+        raise PlanValidationError(
+            "POLICY_DENIED", "Financial alignment must use published_at rather than period_end or alternate dates",
+        )
 
 
 def _align_schema(step: Step, left_schema: dict[str, Kind], right_schema: dict[str, Kind]) -> dict[str, Kind]:
@@ -483,12 +483,19 @@ def _validate_result(
 
 def _output_provenance(
     step: Step, output_schema: Mapping[str, Kind], input_origins: Mapping[str, ColumnOrigin],
-    calendar_origins: Mapping[str, ColumnOrigin],
+    calendar_origins: Mapping[str, ColumnOrigin], financial_published_at_origins: set[ColumnRef],
 ) -> dict[str, ColumnOrigin]:
     origins = {column_id: input_origins.get(column_id) for column_id in output_schema}
     if step.op == "aggregate":
         for item in step.options.aggregations:
-            origins[item.output] = input_origins[item.column] if item.reducer in {"min", "max"} else None
+            origin = input_origins[item.column] if item.reducer in {"min", "max"} else None
+            # A financial group is available only once its latest filing has been disclosed.
+            if origin in financial_published_at_origins and (item.reducer == "min" or item.filters):
+                origin = None
+            origins[item.output] = origin
+    elif step.op == "fillna":
+        for rule in step.options.fill:
+            origins[rule.column_id] = None
     elif step.op == "metric":
         for call in step.options.metrics:
             for column_id in (call.output, *call.auxiliary_outputs):
@@ -751,6 +758,16 @@ def validate_plan(
         for column in profile.columns
         if column.label.strip().lower() == "published_at"
     }
+    period_end_origins = {
+        (dataset_id, column.id)
+        for dataset_id, profile in profiles.items()
+        if any((dataset_id, item.id) in published_at_origins for item in profile.columns)
+        for column in profile.columns
+        if column.label.strip().lower() == "period_end"
+    }
+    financial_dataset_ids = {dataset_id for dataset_id, _ in period_end_origins}
+    financial_published_at_origins = {origin for origin in published_at_origins if origin[0] in financial_dataset_ids}
+    protected_date_origins = published_at_origins | period_end_origins
     plan_step_ids = {step.id for step in plan.steps}
     if len(plan_step_ids) != len(plan.steps) or plan_step_ids & authorized:
         raise PlanValidationError("SCHEMA_INVALID", "Step IDs must be distinct from each other and from dataset IDs")
@@ -786,6 +803,10 @@ def validate_plan(
         input_schema, input_origins = resolve(source)
         input_refs = column_refs[source]
         datasets = step_datasets[source]
+        if step.op == "fillna" and any(
+            input_origins.get(rule.column_id) in protected_date_origins for rule in step.options.fill
+        ):
+            raise PlanValidationError("POLICY_DENIED", "Cannot fill missing disclosure or period dates on financial data")
         if step.op == "align":
             right_source = step.inputs[1]
             right_schema, right_origins = resolve(right_source)
@@ -804,7 +825,9 @@ def validate_plan(
             calendar = _calendar(step)
             calendar_schema, calendar_origins = resolve(calendar.source_step) if calendar is not None else ({}, {})
             output_schema = _step_schema(step, input_schema, calendar_schema)
-            origins = _output_provenance(step, output_schema, input_origins, calendar_origins)
+            origins = _output_provenance(
+                step, output_schema, input_origins, calendar_origins, financial_published_at_origins,
+            )
             refs = {column_id: input_refs.get(column_id, (step.id, column_id)) for column_id in output_schema}
             if step.op == "aggregate":
                 for item in step.options.aggregations:

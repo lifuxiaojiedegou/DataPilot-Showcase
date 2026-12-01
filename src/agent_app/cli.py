@@ -194,21 +194,21 @@ def run(
 def eval_l1(output_dir: Path, benchmark_dir: Path, *, inject_plan_retry: str | None) -> int:
     return _eval_benchmark(
         output_dir, benchmark_dir, inject_plan_retry=inject_plan_retry,
-        command="eval-l1", run_benchmark=run_l1_benchmark,
+        command="eval-l1", run_benchmark=run_l1_benchmark, expected_task_ids=L1_TASK_IDS,
     )
 
 
 def eval_m2(output_dir: Path, benchmark_dir: Path, *, inject_plan_retry: str | None) -> int:
     return _eval_benchmark(
         output_dir, benchmark_dir, inject_plan_retry=inject_plan_retry,
-        command="eval-m2", run_benchmark=run_m2_benchmark, expected_total=len(M2_TASK_IDS),
+        command="eval-m2", run_benchmark=run_m2_benchmark, expected_task_ids=M2_TASK_IDS,
     )
 
 
 def eval_m3(output_dir: Path, benchmark_dir: Path, *, inject_plan_retry: str | None) -> int:
     return _eval_benchmark(
         output_dir, benchmark_dir, inject_plan_retry=inject_plan_retry,
-        command="eval-m3", run_benchmark=run_m3_benchmark, expected_total=len(M3_TASK_IDS),
+        command="eval-m3", run_benchmark=run_m3_benchmark, expected_task_ids=M3_TASK_IDS,
     )
 
 
@@ -217,16 +217,52 @@ def _no_hallucinations(variant: dict) -> bool:
     return numeric["tasks"]["bad"] == 0 and numeric["claims"]["bad"] == 0
 
 
+def _complete_paired_runs(
+    report: dict, variant_names: set[str], id_field: str, case_ids: Sequence[str], *, minimum_repeats: int = 1,
+) -> bool:
+    variants = report.get("variants", {})
+    denominator = report.get("denominator", {})
+    repeats = denominator.get("repeats")
+    if (
+        report.get("status") != "complete" or set(variants) != variant_names
+        or type(repeats) is not int or repeats < minimum_repeats
+    ):
+        return False
+    n = len(case_ids) * repeats
+    if denominator.get("n") != n or any(len(variant["runs"]) != n for variant in variants.values()):
+        return False
+    expected = {(case_id, repeat) for case_id in case_ids for repeat in range(1, repeats + 1)}
+    return all(
+        {(run[id_field], run["repeat"]) for run in variant["runs"] if type(run["repeat"]) is int} == expected
+        for variant in variants.values()
+    )
+
+
 def _m3_paired_gate(report: dict) -> bool:
+    if not _complete_paired_runs(
+        report, {"plan_retry_off", "plan_retry_on"}, "task_id", M3_TASK_IDS, minimum_repeats=3,
+    ):
+        return False
     off, on = (report["variants"][name] for name in ("plan_retry_off", "plan_retry_on"))
     faults = set(report["manifest"]["fault_task_ids"])
     n = report["denominator"]["n"]
     return (
-        on["pass_at_1"]["passed"] == n
+        bool(faults)
+        and on["pass_at_1"]["passed"] == n
         and off["pass_at_1"]["passed"] == n - len(faults) * report["denominator"]["repeats"]
         and {run["task_id"] for run in off["runs"] if run["first_pass_attempt"] is None} == faults
         and all(
-            variant["n"] == n and variant["heal_count_is_zero"] and not variant["verification_levels"]["sandbox_audited"]
+            run.get("reason_code") in {"SCHEMA_INVALID", "COLUMN_MISMATCH", "TYPE_ERROR", "POLICY_DENIED"}
+            for run in off["runs"] if run["first_pass_attempt"] is None
+        )
+        and all(run.get("plan_retry_count") == 0 for run in off["runs"])
+        and all(
+            run.get("plan_retry_count", 0) >= 1 if run["task_id"] in faults else run.get("plan_retry_count", 0) == 0
+            for run in on["runs"]
+        )
+        and all(
+            variant.get("formal_latency") is True and variant["n"] == n
+            and variant["heal_count_is_zero"] and not variant["verification_levels"]["sandbox_audited"]
             and _no_hallucinations(variant) for variant in (off, on)
         )
     )
@@ -241,9 +277,10 @@ def _route_b_paired_gate(report: dict) -> bool:
                          "RB-04": (3, 2, None), "RB-05": (None, 1, "COLUMN_MISMATCH"),
                          "RB-06": (None, 0, "RESOURCE_LIMIT")},
     }
+    if not _complete_paired_runs(report, set(expected), "scenario_id", tuple(expected["self_heal_off"])):
+        return False
     return all(
-        len(variant["runs"]) == report["denominator"]["n"]
-        and _no_hallucinations(variant)
+        _no_hallucinations(variant)
         and all(
             (run["first_pass_attempt"], run["heal_count"], run["reason_code"]) == expected[name][run["scenario_id"]]
             and (run["verification_level"] == "sandbox_audited" if run["first_pass_attempt"] else not run["artifacts"])
@@ -291,7 +328,7 @@ def _eval_benchmark(
     inject_plan_retry: str | None,
     command: str,
     run_benchmark: Callable[..., tuple[Path, dict[str, GraphRunOutcome]]],
-    expected_total: int | None = None,
+    expected_task_ids: Sequence[str],
 ) -> int:
     root = config.RUNTIME_ROOT
     store = RunStore(root / "db.sqlite")
@@ -310,7 +347,8 @@ def _eval_benchmark(
                     [sys.executable, str(benchmark_dir / "evaluate.py"), str(submission_path), "--output", str(report_path)],
                     check=True,
                 )
-                summary = json.loads(report_path.read_text(encoding="utf-8"))["summary"]
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+        summary, runs = report["summary"], report["runs"]
         numeric = summary["numeric_hallucination"]
         passed, total = summary["pass_at_1"]["passed"], summary["n"]
         claims = numeric["claims"]
@@ -332,7 +370,9 @@ def _eval_benchmark(
             },
         }, ensure_ascii=False, allow_nan=False))
         return int(not (
-            total > 0 and (expected_total is None or total == expected_total)
+            len(runs) == total == len(expected_task_ids)
+            and {run["task_id"] for run in runs} == set(expected_task_ids)
+            and all(run.get("repeat") == 1 for run in runs)
             and passed == total and numeric["tasks"]["bad"] == 0
             and (claims["bad"] == 0 or (claims["total"] == 0 and claims["bad"] is None))
         ))

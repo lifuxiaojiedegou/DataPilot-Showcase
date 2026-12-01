@@ -1,16 +1,20 @@
 import json
 import runpy
 import shutil
+import sqlite3
 import struct
 import zlib
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
 from agent_app import eval_adapter
+from agent_app.budget import BudgetExhaustedError, offline_model_metadata
 from agent_app.dsl.validator import PlanValidationError
 from agent_app.eval_adapter import (
     L1_TASK_IDS, M2_TASK_IDS, build_attempt_from_bundle, build_run_entry, build_submission,
@@ -42,6 +46,30 @@ TRACE_KEYS = {
     "container_id", "container_triggered", "image_digest", "policy_version", "container_exit_code",
     "oom", "timeout", "cleanup_confirmed", "log_truncated", "artifacts", "audit_failure_category",
 }
+
+
+@pytest.mark.parametrize(("returncode", "stdout", "dirty"), [
+    (0, b"", False), (0, b" M src/agent_app/eval_adapter.py\n", True), (1, b"", None), (None, b"", None),
+])
+def test_experiment_manifest_records_git_worktree_state(monkeypatch, returncode, stdout, dirty):
+    revision = MagicMock()
+    revision.__enter__.return_value = revision
+    revision.returncode = 0
+    revision.communicate.return_value = ("abc123\n", None)
+    popen = Mock(return_value=revision)
+    status = Mock(side_effect=OSError) if returncode is None else Mock(
+        return_value=eval_adapter.subprocess.CompletedProcess([], returncode, stdout),
+    )
+    monkeypatch.setattr(eval_adapter, "subprocess", SimpleNamespace(
+        Popen=popen, run=status, PIPE=eval_adapter.subprocess.PIPE, DEVNULL=eval_adapter.subprocess.DEVNULL,
+    ))
+
+    manifest = eval_adapter._experiment_manifest(Mock(spec=SandboxExecutor), IMAGE_ID, None)
+
+    assert manifest["code_commit"] == "abc123"
+    assert manifest["git_dirty"] is dirty
+    assert status.call_args.args == (["git", "status", "--porcelain"],)
+    assert status.call_args.kwargs["cwd"] == popen.call_args.kwargs["cwd"] == BENCHMARK.parent
 
 
 def _render_test_png(_plot, path):
@@ -88,8 +116,11 @@ def local_runner(tmp_path, monkeypatch):
     dsl_mock = Mock(wraps=m1_graph.run_dsl_plan)
     monkeypatch.setattr(m1_graph, "run_profile_dataset", profile_mock)
     monkeypatch.setattr(m1_graph, "run_dsl_plan", dsl_mock)
-    monkeypatch.setattr(dsl_engine, "_render_bar", _render_test_png)
+    monkeypatch.setattr(dsl_engine, "render_bar_chart", _render_test_png)
     executor = Mock(spec=SandboxExecutor)
+    executor.staging_root = tmp_path / "staging"
+    executor.staging_root.mkdir()
+    executor.admission_open = True
     executor.run_container.side_effect = execute
     options = dict(
         executor=executor, store=store, image_id=IMAGE_ID, inputs_root=tmp_path / "inputs",
@@ -120,7 +151,7 @@ def test_graph_edges_and_trace(local_runner, tmp_path, mode, retry_count, dsl_ru
     provider = Mock(wraps=L1FixturePlanner(
         fault_task_ids={"L1-01"} if mode == "retry" else None,
         always_invalid_task_ids={"L1-01"} if mode == "invalid" else None,
-    ))
+    ), model_metadata=offline_model_metadata)
     outcome = m1_graph.run_m1_graph(
         **options, session_id="test", question="L1-01", planner=provider, dataset_records=[record],
         global_timeout_ms=0 if mode == "budget" else 180_000, run_id="run_graph_test",
@@ -180,7 +211,7 @@ def graph_args(local_runner):
     )
     return dict(
         **options, session_id="test", question="L1-01", dataset_records=[record],
-        planner=Mock(wraps=L1FixturePlanner()), run_id="run_budget_test",
+        planner=Mock(wraps=L1FixturePlanner(), model_metadata=offline_model_metadata), run_id="run_budget_test",
     )
 
 
@@ -215,7 +246,7 @@ def test_graph_and_planner_enforce_period_end_override_authorization(local_runne
             ],
         },
     })
-    planner = Mock()
+    planner = Mock(model_metadata=offline_model_metadata)
     planner.propose_plan.return_value = proposal
     authorization = {"authorized_period_end_overrides": frozenset({"review_approved"})} if approved else {}
     outcome = m1_graph.run_m1_graph(
@@ -243,7 +274,7 @@ def test_graph_and_planner_enforce_period_end_override_authorization(local_runne
 
 
 @pytest.mark.parametrize(
-    "expired_at", ["intake", "before_verify", "during_verify", "after_publish", "synthesize", "synthesize_error"],
+    "expired_at", ["intake", "before_verify", "during_verify", "after_stage", "synthesize", "synthesize_error", "commit"],
 )
 def test_graph_budget_covers_intake_through_synthesis(graph_args, monkeypatch, expired_at):
     now = 181.0 if expired_at == "intake" else 1.0
@@ -265,13 +296,16 @@ def test_graph_budget_covers_intake_through_synthesis(graph_args, monkeypatch, e
         monkeypatch.setattr(verifier, "_audit_manifest", expire_after(verifier._audit_manifest))
         publish = Mock(wraps=verifier._publish_files)
         monkeypatch.setattr(verifier, "_publish_files", publish)
-    elif expired_at == "after_publish":
+    elif expired_at == "after_stage":
         monkeypatch.setattr(m1_graph, "verify_and_publish", expire_after(m1_graph.verify_and_publish))
     elif expired_at == "synthesize":
         monkeypatch.setattr(m1_graph, "synthesize_answer", expire_after(m1_graph.synthesize_answer))
     elif expired_at == "synthesize_error":
         render = Mock(side_effect=OSError("Artifact could not be read"))
         monkeypatch.setattr(m1_graph, "synthesize_answer", expire_after(render))
+    elif expired_at == "commit":
+        store = graph_args["store"]
+        monkeypatch.setattr(store, "publish_run_artifacts", expire_after(store.publish_run_artifacts))
 
     outcome = m1_graph.run_m1_graph(**graph_args, started_monotonic=0.0)
 
@@ -297,13 +331,13 @@ def test_graph_budget_covers_intake_through_synthesis(graph_args, monkeypatch, e
         ("missing_publication", "INFRA_ERROR", "Could not render the verified answer"),
     ],
 )
-def test_graph_revokes_publication_on_synthesize_failure(graph_args, monkeypatch, damage, failure_code, failure_hint):
+def test_graph_discards_staged_publication_on_synthesize_failure(graph_args, monkeypatch, damage, failure_code, failure_hint):
     store = graph_args["store"]
     synthesize_answer = m1_graph.synthesize_answer
 
     def render(bundle):
-        assert store.get_run(bundle.run_id)["status"] == "SUCCEEDED"
-        assert store.list_artifacts(bundle.run_id)
+        assert store.get_run(bundle.run_id)["status"] == "RUNNING"
+        assert store.list_artifacts(bundle.run_id) == []
         manifest = bundle.published_dir / "manifest.json"
         if damage == "missing_manifest":
             manifest.unlink()
@@ -325,11 +359,315 @@ def test_graph_revokes_publication_on_synthesize_failure(graph_args, monkeypatch
     assert not (graph_args["published_root"] / outcome.run_id).exists()
 
 
+def test_graph_records_publication_delete_failure_for_startup_cleanup(graph_args, monkeypatch):
+    published = graph_args["published_root"] / graph_args["run_id"]
+    remove_tree = shutil.rmtree
+
+    def deny_publication_delete(path, *args, **kwargs):
+        if Path(path) == published:
+            raise PermissionError("Publication directory is busy")
+        return remove_tree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", deny_publication_delete)
+    monkeypatch.setattr(m1_graph, "synthesize_answer", Mock(side_effect=verifier.VerificationError(
+        "INVARIANT_VIOLATION", "Evidence changed",
+    )))
+    outcome = m1_graph.run_m1_graph(**graph_args)
+
+    store = graph_args["store"]
+    run = store.get_run(outcome.run_id)
+    terminal = json.loads(outcome.trace_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert outcome.status == run["status"].lower() == "failed"
+    assert outcome.failure.code == run["error_code"] == terminal["reason_code"] == "INFRA_ERROR"
+    assert outcome.failure.hint == run["error_hint"]
+    assert terminal["artifacts"] == store.list_artifacts(outcome.run_id) == []
+    pending, = store.list_interrupted_publications()
+    assert Path(pending["published_dir"]) == published and published.is_dir()
+
+
 @pytest.mark.parametrize(
-    ("state", "event", "run_status"),
-    [("VERIFY", "enter", "RUNNING"), ("VERIFY", "exit", "SUCCEEDED"), ("SYNTHESIZE", "terminal", "SUCCEEDED")],
+    ("revocation_failures", "reject_removal"),
+    [(1, False), (2, False), (2, True)],
 )
-def test_graph_cleans_up_on_trace_write_error(graph_args, monkeypatch, state, event, run_status):
+def test_failed_sqlite_revocation_after_commit_recovers_on_startup(
+    graph_args, tmp_path, monkeypatch, revocation_failures, reject_removal,
+):
+    store = graph_args["store"]
+    published = graph_args["published_root"] / graph_args["run_id"]
+    healthy = published.parent / "healthy"
+    healthy.mkdir(parents=True)
+    manifest = healthy / "manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+    store.create_run("healthy", session_id=graph_args["session_id"])
+    store.attach_publication("healthy", healthy)
+    store.publish_run_artifacts("healthy", [("manifest.json", "a" * 64, 2, manifest)])
+    publish = store.publish_run_artifacts
+    revoke = store.revoke_run_artifacts
+    rmtree = shutil.rmtree
+
+    def fail_after_commit(*args, **kwargs):
+        publish(*args, **kwargs)
+        assert store.get_run(graph_args["run_id"])["status"] == "SUCCEEDED"
+        raise sqlite3.OperationalError("Failure observed after publication commit")
+
+    def remove(path, *args, **kwargs):
+        if reject_removal and path == published:
+            # A partial removal can already have deleted the marker.
+            (published / ".revoked").unlink(missing_ok=True)
+            raise PermissionError("Publication directory is busy")
+        return rmtree(path, *args, **kwargs)
+
+    def revoke_with_lock(*args, **kwargs):
+        if revoke_fault.call_count <= revocation_failures:
+            raise sqlite3.OperationalError("database is locked")
+        revoke(*args, **kwargs)
+
+    revoke_fault = Mock(side_effect=revoke_with_lock)
+    with monkeypatch.context() as faults:
+        faults.setattr(store, "publish_run_artifacts", fail_after_commit)
+        faults.setattr(store, "revoke_run_artifacts", revoke_fault)
+        faults.setattr(shutil, "rmtree", remove)
+        outcome = m1_graph.run_m1_graph(**graph_args)
+
+    assert revoke_fault.call_count == 2
+    assert outcome.status == "failed" and outcome.failure.code == "INFRA_ERROR"
+    assert outcome.bundle is None and outcome.answer is None
+    assert published.exists() is reject_removal
+    assert (published / ".revoked").is_file() is reject_removal
+    pending = store.get_run(outcome.run_id)
+    if revocation_failures == 2:
+        assert (pending["status"], pending["published_dir"]) == ("SUCCEEDED", str(published))
+    else:
+        assert (pending["status"], pending["published_dir"]) == ("FAILED", None)
+    terminal = json.loads(outcome.trace_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert terminal["artifacts"] == []
+
+    client = Mock()
+    client.containers.list.return_value = []
+    with SandboxExecutor(client, store, tmp_path / "staging", lock_path=tmp_path / ".sandbox.lock") as executor:
+        executor.startup_cleanup(run_preflight=False)
+
+    run = store.get_run(outcome.run_id)
+    assert (run["status"], run["error_code"], run["published_dir"]) == ("FAILED", "INFRA_ERROR", None)
+    assert store.list_artifacts(outcome.run_id) == []
+    assert not published.exists()
+    assert store.get_run("healthy")["status"] == "SUCCEEDED"
+    assert len(store.list_artifacts("healthy")) == 1 and manifest.is_file()
+
+
+@pytest.mark.parametrize("writable_parent", ["staging", "published", "both"])
+def test_revocation_journal_survives_locked_database_and_publication(
+    graph_args, tmp_path, monkeypatch, writable_parent,
+):
+    store = graph_args["store"]
+    run_id = graph_args["run_id"]
+    published = graph_args["published_root"] / run_id
+    staging = graph_args["executor"].staging_root
+    markers = {root: root / f".revoke-{run_id}" for root in (staging, published.parent)}
+    writable = {
+        "staging": {staging},
+        "published": {published.parent},
+        "both": set(markers),
+    }[writable_parent]
+    client = Mock()
+    client.containers.list.return_value = []
+    open_path = Path.open
+    remove_tree = shutil.rmtree
+    publish = store.publish_run_artifacts
+
+    def fail_after_commit(*args, **kwargs):
+        publish(*args, **kwargs)
+        raise sqlite3.OperationalError("Failure observed after publication commit")
+
+    def open_with_permissions(path, mode="r", *args, **kwargs):
+        if mode == "x" and path.name.startswith(".revok") and path.parent not in writable:
+            raise PermissionError("Marker directory is locked")
+        return open_path(path, mode, *args, **kwargs)
+
+    def remove_with_permissions(path, *args, **kwargs):
+        if path == published:
+            raise PermissionError("Publication directory is locked")
+        return remove_tree(path, *args, **kwargs)
+
+    with monkeypatch.context() as faults:
+        faults.setattr(store, "publish_run_artifacts", fail_after_commit)
+        faults.setattr(store, "revoke_run_artifacts", Mock(side_effect=sqlite3.OperationalError("database is locked")))
+        faults.setattr(Path, "open", open_with_permissions)
+        faults.setattr(shutil, "rmtree", remove_with_permissions)
+        outcome = m1_graph.run_m1_graph(**graph_args)
+        assert outcome.status == "failed" and outcome.failure.code == "INFRA_ERROR"
+        assert published.is_dir() and not (published / ".revoked").exists()
+        assert store.get_run(run_id)["status"] == "SUCCEEDED"
+        assert store.list_artifacts(run_id)
+        assert graph_args["executor"].admission_open
+        for root, marker in markers.items():
+            if root in writable:
+                assert json.loads(marker.read_text(encoding="utf-8")) == {
+                    "run_id": run_id, "published_dir": str(published),
+                }
+            else:
+                assert not marker.exists()
+        with SandboxExecutor(client, store, staging, lock_path=tmp_path / ".sandbox.lock") as executor:
+            with pytest.raises(SandboxInfraError, match="database is locked"):
+                executor.startup_cleanup(run_preflight=False)
+            assert not executor.admission_open
+        assert all(markers[root].is_file() for root in writable)
+
+    with SandboxExecutor(client, store, staging, lock_path=tmp_path / ".sandbox.lock") as executor:
+        executor.startup_cleanup(run_preflight=False)
+        assert executor.admission_open
+    run = store.get_run(run_id)
+    assert (run["status"], run["error_code"], run["published_dir"]) == ("FAILED", "INFRA_ERROR", None)
+    assert not store.list_artifacts(run_id) and not published.exists()
+    assert all(not marker.exists() for marker in markers.values())
+
+
+def test_failed_synthesis_with_all_cleanup_writes_denied_recovers_on_startup(graph_args, tmp_path, monkeypatch):
+    store = graph_args["store"]
+    run_id = graph_args["run_id"]
+    published = graph_args["published_root"] / run_id
+    staging = graph_args["executor"].staging_root
+    healthy = published.parent / "healthy"
+    healthy.mkdir(parents=True)
+    manifest = healthy / "manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+    store.create_run("healthy", session_id=graph_args["session_id"])
+    store.attach_publication("healthy", healthy)
+    store.publish_run_artifacts("healthy", [("manifest.json", "a" * 64, 2, manifest)])
+
+    open_path = Path.open
+    remove_tree = shutil.rmtree
+    connect = store._connect
+    blocked_writes = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE}
+    markers = (published / ".revoked", published.parent / f".revoke-{run_id}", staging / f".revoke-{run_id}")
+
+    @contextmanager
+    def read_only_connection():
+        with connect() as connection:
+            connection.set_authorizer(
+                lambda action, *_: sqlite3.SQLITE_DENY if action in blocked_writes else sqlite3.SQLITE_OK
+            )
+            yield connection
+
+    def deny_marker_creation(path, mode="r", *args, **kwargs):
+        if mode == "x" and path in markers:
+            raise PermissionError("Revocation marker is unwritable")
+        return open_path(path, mode, *args, **kwargs)
+
+    def deny_publication_removal(path, *args, **kwargs):
+        if path == published:
+            raise PermissionError("Publication directory is locked")
+        return remove_tree(path, *args, **kwargs)
+
+    with monkeypatch.context() as faults:
+        def fail_synthesis(bundle):
+            assert bundle.published_dir == published and published.is_dir()
+            assert store.get_run(run_id)["status"] == "RUNNING"
+            assert store.list_artifacts(run_id) == []
+            faults.setattr(store, "_connect", read_only_connection)
+            faults.setattr(Path, "open", deny_marker_creation)
+            faults.setattr(shutil, "rmtree", deny_publication_removal)
+            raise OSError("Cannot synthesize")
+
+        faults.setattr(m1_graph, "synthesize_answer", fail_synthesis)
+        outcome = m1_graph.run_m1_graph(**graph_args)
+        assert outcome.status == "failed" and outcome.failure.code == "INFRA_ERROR"
+        assert outcome.bundle is None and outcome.answer is None
+        run = store.get_run(run_id)
+        assert (run["status"], run["published_dir"]) == ("RUNNING", str(published))
+        assert store.list_artifacts(run_id) == [] and published.is_dir()
+        assert all(not marker.exists() for marker in markers)
+
+    client = Mock()
+    client.containers.list.return_value = []
+    with SandboxExecutor(client, store, staging, lock_path=tmp_path / ".sandbox.lock") as executor:
+        executor.startup_cleanup(run_preflight=False)
+        assert executor.admission_open
+    run = store.get_run(run_id)
+    assert (run["status"], run["error_code"], run["published_dir"]) == ("INTERRUPTED", "INTERRUPTED", None)
+    assert store.list_artifacts(run_id) == [] and not published.exists()
+    assert store.get_run("healthy")["status"] == "SUCCEEDED"
+    assert len(store.list_artifacts("healthy")) == 1 and manifest.is_file()
+
+
+@pytest.mark.parametrize("run_after_timeout", [False, True])
+def test_model_worker_cannot_dispatch_after_deadline(monkeypatch, run_after_timeout):
+    workers = []
+    clock = SimpleNamespace(now=0.0)
+
+    def start_worker(*, target, daemon):
+        def start():
+            workers.append(target)
+            if not run_after_timeout:
+                clock.now = 1.0
+                target()
+        return SimpleNamespace(start=start)
+
+    monkeypatch.setattr(m1_graph, "Thread", start_worker)
+    monkeypatch.setattr(m1_graph, "monotonic", lambda: clock.now)
+    consume_usage = Mock()
+    monkeypatch.setattr(m1_graph, "consume_model_usage", consume_usage)
+    send = Mock(return_value="response")
+    provider = Mock()
+    deadline = 0.0 if run_after_timeout else 1.0
+    with pytest.raises(BudgetExhaustedError, match="Remaining model request time budget is exhausted"):
+        m1_graph._send_model_request(provider, send, offline_model_metadata("PLAN"), deadline)
+    if run_after_timeout:
+        clock.now = -1.0
+        workers[0]()
+    send.assert_not_called()
+    consume_usage.assert_not_called()
+
+
+def test_graph_survives_sqlite_failure_while_clearing_publication(graph_args, monkeypatch):
+    store = graph_args["store"]
+    monkeypatch.setattr(m1_graph, "synthesize_answer", Mock(side_effect=OSError("Cannot synthesize")))
+    sqlite_failure = sqlite3.OperationalError("database is locked")
+    clear_failure = Mock(side_effect=sqlite_failure)
+    monkeypatch.setattr(store, "clear_publication_dir", clear_failure)
+
+    outcome = m1_graph.run_m1_graph(**graph_args)
+
+    assert outcome.status == "failed" and outcome.failure.code == "INFRA_ERROR"
+    assert outcome.bundle is None and outcome.answer is None
+    assert store.get_run(outcome.run_id)["status"] == "FAILED"
+    assert store.list_artifacts(outcome.run_id) == []
+    published = graph_args["published_root"] / graph_args["run_id"]
+    assert not published.exists()
+    assert store.get_run(outcome.run_id)["published_dir"] == str(published)
+    clear_failure.assert_called_once()
+
+
+def test_graph_records_terminal_trace_after_keyboard_interrupt(graph_args, monkeypatch):
+    store = graph_args["store"]
+
+    with monkeypatch.context() as faults:
+        def refuse_run_lookup_during_synthesis(_bundle):
+            faults.setattr(store, "get_run", Mock(side_effect=sqlite3.OperationalError("database unavailable")))
+            raise KeyboardInterrupt
+
+        faults.setattr(m1_graph, "synthesize_answer", refuse_run_lookup_during_synthesis)
+        with pytest.raises(KeyboardInterrupt):
+            m1_graph.run_m1_graph(**graph_args)
+
+    run_id = graph_args["run_id"]
+    run = store.get_run(run_id)
+    trace, = graph_args["logs_root"].glob("*.jsonl")
+    events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    terminal, = [event for event in events if event["event"] == "terminal"]
+    assert terminal is events[-1]
+    assert (terminal["state"], terminal["status"], terminal["reason_code"]) == ("SYNTHESIZE", "failed", "CANCELLED")
+    assert run["error_code"] == terminal["reason_code"] and run["finished_at_utc"]
+    assert terminal["artifacts"] == store.list_artifacts(run_id) == []
+    assert run["published_dir"] is None and not (graph_args["published_root"] / run_id).exists()
+
+
+@pytest.mark.parametrize(
+    ("state", "event", "run_status", "files_staged"),
+    [("VERIFY", "enter", "RUNNING", False), ("VERIFY", "exit", "RUNNING", True),
+     ("SYNTHESIZE", "terminal", "SUCCEEDED", True)],
+)
+def test_graph_cleans_up_on_trace_write_error(graph_args, monkeypatch, state, event, run_status, files_staged):
     store = graph_args["store"]
     run_id = graph_args["run_id"]
     published_dir = graph_args["published_root"] / run_id
@@ -339,7 +677,8 @@ def test_graph_cleans_up_on_trace_write_error(graph_args, monkeypatch, state, ev
     def write(self, **kwargs):
         if (kwargs["state"], kwargs["event"]) == (state, event):
             assert store.get_run(run_id)["status"] == run_status
-            assert (published_dir / "replay.json").is_file() == (run_status == "SUCCEEDED")
+            assert bool(store.list_artifacts(run_id)) == (run_status == "SUCCEEDED")
+            assert (published_dir / "replay.json").is_file() == files_staged
             raise error
         trace_write(self, **kwargs)
 
@@ -367,7 +706,7 @@ def test_graph_does_not_count_undispatched_retry(graph_args, monkeypatch):
             now = 181.0
 
     monkeypatch.setattr(m1_graph.TraceWriter, "write", write)
-    planner = Mock(wraps=L1FixturePlanner(fault_task_ids={"L1-01"}))
+    planner = Mock(wraps=L1FixturePlanner(fault_task_ids={"L1-01"}), model_metadata=offline_model_metadata)
     outcome = m1_graph.run_m1_graph(**{**graph_args, "planner": planner}, started_monotonic=0.0)
 
     assert outcome.status == "failed" and outcome.failure.code == "BUDGET_EXHAUSTED"
@@ -385,7 +724,9 @@ def test_graph_dsl_metrics_reflect_executor_invocation(graph_args, local_runner,
     profile.side_effect = lambda *args, **kwargs: replace(get_profile(*args, **kwargs), container_triggered=False)
     executor = graph_args["executor"]
     if executor_entered:
-        executor.run_container.side_effect = SandboxInfraError("INFRA_ERROR", "Executor unavailable")
+        executor.run_container.side_effect = SandboxInfraError(
+            "INFRA_ERROR", "Executor unavailable", container_triggered=True,
+        )
     else:
         monkeypatch.setattr(graph_args["store"], "get_dataset_version", lambda *_: None)
 
@@ -487,9 +828,8 @@ def test_l1_adapter_evidence_and_artifact_integrity(local_runner, tmp_path, monk
         replace(outcome, answer=answer), task_id="L1-01", repeat=1, submission_dir=output,
     )["attempts"]
     assert attempt["extra_claims"] == [
-        {"claim_id": "extra", "reason": "invalid_evidence"},
-        {"claim_id": "extra", "reason": "unbound_or_mismatched_claim", "value": f"{row_count.canonical_value}.0"},
-        {"claim_id": "extra", "reason": "unbound_or_mismatched_claim", "value": "999999"},
+        {"claim_id": "extra", "reason": "invalid_evidence", "value": f"{row_count.canonical_value}.0"},
+        {"claim_id": "extra", "reason": "invalid_evidence", "value": "999999"},
     ]
     task_id = "L1-06"
     outcome = outcomes[task_id]

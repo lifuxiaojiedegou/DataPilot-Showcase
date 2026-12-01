@@ -2,10 +2,13 @@
 
 from collections.abc import Sequence
 
+from agent_app.budget import offline_model_metadata
 from agent_app.schemas import Candidate, CodegenIn, HealIn
 
 
 class ScriptedCodegenProvider:
+    model_metadata = staticmethod(offline_model_metadata)
+
     def __init__(self, initial: Candidate, heals: Sequence[Candidate] = ()) -> None:
         self.initial = initial
         self.heals = tuple(heals)

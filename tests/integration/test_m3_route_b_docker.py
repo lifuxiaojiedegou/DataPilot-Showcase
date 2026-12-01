@@ -12,11 +12,12 @@ from docker.errors import NotFound
 from test_docker_m2_formats import _write_xlsx
 
 from agent_app import config
+from agent_app.budget import offline_model_metadata
 from agent_app.graph.m1_graph import run_m1_graph
 from agent_app.planner.python_fixtures import ScriptedCodegenProvider
 from agent_app.sandbox.executor import SandboxExecutor
 from agent_app.sandbox.smoke import docker_client, resolve_trusted_image
-from agent_app.schemas import BasisCard, Candidate, OutputSpec, PythonIntent, ResultField
+from agent_app.schemas import BasisCard, Candidate, ChartSpec, OutputSpec, PythonIntent, ResultField
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import ingest_csv, ingest_dataset
 
@@ -48,6 +49,8 @@ def run(in_dir, out_dir, context):
 
 
 class PythonPlanner:
+    model_metadata = staticmethod(offline_model_metadata)
+
     def propose_plan(self, plan_in, *, retry_feedback=None, retry_index=0):
         return PythonIntent(
             route="python", goal="Sum the observed values in the approved script",
@@ -118,6 +121,8 @@ def test_live_python_route(sandbox, initial, heals, expected_heals, expected_err
     for container_id in ids:
         with pytest.raises(NotFound):
             executor.client.containers.get(container_id)
+    if expected_error != "TIMEOUT":
+        assert all(result.python_import_ms is not None for _, result in calls)
     assert not executor.client.containers.list(
         all=True, filters={"label": f"{config.APP_LABEL_KEY}={config.APP_LABEL_VALUE}"},
     )
@@ -207,3 +212,67 @@ def run(in_dir, out_dir, context):
     assert audit.outputs["result.json"].json_value == {"header_matched": True, "matched_indices": [0]}
     with pytest.raises(NotFound):
         executor.client.containers.get(audit.container_id)
+
+
+def test_live_python_chart_is_rendered_in_separate_trusted_container(sandbox, monkeypatch):
+    executor, store, image_id, root = sandbox
+    session = f"session_{uuid4().hex}"
+    source = root / "chart_observations.csv"
+    source.write_bytes(b"label,n\nA,2\nB,5\n")
+    record = ingest_csv(source, store, root / "inputs", session_id=session, dataset_id="chart_observations")
+
+    class ChartPlanner(PythonPlanner):
+        def propose_plan(self, plan_in, **kwargs):
+            plan = super().propose_plan(plan_in, **kwargs)
+            plan.result = OutputSpec(
+                kind="chart", source="script", key_columns=["label"], order_by=[],
+                chart=ChartSpec(kind="bar", step_id="script", x="label", y="n"),
+                fields=[
+                    ResultField(field="label", source_field="label", type="string", unit=None, nullable=False),
+                    ResultField(field="count", source_field="n", type="integer", unit="count", nullable=False),
+                ],
+            )
+            return plan
+
+    candidate = Candidate(python="""\
+import csv
+import json
+
+def run(in_dir, out_dir, context):
+    with (in_dir / 'chart_observations.csv').open(encoding='utf-8') as stream:
+        points = [{'label': row['label'], 'count': int(row['n'])} for row in csv.DictReader(stream)]
+    summary = {'kind': 'chart', 'status': 'ok', 'type': 'bar', 'x': 'label', 'y': 'count', 'point_count': len(points)}
+    plot = {'type': 'bar', 'x': 'label', 'y': 'count', 'unit': 'count', 'series_column': None, 'points': points}
+    (out_dir / 'result.json').write_text(json.dumps({'output': summary}), encoding='utf-8')
+    (out_dir / 'plot-data.json').write_text(json.dumps(plot), encoding='utf-8')
+""")
+    calls = {}
+    run_container = executor.run_container
+
+    def capture(ticket, **kwargs):
+        result = run_container(ticket, **kwargs)
+        if ticket["mode"] in {"python_run", "render_chart"}:
+            calls[ticket["mode"]] = result
+        if ticket["mode"] == "render_chart":
+            assert set(ticket) == {"mode", "plot_data"} and not kwargs.get("inputs")
+            assert ticket["plot_data"] == calls["python_run"].outputs["plot-data.json"].json_value
+        return result
+
+    monkeypatch.setattr(executor, "run_container", capture)
+    outcome = run_m1_graph(
+        executor=executor, store=store, image_id=image_id, planner=ChartPlanner(),
+        codegen=ScriptedCodegenProvider(candidate, []), session_id=session,
+        question="Plot counts by label", dataset_records=[record], inputs_root=root / "inputs",
+        published_root=root / "published", logs_root=root / "logs",
+        authorized_python_approvals=frozenset({"live_approval"}),
+    )
+
+    assert outcome.status == "completed", outcome.failure
+    assert set(calls["python_run"].outputs) == {"result.json", "plot-data.json"}
+    candidate_id, renderer_id = (calls[mode].container_id for mode in ("python_run", "render_chart"))
+    assert candidate_id and renderer_id and candidate_id != renderer_id
+    png = calls["render_chart"].outputs["chart.png"]
+    assert outcome.bundle.manifest.charts[0].sha256 == png.sha256
+    assert (outcome.bundle.published_dir / "chart.png").read_bytes() == png.data
+    with pytest.raises(NotFound):
+        executor.client.containers.get(renderer_id)

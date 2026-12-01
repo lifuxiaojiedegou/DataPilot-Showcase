@@ -8,7 +8,7 @@ import zlib
 import zipfile
 from collections.abc import Sequence
 from contextlib import redirect_stderr
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from io import StringIO
 from pathlib import Path
@@ -18,8 +18,10 @@ from uuid import uuid4
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
+from agent_app.budget import offline_model_metadata
 from agent_app.dsl.validator import PlanValidationError, validate_python_intent
 from agent_app.eval_adapter import build_attempt_from_bundle, build_run_entry
+from agent_app.eval_route_b import _APPROVAL, _CODE, _QUESTION, _SCENARIOS, _PortfolioPlanner, _grade_run, _summarize
 from agent_app.graph import m1_graph
 from agent_app.graph.m1_graph import run_m1_graph
 from agent_app.planner.python_fixtures import ScriptedCodegenProvider
@@ -30,7 +32,7 @@ from agent_app.sandbox.executor import RunResult
 from agent_app.sandbox.python_check import PythonShapeError, check_python_candidate
 from agent_app.sandbox.python_runner import make_failure, sanitize_and_fingerprint_error
 from agent_app.schemas import (
-    Alignment, BasisCard, Candidate, ChartSpec, CodegenIn, CompletedAnswer, Context, HealIn,
+    Alignment, BasisCard, Candidate, ChartSpec, CodegenIn, CompletedAnswer, Context, Filter, HealIn,
     OutputSpec, PlanDecision, ProfileOut, PythonIntent, ResultField, RunIn,
 )
 from agent_app.storage.db import RunStore
@@ -117,7 +119,7 @@ class LocalExecutor:
     forced_error: str | None = None
 
     def run_container(self, ticket, *, image_id, inputs, session_id, dataset_id, dataset_version,
-                      attempt, finalize_on_success, run_id, timeout=None):
+                      attempt, finalize_on_success, run_id, timeout=None, deadline_monotonic=None):
         assert ticket["mode"] == "python_run" and not finalize_on_success
         assert ticket["run_id"] == run_id and ticket["attempt"] == attempt
         self.attempts.append(attempt)
@@ -170,9 +172,10 @@ class Scenario:
 
     def run(self, plan, *, first=None, heals: Sequence[Candidate] = (), **options):
         provider = ScriptedCodegenProvider(first or scalar_candidate(), heals)
+        records = [self.record, *options.pop("extra_records", ())]
         return run_m1_graph(
             executor=self.executor, store=self.store, image_id=IMAGE, session_id="session",
-            planner=FixedPlanner(plan), question="Compute a custom statistic", dataset_records=[self.record],
+            planner=FixedPlanner(plan), question="Compute a custom statistic", dataset_records=records,
             published_root=self.root / "published", logs_root=self.root / "logs", inputs_root=self.root / "inputs",
             codegen=provider, authorized_python_approvals=options.pop("approvals", APPROVALS), **options,
         ), provider
@@ -185,6 +188,7 @@ class Scenario:
 @dataclass
 class FixedPlanner:
     plan: PythonIntent
+    model_metadata = staticmethod(offline_model_metadata)
 
     def propose_plan(self, plan_in, **kwargs):
         return self.plan
@@ -304,7 +308,7 @@ def test_intent_requires_matching_authorized_profiles(scenario):
                                authorized_python_approvals=APPROVALS)
 
 
-def assert_published(scenario, outcome, plan, candidate, *, attempt):
+def assert_published(scenario, outcome, plan, candidate, *, attempt, extra_records=()):
     assert outcome.status == "completed", outcome.failure
     assert outcome.dsl_run_count == 0
     assert isinstance(outcome.answer, CompletedAnswer)
@@ -317,7 +321,7 @@ def assert_published(scenario, outcome, plan, candidate, *, attempt):
     bundle = outcome.bundle
     assert bundle.manifest.verification_level == outcome.answer.published.verification_level == "sandbox_audited"
     assert bundle.manifest.run_id == outcome.run_id
-    assert bundle.manifest.dataset_hashes == [scenario.record.sha256]
+    assert bundle.manifest.dataset_hashes == [record.sha256 for record in (scenario.record, *extra_records)]
     assert bundle.manifest.engine_digest == IMAGE.removeprefix("sha256:")
     replay = json.loads((bundle.published_dir / "replay.json").read_bytes())
     assert replay["route"] == "python" and replay["intent"] == plan.model_dump(mode="json")
@@ -357,6 +361,52 @@ def test_eval_preserves_large_integer_number(scenario):
     actual = attempt["result"]["fields"]["value"]["value"]
     assert type(actual) is int and actual == value
     assert attempt["evidence"]["values"]["/fields/value/value"] == value
+
+
+@pytest.mark.parametrize("delta, evidence_change, grading_error, bad, total", [
+    ("0.0000001", None, None, 0, 2),
+    ("0.00001", None, "portfolio_weights", 2, 2),
+    ("0", "missing", "unverified_claims", 1, 3),
+    ("0", "misbound", "unverified_claims", 1, 3),
+])
+def test_route_b_grades_ratio_tolerance_and_visible_evidence(scenario, delta, evidence_change, grading_error, bad, total):
+    case = _SCENARIOS[0]
+    source = scenario.root / "portfolio.csv"
+    source.write_text("asset,position\n" + "".join(f"{asset},{position}\n" for asset, position in case.inputs), encoding="utf-8")
+    record = ingest_csv(source, scenario.store, scenario.root / "inputs", session_id="session", dataset_id="portfolio")
+    profile = ProfileOut.model_validate(profile_dataset_path(
+        Path(record.stored_path), dataset_id="portfolio", profile_id="portfolio_profile",
+        parser_profile_id=record.parser_profile_id,
+    ))
+    scenario.store.put_cached_profile(record.sha256, profile.model_dump_json(), sheet=record.sheet,
+                                      parser_profile_id=record.parser_profile_id, profile_version=PROFILE_VERSION)
+    candidate = Candidate(python=_CODE.format(fault=f"    weights[0] += Decimal({delta!r})\n    weights[1] -= Decimal({delta!r})\n"))
+    outcome = run_m1_graph(
+        executor=scenario.executor, store=scenario.store, image_id=IMAGE, session_id="session",
+        planner=_PortfolioPlanner(), question=_QUESTION, dataset_records=[record],
+        published_root=scenario.root / "published", logs_root=scenario.root / "logs", inputs_root=scenario.root / "inputs",
+        codegen=ScriptedCodegenProvider(candidate), authorized_python_approvals=frozenset({_APPROVAL}),
+    )
+    assert outcome.status == "completed", outcome.failure
+    assert isinstance(outcome.answer, CompletedAnswer)
+    if evidence_change:
+        summary = next(block for block in outcome.answer.blocks if block.claim_id == "table_summary")
+        evidence = ([] if evidence_change == "missing"
+                    else [summary.evidence[0].model_copy(update={"entry_id": "wrong_entry"})])
+        blocks = [summary.model_copy(update={"evidence": evidence}) if block is summary else block
+                  for block in outcome.answer.blocks]
+        outcome = replace(outcome, answer=outcome.answer.model_copy(update={"blocks": blocks}))
+
+    graded = _grade_run(outcome, case, 1, scenario.root / "submission", scenario.store)
+    assert graded["grading_errors"] == ([grading_error] if grading_error else [])
+    assert graded["first_pass_attempt"] == (None if grading_error else 1)
+    if evidence_change:
+        assert graded["attempts"][0]["extra_claims"] == [
+            {"claim_id": "table_summary", "reason": "invalid_evidence", "value": "2"},
+        ]
+    stats = _summarize([graded])["numeric_hallucination"]
+    assert stats["tasks"] == {"bad": int(bad > 0), "total": 1, "rate": float(bad > 0)}
+    assert stats["claims"] == {"bad": bad, "total": total, "rate": bad / total}
 
 
 def test_terminal_syntax_error_replaces_container_failure(scenario):
@@ -615,22 +665,71 @@ def test_sum_equals_one_rejects_truncated_preview(scenario, preview_sum):
     assert outcome.failure.hint == "sum_equals_one cannot be verified on a truncated table preview"
 
 
-def test_chart_verifies_units_axes_points_and_png(scenario):
+def _one_pixel_png(pixel):
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
-    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0))
-           + chunk(b"IDAT", zlib.compress(b"\0\0")) + chunk(b"IEND", b""))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes((0, pixel)))) + chunk(b"IEND", b""))
+
+
+@pytest.mark.parametrize("bad_output, expected", [
+    ("unit", "SCHEMA_INVALID"), ("axes", "SCHEMA_INVALID"), ("points", "INVARIANT_VIOLATION"),
+    ("chart.png", "SCHEMA_INVALID"),
+])
+def test_chart_verifies_units_axes_points_and_png(scenario, monkeypatch, bad_output, expected):
+    png = _one_pixel_png(255)
     plan = intent("bounded_0_1", table=True)
     plan.result.kind = "chart"
     plan.result.chart = ChartSpec(kind="bar", step_id="statistic", x="company_id", y="units")
     output = {"kind": "chart", "status": "ok", "type": "bar", "x": "company_id", "y": "value", "point_count": 1}
     plot = {"type": "bar", "x": "company_id", "y": "value", "series_column": None,
             "unit": "count", "points": [{"company_id": "A", "value": "1"}]}
-    good = write_candidate(output, artifacts={"chart.png": png, "plot-data.json": plot})
-    bad = write_candidate(output, artifacts={"chart.png": png, "plot-data.json": {**plot, "unit": "ratio"}})
+    good = write_candidate(output, artifacts={"plot-data.json": plot})
+    bad_artifacts = {
+        "unit": {"plot-data.json": {**plot, "unit": "ratio"}},
+        "axes": {"plot-data.json": {**plot, "x": "value"}},
+        "points": {"plot-data.json": {**plot, "points": [{"company_id": "A", "value": "2"}]}},
+        "chart.png": {"plot-data.json": plot, "chart.png": _one_pixel_png(0)},
+    }
+    bad = write_candidate(output, artifacts=bad_artifacts[bad_output])
+    renders = []
+    run_container = scenario.executor.run_container
+    entry = scenario.executor.entry
+
+    def render(verified_plot, path):
+        renders.append(verified_plot)
+        path.write_bytes(png)
+
+    def capture(ticket, **kwargs):
+        if ticket["mode"] != "render_chart":
+            return run_container(ticket, **kwargs)
+        assert set(ticket) == {"mode", "plot_data"}
+        assert "inputs" not in kwargs and "run_id" not in kwargs
+        assert kwargs["deadline_monotonic"] is not None
+        staging = scenario.root / "render"
+        for name in ("in", "job", "out"):
+            (staging / name).mkdir(parents=True)
+        (staging / "job" / "ticket.json").write_text(json.dumps(ticket), encoding="utf-8")
+        entry.__globals__.update(IN_DIR=staging / "in", JOB_DIR=staging / "job", OUT_DIR=staging / "out")
+        entry()
+        outputs = collect_outputs(staging / "out", staging)
+        return RunResult(run_id=uuid4().hex, image_digest=IMAGE, exit_code=0, outputs=outputs)
+
+    monkeypatch.setitem(entry.__globals__, "render_bar_chart", render)
+    monkeypatch.setattr(scenario.executor, "run_container", capture)
+    if bad_output == "axes":
+        def render_without_container(verified_plot):
+            renders.append(verified_plot)
+            return png
+
+        def verify_without_renderer_container(run_outcome, *, executor, image_id, **kwargs):
+            return verify_and_publish_python(run_outcome, render_chart=render_without_container, **kwargs)
+
+        monkeypatch.setattr(m1_graph, "verify_and_publish_python", verify_without_renderer_container)
     outcome, _ = scenario.run(plan, first=bad, heals=[good])
-    assert outcome.heal_count == 1 and outcome.attempts[0]["error_code"] in {"SCHEMA_INVALID", "INVARIANT_VIOLATION"}
+    assert outcome.heal_count == 1 and outcome.attempts[0]["error_code"] == expected
+    assert renders == [plot]
     assert_published(scenario, outcome, plan, good, attempt=2)
     assert (outcome.bundle.published_dir / "chart.png").read_bytes() == png
     assert outcome.bundle.manifest.charts[0].sha256 == sha256(png).hexdigest()
@@ -638,6 +737,294 @@ def test_chart_verifies_units_axes_points_and_png(scenario):
 
 DISCLOSURE = {"company_id": "A", "period_end": "2024-03-31", "published_at": "2024-04-15",
               "as_of_date": "2024-04-17", "source_row_index": 1}
+
+
+@pytest.mark.parametrize("use_excel", [False, True])
+@pytest.mark.parametrize("date_matches", [False, True])
+def test_disclosure_requires_frozen_left_company_date(scenario, monkeypatch, use_excel, date_matches):
+    left_rows = [("A", "2024-04-17" if date_matches else "2024-04-14"), ("B", "2024-04-17")]
+    columns = ["ticker", "observed_on"]
+    source = scenario.root / "observations.csv"
+    source.write_text(",".join(columns) + "\n" + "\n".join(",".join(row) for row in left_rows), encoding="utf-8")
+    profile = ProfileOut.model_validate(profile_dataset_path(
+        source, dataset_id="observations", profile_id="profile_observations", parser_profile_id="csv_utf8_v1",
+    ))
+    if use_excel:
+        source = source.with_suffix(".xlsx")
+        source.write_bytes(b"PK\x03\x04frozen workbook")
+
+        def forbid_zip(*args, **kwargs):
+            pytest.fail("VERIFY parsed the workbook on the host")
+
+        monkeypatch.setattr(zipfile, "ZipFile", forbid_zip)
+    record = ingest_dataset(source, scenario.store, scenario.root / "inputs", session_id="session",
+                            dataset_id="observations")
+    scenario.store.put_cached_profile(record.sha256, profile.model_dump_json(), sheet=record.sheet,
+                                      parser_profile_id=record.parser_profile_id, profile_version=PROFILE_VERSION)
+    run_container = scenario.executor.run_container
+    audit_calls = []
+
+    def capture(ticket, **kwargs):
+        if ticket["mode"] != "audit_source":
+            return run_container(ticket, **kwargs)
+        assert use_excel and kwargs["inputs"] == {"dataset.xlsx": source.read_bytes()}
+        assert ticket["action"] == "row_keys"
+        assert ticket["key_specs"] == [{"source_field": column, "type": "string"} for column in ("c01", "c02")]
+        assert list(map(json.loads, ticket["targets"])) == [["A", "2024-04-17"]]
+        audit_calls.append(ticket)
+        staging = scenario.root / "observations_audit"
+        out = staging / "out"
+        out.mkdir(parents=True)
+        entry = scenario.executor.entry
+
+        def sandbox_rows(*args, **kwargs):
+            yield columns
+            for row in left_rows:
+                yield [TabularCell(value) for value in row]
+
+        entry.__globals__.update(OUT_DIR=out, iter_tabular_rows=sandbox_rows)
+        entry.__globals__["audit_source"](ticket)
+        return RunResult(run_id=uuid4().hex, image_digest=IMAGE, exit_code=0, outputs=collect_outputs(out, staging))
+
+    monkeypatch.setattr(scenario.executor, "run_container", capture)
+    policy = alignment().model_copy(update={"left_keys": ["c01"], "left_time": "c02", "right_keys": ["c01"]})
+    plan = intent("published_at_alignment", table=True, alignment=policy)
+    candidate = table_candidate([("A", "1")], audit=[DISCLOSURE])
+    outcome, _ = scenario.run(plan, first=candidate, max_heals=0, extra_records=[record])
+    assert len(audit_calls) == int(use_excel)
+    if date_matches:
+        assert_published(scenario, outcome, plan, candidate, attempt=1, extra_records=[record])
+    else:
+        assert outcome.failure.code == "INVARIANT_VIOLATION"
+        assert "frozen left input" in outcome.failure.hint
+
+
+def test_single_financial_source_enforces_approved_disclosure_cutoff(scenario):
+    plan = intent("published_at_alignment", table=True, alignment=alignment())
+    plan.basis_card.filters = [Filter(column_id="c03", operator="lte", value="2024-04-16")]
+    bad = table_candidate([("A", "1")], audit=[DISCLOSURE])
+    good = table_candidate([("A", "1")], audit=[{**DISCLOSURE, "as_of_date": "2024-04-16"}])
+    outcome, _ = scenario.run(plan, first=bad, heals=[good])
+    assert outcome.attempts[0]["error_code"] == "INVARIANT_VIOLATION"
+    assert_published(scenario, outcome, plan, good, attempt=2)
+
+
+@pytest.mark.parametrize("operator, cutoff, observed, accepted", [
+    ("lt", "2024-04-17", "2024-04-17", False),
+    ("lt", "2024-04-15", "2024-04-15", False),
+    ("lt", "2024-04-18", "2024-04-17", True),
+    ("eq", "2024-04-17", "2024-04-17", False),
+    ("eq", "2024-04-15", "2024-04-15", True),
+    ("in", ["2024-04-14", "2024-04-17"], "2024-04-17", False),
+    ("in", ["2024-04-15", "2024-04-17"], "2024-04-17", True),
+])
+def test_single_financial_source_applies_approved_filter_operator(scenario, operator, cutoff, observed, accepted):
+    plan = intent("published_at_alignment", table=True, alignment=alignment())
+    plan.basis_card.filters = [Filter(column_id="c03", operator=operator, value=cutoff)]
+    candidate = table_candidate([("A", "1")], audit=[{**DISCLOSURE, "as_of_date": observed}])
+    outcome, _ = scenario.run(plan, first=candidate, max_heals=0)
+    if accepted:
+        assert_published(scenario, outcome, plan, candidate, attempt=1)
+    else:
+        assert outcome.failure.code == "INVARIANT_VIOLATION"
+        assert "approved disclosure filter" in outcome.failure.hint
+
+
+def _register_disclosure_source(scenario, dataset_id, columns, rows, *, use_excel=False):
+    source = scenario.root / f"{dataset_id}_composite.csv"
+    with source.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(columns)
+        writer.writerows(rows)
+    profile = profile_dataset_path(
+        source, dataset_id=dataset_id, profile_id=f"profile_{dataset_id}_composite", parser_profile_id="csv_utf8_v1",
+    )
+    if use_excel:
+        source = source.with_suffix(".xlsx")
+        source.write_bytes(b"PK\x03\x04frozen workbook")
+    record = ingest_dataset(source, scenario.store, scenario.root / "inputs", session_id="session",
+                            dataset_id=dataset_id)
+    scenario.store.put_cached_profile(record.sha256, json.dumps(profile), sheet=record.sheet,
+                                      parser_profile_id=record.parser_profile_id, profile_version=PROFILE_VERSION)
+    return record
+
+
+def _composite_disclosure_plan(scenario, *, right_currency="CNY", use_excel=False, currency_label="currency"):
+    header = ["company_id", "period_end", "published_at", "units", currency_label]
+    right_row = ["A", "2024-03-31", "2024-04-15", "1", right_currency]
+    scenario.record = _register_disclosure_source(scenario, "facts", header, [right_row], use_excel=use_excel)
+    left = _register_disclosure_source(
+        scenario, "observations", ["ticker", "Observed_On", "settlement"], [["A", "2024-04-17", "CNY"]],
+    )
+    policy = alignment().model_copy(update={
+        "left_keys": ["c01", "c03"], "left_time": "c02", "right_keys": ["c01", "c05"], "right_time": "c03",
+    })
+    plan = intent("published_at_alignment", table=True, alignment=policy)
+    return plan, left, header, right_row
+
+
+@pytest.mark.parametrize("observed_on", ["2024-04-14", "2024-04-17"])
+def test_chart_points_match_verified_disclosure_date(scenario, monkeypatch, observed_on):
+    plan, left, _, _ = _composite_disclosure_plan(scenario)
+    plan.result.kind = "chart"
+    plan.result.key_columns = ["observed_on"]
+    plan.result.chart = ChartSpec(kind="bar", step_id="statistic", x="observed_on", y="units")
+    plan.result.fields.append(ResultField(
+        field="observed_on", source_field="observed_on", type="string", unit=None, nullable=False,
+    ))
+    axes = {"type": "bar", "x": "observed_on", "y": "value"}
+    plot = {**axes, "series_column": None, "unit": "count", "points": [{"observed_on": observed_on, "value": "1"}]}
+    candidate = write_candidate(
+        {"kind": "chart", "status": "ok", "point_count": 1, **axes},
+        audit=[{**DISCLOSURE, "left_key_values": ["A", "CNY"]}], artifacts={"plot-data.json": plot},
+    )
+
+    def verify_with_test_renderer(run_outcome, **kwargs):
+        return verify_and_publish_python(run_outcome, render_chart=lambda _: _one_pixel_png(255), **kwargs)
+
+    monkeypatch.setattr(m1_graph, "verify_and_publish_python", verify_with_test_renderer)
+    outcome, _ = scenario.run(plan, first=candidate, max_heals=0, extra_records=[left])
+    if observed_on == DISCLOSURE["as_of_date"]:
+        assert_published(scenario, outcome, plan, candidate, attempt=1, extra_records=[left])
+    else:
+        assert outcome.failure.code == "INVARIANT_VIOLATION"
+        assert "lacks verified disclosure evidence" in outcome.failure.hint
+        assert not scenario.store.list_artifacts(outcome.run_id)
+
+
+@pytest.mark.parametrize("right_currency", ["CNY", "USD", None])
+def test_disclosure_requires_a_distinct_right_financial_source(scenario, right_currency):
+    dates = ["period_end", "published_at"] if right_currency is not None else ["trade_period", "value_date"]
+    scenario.record = _register_disclosure_source(
+        scenario, "facts", ["company_id", *dates, "units", "currency"],
+        [["A", "2024-03-31", "2024-04-15", "1", right_currency or "CNY"]],
+    )
+    left = _register_disclosure_source(
+        scenario, "observations", ["company_id", "observed_on", "settlement", "period_end", "currency", "published_at"],
+        [["A", "2024-04-17", "CNY", "2024-03-31", "CNY", "2024-04-15"]],
+    )
+    policy = alignment().model_copy(update={
+        "left_keys": ["c01", "c03"], "left_time": "observed_on", "right_keys": ["c01", "c05"], "right_time": "c03",
+    })
+    plan = intent("published_at_alignment", table=True, alignment=policy)
+    candidate = table_candidate([("A", "1")], audit=[{**DISCLOSURE, "left_key_values": ["A", "CNY"]}])
+    outcome, _ = scenario.run(plan, first=candidate, max_heals=0, extra_records=[left])
+    if right_currency == "CNY":
+        assert_published(scenario, outcome, plan, candidate, attempt=1, extra_records=[left])
+    else:
+        assert outcome.failure.code == "INVARIANT_VIOLATION"
+        if right_currency is None:
+            assert "distinct from the left observation dataset" in outcome.failure.hint
+        else:
+            assert "disagrees with the frozen input" in outcome.failure.hint
+        assert not scenario.store.list_artifacts(outcome.run_id)
+
+
+@pytest.mark.parametrize("field, source_field, verified_value, forged_value", [
+    ("observed_on", "observed_on", "2024-04-17", "2024-04-14"),
+    ("trade_date", "c02", "2024-04-17", "2024-04-14"),
+    ("period_end", "c02", "2024-03-31", "2024-04-14"),
+    ("left_currency", "settlement", "CNY", "USD"),
+    ("right_currency", "currency", "CNY", "USD"),
+    ("currency_code", "c05", "CNY", "USD"),
+])
+def test_published_rows_match_every_visible_approved_disclosure_field(
+    scenario, field, source_field, verified_value, forged_value,
+):
+    plan, left, _, _ = _composite_disclosure_plan(scenario)
+    plan.result.fields.append(ResultField(field=field, source_field=source_field, type="string",
+                                          unit=None, nullable=False))
+    audit = [{**DISCLOSURE, "left_key_values": ["A", "CNY"]}]
+
+    def candidate(shown):
+        return write_candidate(
+            {"kind": "table", "status": "ok", "total_rows": 1, "truncated": False}, audit=audit,
+            artifacts={"table.json": {
+                "columns": {"company_id": {"type": "string"}, "value": {"type": "decimal", "unit": "count"},
+                            field: {"type": "string"}},
+                "key_columns": ["company_id"], "units": {"value": "count"}, "total_rows": 1, "truncated": False,
+                "rows": [{"company_id": "A", "value": "1", field: shown}],
+            }},
+        )
+
+    good = candidate(verified_value)
+    outcome, _ = scenario.run(plan, first=candidate(forged_value), heals=[good], extra_records=[left])
+    assert outcome.attempts[0]["error_code"] == "INVARIANT_VIOLATION"
+    assert_published(scenario, outcome, plan, good, attempt=2, extra_records=[left])
+
+
+@pytest.mark.parametrize("use_excel, right_currency, currency_label", [
+    (False, "USD", "currency"), (False, "CNY", "currency"),
+    (True, "USD", "currency"), (True, "CNY", "currency"),
+    (False, "CNY", "c04"), (True, "CNY", "source_row_index"),
+])
+def test_disclosure_checks_composite_keys_at_frozen_right_row(
+    scenario, monkeypatch, use_excel, right_currency, currency_label,
+):
+    plan, left, right_header, right_row = _composite_disclosure_plan(
+        scenario, right_currency=right_currency, use_excel=use_excel, currency_label=currency_label,
+    )
+    candidate = table_candidate([("A", "1")], audit=[{**DISCLOSURE, "left_key_values": ["A", "CNY"]}])
+    audit_calls = []
+    if use_excel:
+        candidate = Candidate(python=candidate.python.replace("facts.csv", "facts.xlsx"))
+
+        def forbid_zip(*args, **kwargs):
+            pytest.fail("VERIFY tried to open the Excel ZIP on the host")
+
+        monkeypatch.setattr(zipfile, "ZipFile", forbid_zip)
+        run_container = scenario.executor.run_container
+
+        def capture(ticket, **kwargs):
+            if ticket["mode"] != "audit_source":
+                return run_container(ticket, **kwargs)
+            assert kwargs["inputs"] == {"dataset.xlsx": Path(scenario.record.stored_path).read_bytes()}
+            assert ticket["action"] == "disclosures"
+            field = "c05" if currency_label == "source_row_index" else currency_label
+            assert ticket["fields"] == ["company_id", "period_end", "published_at", field]
+            assert ticket["pending"][0][field] == "CNY"
+            audit_calls.append(ticket)
+            staging = scenario.root / "composite_audit"
+            out = staging / "out"
+            out.mkdir(parents=True)
+
+            def sandbox_rows(*args, **kwargs):
+                yield right_header
+                yield [TabularCell(value) for value in right_row]
+
+            entry = scenario.executor.entry
+            entry.__globals__.update(OUT_DIR=out, iter_tabular_rows=sandbox_rows)
+            entry.__globals__["audit_source"](ticket)
+            return RunResult(run_id=uuid4().hex, image_digest=IMAGE, exit_code=0, outputs=collect_outputs(out, staging))
+
+        monkeypatch.setattr(scenario.executor, "run_container", capture)
+
+    outcome, _ = scenario.run(plan, first=candidate, max_heals=0, extra_records=[left])
+    assert len(audit_calls) == int(use_excel)
+    if right_currency == "CNY":
+        assert_published(scenario, outcome, plan, candidate, attempt=1, extra_records=[left])
+    else:
+        assert outcome.failure.code == "INVARIANT_VIOLATION"
+        assert "disagrees with the frozen input" in outcome.failure.hint
+
+
+def test_published_observation_date_matches_disclosure_even_for_key_only_table(scenario):
+    plan = intent("published_at_alignment", table=True, alignment=alignment())
+    plan.result.fields[1] = ResultField(
+        field="as_of_date", source_field="as_of_date", type="string", unit=None, nullable=False,
+    )
+    plan.result.key_columns.append("as_of_date")
+    candidate = write_candidate(
+        {"kind": "table", "status": "ok", "total_rows": 1, "truncated": False}, audit=[DISCLOSURE],
+        artifacts={"table.json": {
+            "columns": {"company_id": {"type": "string"}, "as_of_date": {"type": "string"}},
+            "key_columns": ["company_id", "as_of_date"], "units": {}, "total_rows": 1, "truncated": False,
+            "rows": [{"company_id": "A", "as_of_date": "2024-04-14"}],
+        }},
+    )
+    outcome, _ = scenario.run(plan, first=candidate, max_heals=0)
+    assert outcome.failure.code == "INVARIANT_VIOLATION"
+    assert "lacks verified disclosure evidence" in outcome.failure.hint
 
 
 @pytest.mark.parametrize("bad_audit", [

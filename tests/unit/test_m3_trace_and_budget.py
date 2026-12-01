@@ -6,6 +6,8 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from threading import Event, Thread
+from time import monotonic
 from typing import get_args
 from unittest.mock import Mock
 
@@ -17,12 +19,13 @@ from agent_app.budget import (
     TransportRetryableError, compute_cost_usd, consume_model_usage, estimate_tokens_upper_bound, get_model_metadata,
 )
 from agent_app.graph.m1_graph import run_m1_graph
-from agent_app.graph.trace import audit_failure_category, finite_cost
-from agent_app.eval_adapter import M3_TASK_IDS, run_m3_benchmark, run_m3_paired_benchmark
+from agent_app.graph.trace import TraceWriter, audit_failure_category, finite_cost
+from agent_app.eval_adapter import M3_TASK_IDS, _usage_summary, build_run_entry, run_m3_benchmark, run_m3_paired_benchmark
 from agent_app.planner.fixtures import L1FixturePlanner
+from agent_app.planner.python_fixtures import ScriptedCodegenProvider
 from agent_app.runtime_core.profile import profile_csv_path
 from agent_app.sandbox.profile_runner import ProfileRunResult
-from agent_app.schemas import FailureCode, ProfileOut
+from agent_app.schemas import CodegenIn, FailureCode, HealIn, PlanIn, ProfileOut
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import ingest_csv
 
@@ -71,7 +74,7 @@ def _assert_publication(store, outcome, events, verification_level):
     assert verify["container_id"] is None and verify["cleanup_confirmed"] is None
 
 
-def _retail_run(local_runner, tmp_path, provider):
+def _retail_run(local_runner, tmp_path, provider, **kwargs):
     options, *_ = local_runner
     source = tmp_path / "retail.csv"
     source.write_text(
@@ -81,13 +84,13 @@ def _retail_run(local_runner, tmp_path, provider):
     )
     record = ingest_csv(source, options["store"], options["inputs_root"], session_id="test", dataset_id="retail")
     return run_m1_graph(
-        **options, session_id="test", question="L1-01", planner=provider, dataset_records=[record],
+        **options, session_id="test", question="L1-01", planner=provider, dataset_records=[record], **kwargs,
     ), options["store"]
 
 
 class _PricedPlanner(L1FixturePlanner):
-    def __init__(self, alias="standard", faults=()):
-        super().__init__()
+    def __init__(self, alias="standard", faults=(), **kwargs):
+        super().__init__(**kwargs)
         self.alias = alias
         self.faults = iter(faults)
         self.calls = 0
@@ -184,6 +187,14 @@ def test_graph_unknown_pricing_fails_before_dispatch(local_runner, tmp_path):
     assert _read_trace(outcome)[-1]["audit_failure_category"] == "budget"
 
 
+def test_graph_rejects_provider_without_pricing_metadata(local_runner, tmp_path):
+    provider = Mock(propose_plan=Mock())
+    outcome, store = _retail_run(local_runner, tmp_path, provider)
+    provider.propose_plan.assert_not_called()
+    assert outcome.failure.code == "BUDGET_EXHAUSTED"
+    assert store.get_run_model_usage(outcome.run_id)["rows"] == []
+
+
 def test_graph_uncertain_delivery_is_conservative_and_never_retried(local_runner, tmp_path):
     provider = _PricedPlanner(faults=[DeliveryUncertainError("timeout")])
     outcome, store = _retail_run(local_runner, tmp_path, provider)
@@ -195,7 +206,151 @@ def test_graph_uncertain_delivery_is_conservative_and_never_retried(local_runner
     )
     assert row["output_tokens"] == 700 and row["input_tokens"] > 100
     assert Decimal(row["cost_usd"]) == Decimal(row["input_tokens"]) * Decimal("0.0000015") + Decimal("0.0042")
-    assert outcome.output_tokens == 700 and outcome.usage_source == "estimated"
+    assert outcome.input_tokens is None and outcome.output_tokens is None and outcome.usage_source == "estimated"
+    assert _read_trace(outcome)[-1]["output_tokens"] == 700
+
+
+def test_graph_model_deadline_records_uncertain_without_waiting_for_provider(local_runner, tmp_path):
+    began, allow_return, finished = Event(), Event(), Event()
+
+    class SlowPlanner(_PricedPlanner):
+        def propose_plan(self, plan_in, **kwargs):
+            began.set()
+            try:
+                assert allow_return.wait(3)
+                return super().propose_plan(plan_in, **kwargs)
+            finally:
+                finished.set()
+
+    provider = SlowPlanner()
+    try:
+        outcome, store = _retail_run(
+            local_runner, tmp_path, provider, budget_config=BudgetConfig(model_http_timeout_sec=0.1),
+        )
+        assert began.is_set() and not finished.is_set()
+        assert outcome.failure.code == "PROVIDER_ERROR" and outcome.model_call_count == 1
+        row, = store.get_run_model_usage(outcome.run_id)["rows"]
+        assert (row["status"], row["billed"], row["transport_retry"]) == ("uncertain", 1, 0)
+        assert (outcome.input_tokens, outcome.output_tokens) == (None, None)
+        assert not store.list_artifacts(outcome.run_id)
+    finally:
+        allow_return.set()
+    assert finished.wait(2)
+    assert [r["status"] for r in store.get_run_model_usage(outcome.run_id)["rows"]] == ["uncertain"]
+
+
+@pytest.mark.parametrize("request_type", [PlanIn, CodegenIn, HealIn])
+def test_request_copy_must_finish_before_model_dispatch(local_runner, scenario, tmp_path, monkeypatch, request_type):
+    now = monotonic()
+    model_copy = request_type.model_copy
+
+    def slow_copy(self, *, update=None, deep=False):
+        nonlocal now
+        if deep:
+            now += 60
+        return model_copy(self, update=update, deep=deep)
+
+    monkeypatch.setattr("agent_app.graph.m1_graph.monotonic", lambda: now)
+    monkeypatch.setattr(request_type, "model_copy", slow_copy)
+    if request_type is PlanIn:
+        provider = _PricedPlanner()
+        outcome, store = _retail_run(local_runner, tmp_path, provider, global_timeout_ms=30_000)
+        assert provider.calls == 0
+        expected_stages = []
+    else:
+        outcome, provider = scenario.run(intent(), first=KEY_ERROR, global_timeout_ms=30_000)
+        store = scenario.store
+        assert provider.heal_calls == []
+        assert outcome.heal_count == 0
+        expected_stages = ["PLAN"]
+        if request_type is HealIn:
+            expected_stages.append("CODEGEN")
+        assert len(provider.generate_calls) == int(request_type is HealIn)
+    assert outcome.failure.code == "BUDGET_EXHAUSTED"
+    assert [row["stage"] for row in store.get_run_model_usage(outcome.run_id)["rows"]] == expected_stages
+
+
+@pytest.mark.parametrize("plan_retry", [False, True])
+def test_graph_model_deadline_cancels_reservation_if_worker_cannot_dispatch(local_runner, tmp_path, monkeypatch, plan_retry):
+    now = monotonic()
+    workers = 0
+
+    class DelayedWorker(Thread):
+        def start(self):
+            nonlocal now, workers
+            workers += 1
+            expired = workers == 1 + int(plan_retry)
+            if expired:
+                now += 2
+            super().start()
+            if expired:
+                self.join()
+
+    monkeypatch.setattr("agent_app.graph.m1_graph.monotonic", lambda: now)
+    monkeypatch.setattr("agent_app.graph.m1_graph.Thread", DelayedWorker)
+    provider = _PricedPlanner(fault_task_ids={"L1-01"} if plan_retry else set())
+    outcome, store = _retail_run(
+        local_runner, tmp_path, provider, budget_config=BudgetConfig(model_http_timeout_sec=1),
+    )
+    assert outcome.failure.code == "BUDGET_EXHAUSTED"
+    assert outcome.plan_retry_count == 0
+    assert provider.calls == outcome.model_call_count == int(plan_retry)
+    rows = store.get_run_model_usage(outcome.run_id)["rows"]
+    assert [(row["status"], row["billed"]) for row in rows] == [("succeeded", 1)] * int(plan_retry)
+
+
+@pytest.mark.parametrize(
+    ("reported", "failure_hint", "limits"),
+    [
+        ((80, None), None, {}),
+        ((None, 40), None, {}),
+        ((None, None), None, {}),
+        ((6001, None), "Per-call input", {}),
+        ((80, 1801), "Per-call output", {}),
+        ((2001, 0), "Per-run input", {"max_run_input_tokens": 2000}),
+        ((80, 801), "Per-run output", {"max_run_output_tokens": 800}),
+        ((2000, 1000), "Per-run cost", {"max_run_cost_usd": Decimal("0.008")}),
+    ],
+)
+def test_graph_distinguishes_reported_tokens_from_estimates(local_runner, tmp_path, reported, failure_hint, limits):
+    class ReportingPlanner(_PricedPlanner):
+        def consume_last_usage(self):
+            return (*reported, "provider")
+
+    outcome, store = _retail_run(local_runner, tmp_path, ReportingPlanner(), budget_config=BudgetConfig(**limits))
+    row, = store.get_run_model_usage(outcome.run_id)["rows"]
+    assert (row["input_tokens_observed"], row["output_tokens_observed"]) == tuple(v is not None for v in reported)
+    for name, value in zip(("input_tokens", "output_tokens"), reported):
+        assert row[name] > 0 if value is None else row[name] == value
+    assert row["usage_source"] == ("estimated" if None in reported else "provider")
+    assert (outcome.input_tokens, outcome.output_tokens) == reported
+    assert Decimal(row["cost_usd"]) == compute_cost_usd(
+        BudgetConfig().pricing[("local_priced", "standard")], row["input_tokens"], row["output_tokens"],
+    )
+    if failure_hint is None:
+        assert outcome.status == "completed"
+    else:
+        assert outcome.failure.code == "BUDGET_EXHAUSTED"
+        assert failure_hint in outcome.failure.hint
+        assert not store.list_artifacts(outcome.run_id)
+
+    entry = build_run_entry(outcome, task_id="L1-01", repeat=1, submission_dir=tmp_path)
+    assert (entry["input_tokens"], entry["output_tokens"]) == reported
+    summary = _usage_summary([{**entry, "usage_source": outcome.usage_source}])
+    for name, value in zip(("input_tokens", "output_tokens"), reported):
+        assert summary[f"known_{name}_runs"] == int(value is not None)
+        assert summary[f"mean_{name}"] == value
+
+
+def test_graph_budget_denies_plan_retry_without_counting_it(local_runner, tmp_path):
+    planner = _PricedPlanner(fault_task_ids={"L1-01"})
+    outcome, _ = _retail_run(
+        local_runner, tmp_path, planner, budget_config=BudgetConfig(max_run_calls_dsl=1),
+    )
+    assert outcome.failure.code == "BUDGET_EXHAUSTED"
+    assert planner.calls == outcome.model_call_count == 1
+    assert outcome.plan_retry_count == 0
+    assert not any(e["event"] == "retry" for e in _read_trace(outcome))
 
 
 def test_graph_retries_only_one_confirmed_undelivered_attempt(local_runner, tmp_path):
@@ -212,10 +367,33 @@ def test_graph_retries_only_one_confirmed_undelivered_attempt(local_runner, tmp_
     ]
 
 
+@pytest.mark.parametrize("transport_retry", [False, True])
+def test_model_retry_cancels_reservation_if_trace_uses_remaining_time(local_runner, tmp_path, monkeypatch, transport_retry):
+    provider = (_PricedPlanner(faults=[TransportRetryableError("connect")]) if transport_retry
+                else _PricedPlanner(fault_task_ids={"L1-01"}))
+    now = 100.0
+    write = TraceWriter.write
+
+    def slow_retry_trace(self, **event):
+        nonlocal now
+        result = write(self, **event)
+        if event["state"] == "PLAN" and event["event"] == "retry":
+            now = 101.1
+        return result
+
+    monkeypatch.setattr("agent_app.graph.m1_graph.monotonic", lambda: now)
+    monkeypatch.setattr(TraceWriter, "write", slow_retry_trace)
+    outcome, store = _retail_run(local_runner, tmp_path, provider, global_timeout_ms=1000)
+    assert outcome.failure.code == "BUDGET_EXHAUSTED"
+    assert provider.calls == outcome.model_call_count == 1
+    assert outcome.plan_retry_count == 0
+    assert len(store.get_run_model_usage(outcome.run_id)["rows"]) == 1
+
+
 @pytest.mark.parametrize("heal_fault", [False, True])
 def test_graph_codegen_may_retry_but_heal_never_retries(scenario, heal_fault):
     error = TransportRetryableError("connect")
-    provider = Mock()
+    provider = Mock(model_metadata=L1FixturePlanner.model_metadata)
     provider.generate_code.side_effect = [KEY_ERROR] if heal_fault else [error, scalar_candidate()]
     provider.heal_code.side_effect = [error] if heal_fault else []
     outcome = run_m1_graph(
@@ -234,6 +412,28 @@ def test_graph_codegen_may_retry_but_heal_never_retries(scenario, heal_fault):
         assert outcome.status == "completed" and outcome.heal_count == 0
 
 
+def test_graph_budget_denies_heal_without_adding_attempt(scenario):
+    outcome, provider = scenario.run(intent(), first=KEY_ERROR, budget_config=BudgetConfig(max_run_calls_python=2))
+    assert outcome.failure.code == "BUDGET_EXHAUSTED"
+    assert outcome.model_call_count == 2 and outcome.heal_count == 0
+    assert len(outcome.attempts) == 1 and provider.heal_calls == []
+    assert len(build_run_entry(outcome, task_id="RB-X", repeat=1, submission_dir=scenario.root)["attempts"]) == 1
+    assert not any(e["event"] == "retry" for e in _read_trace(outcome))
+
+
+def test_graph_interrupts_heal_and_records_terminal_on_same_run(scenario, monkeypatch):
+    monkeypatch.setattr(ScriptedCodegenProvider, "heal_code", Mock(side_effect=KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        scenario.run(intent(), first=KEY_ERROR, run_id="run_heal_interrupt")
+
+    trace, = (scenario.root / "logs").glob("*.jsonl")
+    event = json.loads(trace.read_text(encoding="utf-8").splitlines()[-1])
+    row = scenario.store.get_run("run_heal_interrupt")
+    assert (event["state"], event["event"], event["heal_count"]) == ("SELF_HEAL", "terminal", 1)
+    assert event["reason_code"] == row["error_code"] == "CANCELLED"
+    assert not scenario.store.list_artifacts("run_heal_interrupt")
+
+
 OFFLINE = ModelCallMetadata("offline", "fixture", "offline_v1", "rfc_0_2")
 PRICED = ModelCallMetadata("local_priced", "standard", "prompt_v1", "schema_v1")
 
@@ -246,18 +446,17 @@ def store(tmp_path):
     return store
 
 
-def check(guard, metadata=OFFLINE, *, stage="PLAN", route=None, input_tokens=1, **kwargs):
-    return guard.check_before_request(
-        stage=stage, route=route, provider=metadata.provider, model_alias=metadata.model_alias,
-        estimated_input_tokens=input_tokens, max_output_tokens=metadata.max_output_tokens, **kwargs,
+def reserve(guard, metadata=OFFLINE, *, stage="PLAN", route=None, input_tokens=1, **kwargs):
+    return guard.reserve_call(
+        stage=stage, route=route, metadata=metadata, estimated_input_tokens=input_tokens, **kwargs,
     )
 
 
 def record(guard, metadata=OFFLINE, *, stage="PLAN", route=None, input_tokens=1, status="succeeded", **kwargs):
-    price = check(guard, metadata, stage=stage, route=route, input_tokens=input_tokens, **kwargs)
-    return guard.record_call(
-        stage=stage, metadata=metadata, price=price, estimated_input_tokens=input_tokens, status=status, **kwargs,
-    )
+    reservation = reserve(guard, metadata, stage=stage, route=route, input_tokens=input_tokens, **kwargs)
+    usage = guard.finalize_call(reservation, metadata=metadata, status=status)
+    guard.check_after_request(usage)
+    return usage
 
 
 @pytest.mark.parametrize(("stage", "metadata", "input_tokens", "hint"), [
@@ -269,7 +468,7 @@ def record(guard, metadata=OFFLINE, *, stage="PLAN", route=None, input_tokens=1,
 def test_budget_rejects_before_recording(store, stage, metadata, input_tokens, hint):
     guard = BudgetGuard(store, run_id="run")
     with pytest.raises(BudgetExhaustedError, match=hint) as error:
-        check(guard, metadata, stage=stage, input_tokens=input_tokens)
+        reserve(guard, metadata, stage=stage, input_tokens=input_tokens)
     assert error.value.code == "BUDGET_EXHAUSTED"
     assert store.get_run_model_usage("run")["call_count"] == 0
 
@@ -280,7 +479,7 @@ def test_run_call_caps(store, route, cap):
     for _ in range(cap):
         record(guard, route=route)
     with pytest.raises(BudgetExhaustedError, match="Per-run model call"):
-        check(guard, route=route)
+        reserve(guard, route=route)
 
 
 def test_run_input_and_output_caps(store):
@@ -289,10 +488,10 @@ def test_run_input_and_output_caps(store):
         record(guard, replace(OFFLINE, input_tokens=6_000, max_output_tokens=1_500, output_tokens=1_500),
                route="python", input_tokens=6_000)
     with pytest.raises(BudgetExhaustedError, match="Per-run input"):
-        check(guard, route="python")
+        reserve(guard, route="python")
     with pytest.raises(BudgetExhaustedError, match="Per-run output"):
-        check(guard, route="python", input_tokens=0)
-    check(guard, replace(OFFLINE, max_output_tokens=0), route="python", input_tokens=0)
+        reserve(guard, route="python", input_tokens=0)
+    record(guard, replace(OFFLINE, max_output_tokens=0), route="python", input_tokens=0)
 
 
 @pytest.mark.parametrize("stage", ["PLAN", "CODEGEN"])
@@ -301,12 +500,12 @@ def test_shared_transport_retry_and_single_call_per_heal_round(store, stage):
     record(guard, stage=stage, route="python", is_transport_retry=True)
     other_stage = "PLAN" if stage == "CODEGEN" else "CODEGEN"
     with pytest.raises(BudgetExhaustedError, match="Per-run transport retry"):
-        check(guard, stage=other_stage, route="python", is_transport_retry=True)
+        reserve(guard, stage=other_stage, route="python", is_transport_retry=True)
     with pytest.raises(BudgetExhaustedError, match="only allowed for PLAN or CODEGEN"):
-        check(guard, stage="SELF_HEAL", route="python", is_transport_retry=True)
+        reserve(guard, stage="SELF_HEAL", route="python", is_transport_retry=True)
     record(guard, stage="SELF_HEAL", route="python", attempt=1)
     with pytest.raises(BudgetExhaustedError, match="one model call per round"):
-        check(guard, stage="SELF_HEAL", route="python", attempt=1)
+        reserve(guard, stage="SELF_HEAL", route="python", attempt=1)
     record(guard, stage="SELF_HEAL", route="python", attempt=2)
     stats = store.get_run_model_usage("run")
     assert stats["transport_retries"] == 1
@@ -318,7 +517,7 @@ def test_run_cost_uses_requested_upper_bound(store):
     guard = BudgetGuard(store, run_id="run", config=config)
     assert record(guard, PRICED, input_tokens=5_000).cost_usd == Decimal("0.05")
     with pytest.raises(BudgetExhaustedError, match="Per-run cost"):
-        check(guard, PRICED, input_tokens=5_001)
+        reserve(guard, PRICED, input_tokens=5_001)
     assert record(guard, PRICED, input_tokens=5_000).cost_usd == Decimal("0.05")
     assert store.get_run_model_usage("run")["cost_usd"] == Decimal("0.10")
 
@@ -340,7 +539,7 @@ def test_utc_daily_limits_count_all_billed_statuses_and_reset(store, calls, cost
 
     guard = BudgetGuard(store, run_id="current", config=config, clock=lambda: now)
     with pytest.raises(BudgetExhaustedError, match=hint):
-        check(guard, PRICED)
+        reserve(guard, PRICED)
     assert store.get_daily_model_usage("2026-06-02") == (0, Decimal(0))
     now += timedelta(minutes=1)
     record(guard, PRICED)
@@ -354,15 +553,15 @@ def test_opt_in_counts_unbilled_toward_daily_budget(store):
     guard = BudgetGuard(store, run_id="run", config=config)
     record(guard)
     with pytest.raises(BudgetExhaustedError, match="UTC daily model call"):
-        check(guard)
+        reserve(guard)
 
 
 def test_request_crossing_midnight_counts_against_admitted_utc_day(store):
     now = datetime(2026, 6, 1, 23, 59, tzinfo=UTC)
     guard = BudgetGuard(store, run_id="run", clock=lambda: now, config=BudgetConfig(daily_max_calls=1))
-    price = check(guard, PRICED)
+    reservation = reserve(guard, PRICED)
     now += timedelta(minutes=1)
-    guard.record_call(stage="PLAN", metadata=PRICED, price=price, estimated_input_tokens=1)
+    guard.finalize_call(reservation)
     record(guard, PRICED)
     assert store.get_daily_model_usage("2026-06-01")[0] == 1
     assert store.get_daily_model_usage("2026-06-02")[0] == 1
@@ -398,11 +597,15 @@ def test_provider_hooks_and_utf8_estimate():
             return 74, 13, "provider"
 
     provider = Provider()
-    assert get_model_metadata(object(), "PLAN") == replace(OFFLINE, input_tokens=0, output_tokens=0)
+    with pytest.raises(BudgetExhaustedError, match="missing pricing metadata"):
+        get_model_metadata(object(), "PLAN")
+    assert get_model_metadata(L1FixturePlanner(), "PLAN") == replace(
+        OFFLINE, max_output_tokens=0, input_tokens=0, output_tokens=0,
+    )
     assert consume_model_usage(provider, get_model_metadata(provider, "CODEGEN")) == replace(
         PRICED, input_tokens=74, output_tokens=13, usage_source="provider",
     )
-    assert estimate_tokens_upper_bound("中😀", protocol_overhead=5) == 9
+    assert estimate_tokens_upper_bound("中😀", protocol_overhead=5) == 12
     assert compute_cost_usd(ModelPrice("test", Decimal("1.50"), Decimal("6.00")), 3, 8) == Decimal("0.0000525")
 
 

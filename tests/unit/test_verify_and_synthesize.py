@@ -107,7 +107,7 @@ def executed(tmp_path, monkeypatch):
             edit_plan(plan_data)
         plan = PlanOut.model_validate(plan_data)
         validated = validate_plan(plan, ctx=context, profiles=profiles)
-        monkeypatch.setattr(dsl_engine, "_render_bar", _render_test_png)
+        monkeypatch.setattr(dsl_engine, "render_bar_chart", _render_test_png)
         dsl_engine.execute_dsl_job({
             "mode": "dsl_run", "run_id": context.run_id, "plan": plan.model_dump(mode="json"),
             "plan_sha256": validated.plan_sha256, "basis_card": validated.basis_card.model_dump(mode="json"),

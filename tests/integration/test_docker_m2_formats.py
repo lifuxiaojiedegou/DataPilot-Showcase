@@ -201,5 +201,6 @@ def test_live_docker_gb18030_matches_utf8_and_rejects_corruption(sandbox, tmp_pa
             _profile(sandbox, record)
         assert error.value.container_triggered
         assert error.value.code == "INPUT_INVALID"
+        assert error.value.python_import_ms is not None
         assert "encoding" in error.value.hint or "GB18030" in error.value.hint
         assert record.stored_path.read_bytes() == corrupted

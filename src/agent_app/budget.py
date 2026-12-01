@@ -5,10 +5,9 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from inspect import getattr_static
-import math
 from typing import Literal
 
-from agent_app.storage.db import RunStore
+from agent_app.storage.db import ModelUsageSummary, RunStore
 
 
 MAX_CALL_INPUT_TOKENS = 6_000
@@ -74,10 +73,22 @@ class ModelCallUsage:
     pricing_version: str
     input_tokens: int
     output_tokens: int
+    input_tokens_observed: bool
+    output_tokens_observed: bool
     usage_source: UsageSource
     cost_usd: Decimal
     billed: bool
     status: CallStatus
+    utc_day: str
+
+
+@dataclass(frozen=True)
+class ModelCallReservation:
+    usage_id: int
+    utc_day: str
+    metadata: ModelCallMetadata
+    price: ModelPrice
+    estimated_input_tokens: int
 
 
 DEFAULT_PRICING = {
@@ -103,7 +114,7 @@ class BudgetConfig:
 
 
 def estimate_tokens_upper_bound(payload_text: str, *, protocol_overhead: int = 128) -> int:
-    return math.ceil(len(payload_text.encode("utf-8")) / 2) + protocol_overhead
+    return len(payload_text.encode("utf-8")) + protocol_overhead
 
 
 def compute_cost_usd(price: ModelPrice, input_tokens: int, output_tokens: int) -> Decimal:
@@ -113,21 +124,34 @@ def compute_cost_usd(price: ModelPrice, input_tokens: int, output_tokens: int) -
     ) / Decimal(1_000_000)
 
 
+def offline_model_metadata(_stage: ModelStage) -> ModelCallMetadata:
+    return ModelCallMetadata(
+        "offline", "fixture", "offline_v1", "rfc_0_2",
+        max_output_tokens=0, input_tokens=0, output_tokens=0, usage_source="offline_fixture",
+    )
+
+
 def get_model_metadata(provider: object, stage: ModelStage) -> ModelCallMetadata:
-    if getattr_static(provider, "model_metadata", None) is not None:
-        return provider.model_metadata(stage)
-    return ModelCallMetadata("offline", "fixture", "offline_v1", "rfc_0_2", input_tokens=0, output_tokens=0)
+    if getattr_static(provider, "model_metadata", None) is None:
+        raise BudgetExhaustedError("Model provider is missing pricing metadata")
+    hook = getattr(provider, "model_metadata")
+    metadata = hook(stage) if callable(hook) else None
+    if not isinstance(metadata, ModelCallMetadata):
+        raise BudgetExhaustedError("Model provider is missing pricing metadata")
+    return metadata
 
 
 def consume_model_usage(provider: object, metadata: ModelCallMetadata) -> ModelCallMetadata:
     if getattr_static(provider, "consume_last_usage", None) is None:
-        return metadata
-    input_tokens, output_tokens, source = provider.consume_last_usage()
+        if (metadata.provider, metadata.model_alias) == ("offline", "fixture"):
+            return metadata
+        return replace(metadata, input_tokens=None, output_tokens=None, usage_source="estimated")
+    input_tokens, output_tokens, source = getattr(provider, "consume_last_usage")()
     return replace(
         metadata,
-        input_tokens=input_tokens if input_tokens is not None else metadata.input_tokens,
-        output_tokens=output_tokens if output_tokens is not None else metadata.output_tokens,
-        usage_source=source if source in ("provider", "estimated", "offline_fixture") else metadata.usage_source,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        usage_source=source if source in ("provider", "estimated", "offline_fixture") else "estimated",
     )
 
 
@@ -140,96 +164,126 @@ class BudgetGuard:
         self.run_id = run_id
         self.config = config if config is not None else BudgetConfig()
         self.clock = clock if clock is not None else lambda: datetime.now(UTC)
-        self._request_utc_day: str | None = None
 
     def _utc_now(self) -> datetime:
         now = self.clock()
         return now.astimezone(UTC) if now.tzinfo is not None else now.replace(tzinfo=UTC)
 
-    def check_before_request(
+    def reserve_call(
         self, *, stage: ModelStage | Literal["SYNTHESIZE"], route: Literal["dsl", "python"] | None,
-        provider: str, model_alias: str, estimated_input_tokens: int, max_output_tokens: int,
+        metadata: ModelCallMetadata, estimated_input_tokens: int,
         attempt: int = 1, is_transport_retry: bool = False,
-    ) -> ModelPrice:
+    ) -> ModelCallReservation:
         config = self.config
-        self._request_utc_day = None
         if stage == "SYNTHESIZE":
             raise BudgetExhaustedError("SYNTHESIZE forbids model calls")
-        price = config.pricing.get((provider, model_alias))
+        price = config.pricing.get((metadata.provider, metadata.model_alias))
         if price is None:
             raise BudgetExhaustedError("Unknown model pricing denies billed calls")
 
-        usage = self.store.get_run_model_usage(self.run_id)
-        if is_transport_retry:
-            if stage not in {"PLAN", "CODEGEN"}:
-                raise BudgetExhaustedError("Transport retry is only allowed for PLAN or CODEGEN")
-            if usage["transport_retries"] >= 1:
-                raise BudgetExhaustedError("Per-run transport retry budget is exhausted")
-        if stage == "SELF_HEAL" and usage["heal_round_calls"].get(attempt, 0) >= 1:
-            raise BudgetExhaustedError("SELF_HEAL allows at most one model call per round")
-
-        if not 0 <= estimated_input_tokens <= config.max_call_input_tokens:
+        if type(estimated_input_tokens) is not int or not 0 <= estimated_input_tokens <= config.max_call_input_tokens:
             raise BudgetExhaustedError("Per-call input token budget is exhausted")
-        if not 0 <= max_output_tokens <= config.max_call_output_tokens:
+        max_output_tokens = metadata.max_output_tokens
+        if type(max_output_tokens) is not int or not 0 <= max_output_tokens <= config.max_call_output_tokens:
             raise BudgetExhaustedError("Per-call output token budget is exhausted")
-        max_calls = config.max_run_calls_python if route == "python" else config.max_run_calls_dsl
-        if usage["call_count"] + 1 > max_calls:
-            raise BudgetExhaustedError("Per-run model call budget is exhausted")
-        if usage["input_tokens"] + estimated_input_tokens > config.max_run_input_tokens:
-            raise BudgetExhaustedError("Per-run input token budget is exhausted")
-        if usage["output_tokens"] + max_output_tokens > config.max_run_output_tokens:
-            raise BudgetExhaustedError("Per-run output token budget is exhausted")
+        if is_transport_retry and stage not in {"PLAN", "CODEGEN"}:
+            raise BudgetExhaustedError("Transport retry is only allowed for PLAN or CODEGEN")
 
-        utc_day = self._utc_now().date().isoformat()
-        if price.billed or config.enforce_daily_for_unbilled:
-            upper_cost = compute_cost_usd(price, estimated_input_tokens, max_output_tokens)
+        upper_cost = compute_cost_usd(price, estimated_input_tokens, max_output_tokens) if price.billed else Decimal(0)
+        max_calls = config.max_run_calls_python if route == "python" else config.max_run_calls_dsl
+
+        def check_budget(usage: ModelUsageSummary, daily_usage: tuple[int, Decimal]) -> None:
+            if is_transport_retry and usage["transport_retries"] >= 1:
+                raise BudgetExhaustedError("Per-run transport retry budget is exhausted")
+            if stage == "SELF_HEAL" and usage["heal_round_calls"].get(attempt, 0) >= 1:
+                raise BudgetExhaustedError("SELF_HEAL allows at most one model call per round")
+            if usage["call_count"] + 1 > max_calls:
+                raise BudgetExhaustedError("Per-run model call budget is exhausted")
+            if usage["input_tokens"] + estimated_input_tokens > config.max_run_input_tokens:
+                raise BudgetExhaustedError("Per-run input token budget is exhausted")
+            if usage["output_tokens"] + max_output_tokens > config.max_run_output_tokens:
+                raise BudgetExhaustedError("Per-run output token budget is exhausted")
             if usage["cost_usd"] + upper_cost > config.max_run_cost_usd:
                 raise BudgetExhaustedError("Per-run cost budget is exhausted")
-            daily_calls, daily_cost = self.store.get_daily_model_usage(
-                utc_day, billed_only=not config.enforce_daily_for_unbilled,
-            )
-            if daily_calls + 1 > config.daily_max_calls:
-                raise BudgetExhaustedError("UTC daily model call budget is exhausted")
-            if daily_cost + upper_cost > config.daily_max_cost_usd:
-                raise BudgetExhaustedError("UTC daily cost budget is exhausted")
-        self._request_utc_day = utc_day
-        return price
+            if price.billed or config.enforce_daily_for_unbilled:
+                daily_calls, daily_cost = daily_usage
+                if daily_calls + 1 > config.daily_max_calls:
+                    raise BudgetExhaustedError("UTC daily model call budget is exhausted")
+                if daily_cost + upper_cost > config.daily_max_cost_usd:
+                    raise BudgetExhaustedError("UTC daily cost budget is exhausted")
 
-    def record_call(
-        self, *, stage: ModelStage, metadata: ModelCallMetadata, price: ModelPrice,
-        estimated_input_tokens: int, estimated_output_tokens: int | None = None, attempt: int = 1,
-        is_transport_retry: bool = False, status: CallStatus = "succeeded", undelivered: bool = False,
+        usage_id, utc_day = self.store.reserve_model_usage(
+            run_id=self.run_id, stage=stage, attempt=attempt, transport_retry=is_transport_retry,
+            provider=metadata.provider, model_alias=metadata.model_alias, prompt_version=metadata.prompt_version,
+            schema_version=metadata.schema_version, pricing_version=price.pricing_version,
+            input_tokens=estimated_input_tokens, output_tokens=max_output_tokens, upper_cost=upper_cost,
+            billed=price.billed, enforce_daily_for_unbilled=config.enforce_daily_for_unbilled,
+            check_budget=check_budget, clock=self._utc_now,
+        )
+        return ModelCallReservation(usage_id, utc_day, metadata, price, estimated_input_tokens)
+
+    def cancel_reservation(self, reservation: ModelCallReservation) -> None:
+        self.store.cancel_model_usage(reservation.usage_id, run_id=self.run_id)
+
+    def finalize_call(
+        self, reservation: ModelCallReservation, *, metadata: ModelCallMetadata | None = None,
+        status: CallStatus = "succeeded", undelivered: bool = False,
     ) -> ModelCallUsage:
-        source = metadata.usage_source
+        requested = reservation.metadata
+        price = reservation.price
+        input_tokens, output_tokens = reservation.estimated_input_tokens, requested.max_output_tokens
+        input_observed = output_observed = False
+        source: UsageSource = "estimated"
         if undelivered:
             input_tokens = output_tokens = 0
-            source = "estimated" if price.billed else source
-        elif status == "uncertain":
-            input_tokens, output_tokens = estimated_input_tokens, metadata.max_output_tokens
-            source = "estimated"
-        elif not price.billed and source == "offline_fixture":
-            input_tokens, output_tokens = metadata.input_tokens or 0, metadata.output_tokens or 0
-        elif metadata.input_tokens is not None and metadata.output_tokens is not None:
-            input_tokens, output_tokens = metadata.input_tokens, metadata.output_tokens
-            source = "estimated" if source == "estimated" else "provider"
-        else:
-            input_tokens = estimated_input_tokens
-            output_tokens = metadata.max_output_tokens if estimated_output_tokens is None else estimated_output_tokens
-            source = "estimated"
+            input_observed = output_observed = True
+            if not price.billed and requested.usage_source == "offline_fixture":
+                source = "offline_fixture"
+        elif status != "uncertain":
+            if not price.billed and requested.usage_source == "offline_fixture":
+                report = metadata if metadata is not None else requested
+                input_tokens, output_tokens = report.input_tokens or 0, report.output_tokens or 0
+                input_observed = output_observed = True
+                source = "offline_fixture"
+            elif metadata is not None and metadata.usage_source != "estimated":
+                if type(metadata.input_tokens) is int and metadata.input_tokens >= 0:
+                    input_tokens = metadata.input_tokens
+                    input_observed = True
+                if type(metadata.output_tokens) is int and metadata.output_tokens >= 0:
+                    output_tokens = metadata.output_tokens
+                    output_observed = True
+                if input_observed and output_observed:
+                    source = "provider"
 
         billed = price.billed and not undelivered
         cost = compute_cost_usd(price, input_tokens, output_tokens) if billed else Decimal(0)
-        now = self._utc_now()
-        utc_day = self._request_utc_day or now.date().isoformat()
-        usage_id = self.store.record_model_usage(
-            run_id=self.run_id, utc_day=utc_day, stage=stage, attempt=attempt,
-            transport_retry=is_transport_retry, provider=metadata.provider, model_alias=metadata.model_alias,
-            prompt_version=metadata.prompt_version, schema_version=metadata.schema_version,
-            pricing_version=price.pricing_version, usage_source=source, input_tokens=input_tokens,
-            output_tokens=output_tokens, cost_usd=cost, billed=billed, status=status, created_at_utc=now.isoformat(),
+        self.store.finalize_model_usage(
+            reservation.usage_id, run_id=self.run_id, input_tokens=input_tokens, output_tokens=output_tokens,
+            input_tokens_observed=input_observed, output_tokens_observed=output_observed,
+            cost_usd=cost, billed=billed, usage_source=source, status=status,
         )
-        self._request_utc_day = None
         return ModelCallUsage(
-            usage_id, metadata.provider, metadata.model_alias, metadata.prompt_version, metadata.schema_version,
-            price.pricing_version, input_tokens, output_tokens, source, cost, billed, status,
+            reservation.usage_id, requested.provider, requested.model_alias, requested.prompt_version,
+            requested.schema_version, price.pricing_version, input_tokens, output_tokens, input_observed,
+            output_observed, source, cost, billed, status, reservation.utc_day,
         )
+
+    def check_after_request(self, usage: ModelCallUsage) -> None:
+        config = self.config
+        if usage.input_tokens > config.max_call_input_tokens:
+            raise BudgetExhaustedError("Per-call input token budget is exhausted")
+        if usage.output_tokens > config.max_call_output_tokens:
+            raise BudgetExhaustedError("Per-call output token budget is exhausted")
+        run_usage = self.store.get_run_model_usage(self.run_id)
+        if run_usage["input_tokens"] > config.max_run_input_tokens:
+            raise BudgetExhaustedError("Per-run input token budget is exhausted")
+        if run_usage["output_tokens"] > config.max_run_output_tokens:
+            raise BudgetExhaustedError("Per-run output token budget is exhausted")
+        if run_usage["cost_usd"] > config.max_run_cost_usd:
+            raise BudgetExhaustedError("Per-run cost budget is exhausted")
+        if usage.billed or config.enforce_daily_for_unbilled:
+            _, daily_cost = self.store.get_daily_model_usage(
+                usage.utc_day, billed_only=not config.enforce_daily_for_unbilled,
+            )
+            if daily_cost > config.daily_max_cost_usd:
+                raise BudgetExhaustedError("UTC daily cost budget is exhausted")

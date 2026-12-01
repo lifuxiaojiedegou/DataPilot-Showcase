@@ -1,3 +1,4 @@
+import codecs
 import json
 import struct
 import zipfile
@@ -10,7 +11,12 @@ import pytest
 from agent_app.dsl.validator import validate_plan
 from agent_app.runtime_core import dsl_engine
 from agent_app.runtime_core.profile import ProfileInputError, ProfileLimitError, profile_dataset_path
-from agent_app.runtime_core.tabular import MAX_XLSX_UNCOMPRESSED_BYTES, iter_tabular_rows
+from agent_app.runtime_core.tabular import (
+    MAX_XLSX_UNCOMPRESSED_BYTES,
+    TabularInputError,
+    iter_tabular_rows,
+    resolve_csv_format,
+)
 from agent_app.sandbox.dsl_runner import run_dsl_plan
 from agent_app.sandbox.executor import RunResult, SandboxExecutor
 from agent_app.schemas import Context, Dataset, PlanOut, ProfileOut
@@ -462,8 +468,8 @@ def test_csv_formats_match_utf8_profiles_and_aggregates(tmp_path, encoding, pars
 def test_csv_auto_rejects_gb18030_character_that_collides_with_utf8(tmp_path):
     path = tmp_path / "ambiguous.csv"
     path.write_bytes(b"\xd2\xbb\n7\n")
-    with pytest.raises(ProfileInputError, match="CSV encoding is ambiguous between UTF-8 and GB18030"):
-        _profile(path, "csv_auto_v1")
+    with pytest.raises(TabularInputError, match="CSV encoding is ambiguous between UTF-8 and GB18030"):
+        resolve_csv_format(path, "csv_auto_v1")
     explicit_gb18030 = _profile(path, "csv_gb18030_v1")
     assert explicit_gb18030.columns[0].label == "一"
 
@@ -473,8 +479,48 @@ def test_csv_auto_rejects_gb18030_character_that_collides_with_utf8(tmp_path):
     path.write_bytes("һ\n7\n".encode("utf-8-sig"))
     assert _profile(path, "csv_auto_v1").columns[0].label == "һ"
 
-    path.write_bytes("地区,品类\n华东,电子".encode("utf-8"))
+
+@pytest.mark.parametrize("content", ["上海\n7\n", "北京\n7\n", "记录\n7\n", "地区,品类\n华东,电子"])
+def test_csv_auto_prefers_ordinary_utf8_chinese(tmp_path, content):
+    path = tmp_path / "ordinary.csv"
+    path.write_bytes(content.encode("utf-8"))
+
+    assert resolve_csv_format(path, "csv_auto_v1") == ("utf-8-sig", ",")
     assert _profile(path, "csv_auto_v1") == _profile(path, "csv_utf8_v1")
+
+
+def test_csv_explicit_gb18030_resolves_gbk_extension_collision(tmp_path):
+    path = tmp_path / "gbk_extension.csv"
+    content = "鍖椾含\n7\n".encode("gb18030")
+    assert content == "北京\n7\n".encode("utf-8")
+    path.write_bytes(content)
+
+    assert _profile(path, "csv_auto_v1").columns[0].label == "北京"
+    assert _profile(path, "csv_gb18030_v1").columns[0].label == "鍖椾含"
+
+
+def test_csv_auto_rejects_corrupt_utf8_bom_even_when_gb18030_can_decode(tmp_path):
+    path = tmp_path / "bom.csv"
+    content = codecs.BOM_UTF8 + "金额A\n1\n".encode("gb18030")
+    assert content.decode("gb18030")
+    path.write_bytes(content)
+
+    with pytest.raises(TabularInputError, match="CSV encoding is invalid or corrupted"):
+        list(iter_tabular_rows(path, parser_profile_id="csv_auto_v1"))
+
+
+@pytest.mark.parametrize(("text", "encoding", "also_utf8"), [
+    ("璁扮被", "gb2312", "记类"),
+    ("酄佷腑", "gb18030", "\u0801中"),
+])
+def test_csv_auto_rejects_chinese_text_with_valid_three_byte_utf8(tmp_path, text, encoding, also_utf8):
+    path = tmp_path / "ambiguous.csv"
+    content = f"{text}\n7\n".encode(encoding)
+    assert content.decode("utf-8") == f"{also_utf8}\n7\n"
+    path.write_bytes(content)
+
+    with pytest.raises(TabularInputError, match="CSV encoding is ambiguous between UTF-8 and GB18030"):
+        list(iter_tabular_rows(path, parser_profile_id="csv_auto_v1"))
 
 
 def test_csv_auto_samples_complete_multiline_records(tmp_path):

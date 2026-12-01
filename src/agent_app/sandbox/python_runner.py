@@ -121,7 +121,7 @@ class PythonRunnerError(SandboxRunnerError):
 def _classify_result(result: RunResult) -> tuple[FailureCode, str]:
     if result.error_code in NON_RETRIABLE_CODES:
         return cast(FailureCode, result.error_code), result.error_hint or "Python sandbox failed"
-    if result.oom or result.exit_code == 137:
+    if result.oom:
         return "RESOURCE_LIMIT", "Python sandbox exceeded its memory limit"
     if result.error_code in RETRIABLE_PYTHON_CODES:
         return cast(FailureCode, result.error_code), result.error_hint or "Python sandbox failed"
@@ -224,10 +224,13 @@ def run_python_candidate(
             ticket, image_id=image_id, inputs=inputs, session_id=session_id, dataset_id=primary_dataset.id,
             dataset_version=primary_version, attempt=attempt,
             timeout=min(config.TIMEOUT_EXEC_SEC, remaining_sec), finalize_on_success=False, run_id=ctx.run_id,
+            deadline_monotonic=deadline,
         )
     except SandboxInfraError as exc:
         code = cast(FailureCode, exc.code) if exc.code in _KNOWN_CODES else "INFRA_ERROR"
-        raise PythonRunnerError(code, "Python sandbox is unavailable") from exc
+        raise PythonRunnerError(
+            code, "Python sandbox is unavailable", container_triggered=exc.container_triggered,
+        ) from exc
     except PolicyDenied as exc:
         raise PythonRunnerError("POLICY_DENIED", "Python sandbox policy rejected the run") from exc
     except sqlite3.Error as exc:
@@ -235,7 +238,6 @@ def run_python_candidate(
 
     container_triggered = result.container_triggered or result.container_id is not None
     telemetry = result.telemetry()
-    telemetry["oom"] = result.oom or result.exit_code == 137
     if result.run_id != ctx.run_id:
         raise PythonRunnerError(
             "INFRA_ERROR", "Python sandbox returned a different run ID", container_triggered=container_triggered,
@@ -261,7 +263,7 @@ def run_python_candidate(
                     )
             except (sqlite3.Error, ValueError) as exc:
                 raise PythonRunnerError(
-                    "INFRA_ERROR", "Could not record Python execution failure", container_triggered=True,
+                    "INFRA_ERROR", "Could not record Python execution failure", container_triggered=container_triggered,
                     **telemetry,
                 ) from exc
         raise error

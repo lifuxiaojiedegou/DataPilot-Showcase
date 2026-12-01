@@ -2,11 +2,14 @@
 
 from typing import Protocol
 
+from agent_app.budget import ModelCallMetadata, ModelStage
 from agent_app.schemas import Candidate, CodegenIn, HealIn, PlanDecision, PlanIn
 
 
 class PlannerProvider(Protocol):
-    """A planner may expose the optional accounting hooks in agent_app.budget."""
+    """Planning and the pricing metadata required before dispatch."""
+
+    def model_metadata(self, stage: ModelStage) -> ModelCallMetadata: ...
 
     def propose_plan(
         self, plan_in: PlanIn, *, retry_feedback: str | None = None, retry_index: int = 0,
@@ -14,7 +17,9 @@ class PlannerProvider(Protocol):
 
 
 class CodegenProvider(Protocol):
-    """A code generator may expose the same optional accounting hooks as a planner."""
+    """Code generation and repair share the same pricing metadata."""
+
+    def model_metadata(self, stage: ModelStage) -> ModelCallMetadata: ...
 
     def generate_code(self, codegen_in: CodegenIn) -> Candidate: ...
 

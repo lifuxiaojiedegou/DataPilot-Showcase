@@ -2,6 +2,7 @@
 
 from unicodedata import normalize
 
+from agent_app.budget import offline_model_metadata
 from agent_app.dsl.validator import PlanValidationError
 from agent_app.schemas import (
     AggregateItem, Alignment, BoundaryPair, BoundaryRule, Calendar, ChartSpec, Cleaning,
@@ -586,6 +587,7 @@ def _l4_plan(task_id: str, dataset_id: str) -> PlanDecision:
 
 class L1FixturePlanner:
     _task_by_question = _TASK_BY_QUESTION
+    model_metadata = staticmethod(offline_model_metadata)
 
     def __init__(
         self,

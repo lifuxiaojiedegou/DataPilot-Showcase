@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from agent_app.budget import offline_model_metadata
 from agent_app.dsl.validator import PlanValidationError, validate_plan
 from agent_app.eval_adapter import build_attempt_from_bundle, extract_extra_claims
 from agent_app.graph.m1_graph import run_m1_graph
@@ -631,6 +632,93 @@ def test_period_shift_blocks_unpublished_equity(m3_run, project_before_shift):
     assert [item["reason_code"] for item in diagnostics["unavailable_cells"]] == ["unpublished_prior_period"]
 
 
+@pytest.mark.parametrize(("last_prior_filing", "last_prior_currency", "expected", "reason"), [
+    ("2025-07-10T10:00:00", "USD", None, "unpublished_prior_period"),
+    ("", "USD", None, "unpublished_prior_period"),
+    ("2025-07-10T08:00:00", "CNY", None, "currency_mismatch"),
+    ("2025-07-10T08:00:00", "", None, "currency_mismatch"),
+    ("2025-07-10T08:00:00", "USD", 30, None),
+])
+def test_aggregated_filings_enforce_disclosure_and_currency_on_period_shift(
+    m3_run, last_prior_filing, last_prior_currency, expected, reason,
+):
+    steps = [
+        _step("grouped", "aggregate", "data", group_by=["c01", "c02"], aggregations=[{
+            "output": "revenue", "reducer": "sum", "column": "c04", "filters": [],
+            "count_mode": None, "quantile": None,
+        }]),
+        _shift("grouped", columns=["revenue"]),
+        _filter("shifted", "2025-06-30"),
+    ]
+    plan = _plan(steps, [
+        _field("company_id", "string", source="c01"), _field("previous", "integer", nullable=True),
+    ], keys=["company_id"])
+    data = (
+        "company_id,period_end,published_at,revenue,currency\n"
+        "A,2025-03-31,2025-07-10T11:00:00+02:00,10,USD\n"
+        f"A,2025-03-31,{last_prior_filing},20,{last_prior_currency}\n"
+        "A,2025-06-30,2025-07-10T09:30:00+00:00,40,USD\n"
+    )
+
+    bundle = m3_run(plan, data)
+
+    assert bundle.table_data["rows"] == [{"company_id": "A", "previous": expected}]
+    diagnostics = next((
+        entry["unavailable_cells"] for entry in bundle.replay_manifest["step_audit"]
+        if entry["op"] == "metric_diagnostics"
+    ), [])
+    assert [item["reason_code"] for item in diagnostics] == ([reason] if reason else [])
+
+
+def test_alignment_preserves_right_filing_disclosure_for_period_shift(m3_run):
+    steps = [
+        _align("data", "extra", ["c01", "c02", "c04"], mode="asof_backward",
+               time="c02", right_time="c03", keys=["c01"]),
+        _shift("aligned", period="right__c02", groups=["right__c01"], columns=["right__c04"]),
+        _filter("shifted", "2025-06-30", column="right__c02"),
+    ]
+    plan = _plan(steps, [
+        _field("company_id", "string", source="right__c01"), _field("previous", "integer", nullable=True),
+    ], keys=["company_id"])
+    data = "ticker,as_of\nA,2025-07-25\nA,2025-07-15\n"
+    filings = (
+        "company_id,period_end,published_at,revenue\n"
+        "A,2025-03-31,2025-07-20,10\n"
+        "A,2025-06-30,2025-07-10,20\n"
+    )
+
+    bundle = m3_run(plan, data, extra_data=filings)
+
+    assert bundle.table_data["rows"] == [{"company_id": "A", "previous": None}]
+    diagnostics = next(entry for entry in bundle.replay_manifest["step_audit"] if entry["op"] == "metric_diagnostics")
+    assert [item["reason_code"] for item in diagnostics["unavailable_cells"]] == ["unpublished_prior_period"]
+
+
+@pytest.mark.parametrize("column", ["c03", "c04"])
+def test_fillna_rejects_disclosure_or_period_dates_by_frozen_origin(m3_run, column):
+    plan = _plan([
+        _single_row("data", source_date=column),
+        _step("filled", "fillna", "single", fill=[{"column_id": "source_date", "value": "2025-01-01"}]),
+    ], [_field("source_date", "string")], keys=["source_date"])
+
+    with pytest.raises(PlanValidationError, match="Cannot fill missing disclosure or period dates") as error:
+        m3_run(plan, FILINGS, validate_only=True)
+
+    assert error.value.code == "POLICY_DENIED"
+
+
+def test_fillna_clears_trusted_company_origin_before_period_shift(m3_run):
+    plan = _plan([
+        _step("filled", "fillna", "data", fill=[{"column_id": "c01", "value": "A"}]),
+        _shift("filled", columns=["c06"]),
+    ], [_field("quarter", "string", source="c02"), _field("previous", "integer", nullable=True)], keys=["quarter"])
+
+    with pytest.raises(PlanValidationError, match="period_shift requires company_id grouping") as error:
+        m3_run(plan, FILINGS, validate_only=True)
+
+    assert error.value.code == "POLICY_DENIED"
+
+
 @pytest.mark.parametrize("drop_company", [False, True])
 def test_period_shift_requires_company_grouping(m3_run, drop_company):
     steps = [_step("projected", "select", "data", columns=["c02", "c03"])] if drop_company else []
@@ -691,7 +779,7 @@ def test_sharpe_explicit_zero_requires_authorization(local_runner, tmp_path, app
     profile = ProfileOut.model_validate(profile_csv_path(record.stored_path, dataset_id="prices", profile_id="profile"))
     step = _metric("prices", _call("sharpe", ["c02"], risk_free=_risk_free(), **ANNUAL), **_calendar("prices"))
     plan = _plan([step], [_ratio("sharpe")])
-    planner = Mock()
+    planner = Mock(model_metadata=offline_model_metadata)
     planner.propose_plan.return_value = plan
     authorization = {"allow_explicit_zero_risk_free": True} if approved else {}
 

@@ -153,15 +153,19 @@ def run_dsl_plan(
             inputs=inputs,
             session_id=session_id,
             timeout=min(config.TIMEOUT_EXEC_SEC, remaining_sec),
+            deadline_monotonic=deadline,
             finalize_on_success=False,
             run_id=ctx.run_id,
         )
     except SandboxInfraError as exc:
-        raise DslRunnerError(exc.code, "DSL sandbox is unavailable", container_triggered=True) from exc
+        raise DslRunnerError(
+            exc.code, "DSL sandbox is unavailable", container_triggered=exc.container_triggered,
+        ) from exc
     except sqlite3.Error as exc:
-        raise DslRunnerError("INFRA_ERROR", "Could not record DSL sandbox execution", container_triggered=True) from exc
+        raise DslRunnerError("INFRA_ERROR", "Could not record DSL sandbox execution") from exc
 
     if result.error_code is not None or result.exit_code != 0:
+        container_triggered = result.container_triggered or result.container_id is not None
         code = result.error_code or "INFRA_ERROR"
         hint = "DSL container failed"
         if result.error_code == "EXEC_ERROR":
@@ -176,10 +180,10 @@ def run_dsl_plan(
                     store.update_run_outcome(result.run_id, "FAILED", code, hint)
                 except (sqlite3.Error, ValueError) as exc:
                     raise DslRunnerError(
-                        "INFRA_ERROR", "Could not record DSL execution failure", container_triggered=True,
+                        "INFRA_ERROR", "Could not record DSL execution failure", container_triggered=container_triggered,
                         **result.telemetry(),
                     ) from exc
-        raise DslRunnerError(code, hint, container_triggered=True, **result.telemetry())
+        raise DslRunnerError(code, hint, container_triggered=container_triggered, **result.telemetry())
 
     return DslRunOutcome(
         result.run_id, result.image_digest, result.outputs, (monotonic() - started) * 1000,

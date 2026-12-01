@@ -92,6 +92,7 @@ class _Table:
     rows: list[_Row]
     removed_rows: tuple[_Row, ...] = ()
     has_published_at: bool = False
+    has_period_end: bool = False
     has_company_id: bool = False
     has_currency: bool = False
 
@@ -137,6 +138,7 @@ def _load_dataset(
     kinds = {item["id"]: item["kind"] for item in profile["columns"]}
     label_columns = {item["label"].strip().lower(): item["id"] for item in profile["columns"]}
     published_column = label_columns.get("published_at")
+    period_end_column = label_columns.get("period_end")
     company_column = label_columns.get("company_id")
     currency_column = label_columns.get("currency")
     if list(kinds) != [f"c{index:02d}" for index in range(1, len(kinds) + 1)]:
@@ -186,7 +188,7 @@ def _load_dataset(
     if len(rows) != profile["row_count"]:
         raise DslExecutionError(f"{source_name} row count does not match the frozen profile")
     return _Table(
-        kinds, rows, has_published_at=published_column is not None,
+        kinds, rows, has_published_at=published_column is not None, has_period_end=period_end_column is not None,
         has_company_id=company_column is not None, has_currency=currency_column is not None,
     ), cells_consumed
 
@@ -207,13 +209,9 @@ def _predicates(filters: list[dict], kinds: dict[str, str]) -> list[tuple]:
         column, op, value = item["column_id"], item["operator"], item["value"]
         kind = kinds[column]
         if op == "in":
-            value = tuple(_operand(choice, kind) for choice in value)
-            if kind == "timestamp":
-                value = tuple(timestamp_sort_key(choice) for choice in value)
+            value = tuple(_normalize_cell_key(_operand(choice, kind)) for choice in value)
         elif value is not None:
-            value = _operand(value, kind)
-            if kind == "timestamp":
-                value = timestamp_sort_key(value)
+            value = _normalize_cell_key(_operand(value, kind))
         predicates.append((column, op, value))
     return predicates
 
@@ -226,9 +224,7 @@ def _matches(row: _Row, predicates: list[tuple]) -> bool:
         elif op == "is_not_null":
             matched = value is not None
         else:
-            if isinstance(value, datetime):
-                value = timestamp_sort_key(value)
-            matched = value is not None and _COMPARISONS[op](value, operand)
+            matched = value is not None and _COMPARISONS[op](_normalize_cell_key(value), operand)
         if not matched:
             return False
     return True
@@ -304,13 +300,13 @@ def _reduce(rows: list[_Row], item: dict, predicates: list[tuple], *, column_kin
     if reducer == "count":
         return sample_size, sample_size
     if reducer == "count_distinct":
-        return len(set(values)), sample_size
+        return len({_normalize_cell_key(value) for value in values}), sample_size
     if not values:
         return None, 0
     if reducer == "min":
-        return min(values), sample_size
+        return min(values, key=_normalize_cell_key), sample_size
     if reducer == "max":
-        return max(values), sample_size
+        return max(values, key=_normalize_cell_key), sample_size
     if reducer == "sum" and column_kind == "integer":
         return sum(int(value) for value in values), sample_size
     return _decimal_reduce(values, reducer, item["quantile"]), sample_size
@@ -321,7 +317,7 @@ def _aggregate(table: _Table, options: dict, *, group_limit: int) -> _Table:
     group_limit = min(group_limit, MAX_CELLS // (len(group_by) + len(options["aggregations"])))
     groups = {} if group_by else {(): []}
     for row in table.rows:
-        key = tuple(row.cells[column] for column in group_by)
+        key = _group_key(row, group_by)
         groups.setdefault(key, []).append(row)
         if len(groups) > group_limit:
             raise DslLimitError(f"Aggregate exceeds {group_limit} groups")
@@ -337,20 +333,24 @@ def _aggregate(table: _Table, options: dict, *, group_limit: int) -> _Table:
             kind = "decimal"
         kinds[item["output"]] = kind
     result = []
-    for key, rows in groups.items():
-        cells = dict(zip(group_by, key))
+    for rows in groups.values():
+        cells = {column: rows[0].cells[column] for column in group_by}
         sizes = dict.fromkeys(group_by, len(rows))
         for item, predicates in items:
             output = item["output"]
             column_kind = table.kinds[item["column"]] if item["column"] is not None else None
             cells[output], sizes[output] = _reduce(rows, item, predicates, column_kind=column_kind)
-        result.append(_Row(cells, sizes))
-    return _Table(kinds, result)
+        result.append(_Row(cells, sizes, **_group_metadata(table, rows)))
+    return replace(table, kinds=kinds, rows=result, removed_rows=())
 
 
 def timestamp_sort_key(value: datetime) -> datetime:
     """Normalize timestamps to UTC, interpreting timestamps without offsets as UTC."""
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def _normalize_cell_key(value: Cell) -> Cell:
+    return timestamp_sort_key(value) if isinstance(value, datetime) else value
 
 
 def _sort_rows(
@@ -376,7 +376,7 @@ def _deduplicate(table: _Table, options: dict) -> _Table:
     keys, order_by = options["keys"], options["order_by"]
     groups = {}
     for index, row in enumerate(table.rows):
-        key = tuple(row.cells[column] for column in keys)
+        key = _group_key(row, keys)
         groups.setdefault(key, []).append((index, row))
     keep_index = 0 if options["keep"] == "first" else -1
 
@@ -441,7 +441,31 @@ def _period_index(value: Cell, unit: str) -> int:
 
 
 def _group_key(row: _Row, columns: list[str]) -> tuple[Cell, ...]:
-    return tuple(row.cells[column] for column in columns)
+    return tuple(_normalize_cell_key(row.cells[column]) for column in columns)
+
+
+def _disclosure_key(value: date | datetime) -> datetime:
+    return timestamp_sort_key(value if isinstance(value, datetime) else datetime.combine(value, time.min))
+
+
+def _latest_disclosure(values: list[date | datetime | None]) -> date | datetime | None:
+    if not values or None in values:
+        return None
+    return max(values, key=_disclosure_key)
+
+
+def _common_cell(values: list[Cell]) -> Cell:
+    if values and values[0] is not None and all(value == values[0] for value in values):
+        return values[0]
+    return None
+
+
+def _group_metadata(table: _Table, rows: list[_Row]) -> dict:
+    return {
+        "published_at": _latest_disclosure([row.published_at for row in rows]) if table.has_published_at else None,
+        "entity_id": _common_cell([row.entity_id for row in rows]) if table.has_company_id else None,
+        "currency": _common_cell([row.currency for row in rows]) if table.has_currency else None,
+    }
 
 
 def _append_aliases(
@@ -462,11 +486,7 @@ def _append_aliases(
 def _published_by(prior: date | datetime | None, current: date | datetime | None) -> bool:
     if prior is None or current is None:
         return False
-    if type(prior) is date and type(current) is date:
-        return prior <= current
-    prior_time = prior if isinstance(prior, datetime) else datetime.combine(prior, time.min)
-    current_time = current if isinstance(current, datetime) else datetime.combine(current, time.min)
-    return timestamp_sort_key(prior_time) <= timestamp_sort_key(current_time)
+    return _disclosure_key(prior) <= _disclosure_key(current)
 
 
 def _period_shift(table: _Table, options: dict) -> _Table:
@@ -518,23 +538,22 @@ def _calendar_dates(calendar: dict, tables: dict[str, _Table]) -> list[date]:
 def _calendar_diff(table: _Table, options: dict, tables: dict[str, _Table]) -> _Table:
     calendar_dates = _calendar_dates(options["calendar"], tables)
     group_by, date_column = options["group_by"], options["date_column"]
-    present_by_group = {}
+    grouped_rows = {}
     for row in table.rows:
-        key = tuple(row.cells[column] for column in group_by)
-        present = present_by_group.setdefault(key, set())
-        if row.cells[date_column] is not None:
-            present.add(row.cells[date_column])
+        grouped_rows.setdefault(_group_key(row, group_by), []).append(row)
     kinds = {column: table.kinds[column] for column in group_by} | {date_column: "date"}
     row_limit = min(MAX_ROWS, MAX_CELLS // len(kinds))
     rows = []
-    for key, present in present_by_group.items():
-        group_cells = dict(zip(group_by, key))
+    for source_rows in grouped_rows.values():
+        present = {row.cells[date_column] for row in source_rows}
+        group_cells = {column: source_rows[0].cells[column] for column in group_by}
+        metadata = _group_metadata(table, source_rows)
         for day in calendar_dates:
             if day not in present:
                 if len(rows) >= row_limit:
                     raise DslLimitError("Calendar difference exceeds the execution row or cell limit")
-                rows.append(_Row({**group_cells, date_column: day}))
-    return _Table(kinds, rows)
+                rows.append(_Row({**group_cells, date_column: day}, **metadata))
+    return replace(table, kinds=kinds, rows=rows, removed_rows=())
 
 
 def _serialize_audit_value(value: Cell) -> int | str | bool | None:
@@ -559,7 +578,7 @@ def _clean(
         value = row.cells[value_column]
         if position is None or value is None:
             continue
-        key = tuple(row.cells[column] for column in group_by)
+        key = _group_key(row, group_by)
         group = observations.setdefault(key, {})
         if position in group:
             raise DslExecutionError("Duplicate observations for the same group and date in spike cleaning")
@@ -576,7 +595,7 @@ def _clean(
         value = row.cells[value_column]
         is_spike = False
         if position is not None and value is not None:
-            key = tuple(row.cells[column] for column in group_by)
+            key = _group_key(row, group_by)
             group = observations[key]
             previous, following = group.get(position - 1), group.get(position + 1)
             observed = Decimal(value)
@@ -604,12 +623,26 @@ def _clean(
 
 
 def _join_key(row: _Row, keys: list[str], time: str) -> tuple[tuple[Cell, ...], date] | None:
-    values = tuple(row.cells[column] for column in keys)
+    values = _group_key(row, keys)
     when = row.cells[time]
     if when is None or None in values:
         return None
     # Python hashes and compares int and Decimal by exact numeric value.
     return values, timestamp_sort_key(when) if isinstance(when, datetime) else when
+
+
+def _aligned_metadata(left: _Table, right: _Table, left_row: _Row, right_row: _Row | None) -> dict:
+    def values(name: str, left_has_column: bool, right_has_column: bool) -> list[Cell]:
+        cells = [getattr(left_row, name)] if left_has_column else []
+        if right_has_column:
+            cells.append(getattr(right_row, name) if right_row is not None else None)
+        return cells
+
+    return {
+        "published_at": _latest_disclosure(values("published_at", left.has_published_at, right.has_published_at)),
+        "entity_id": _common_cell(values("entity_id", left.has_company_id, right.has_company_id)),
+        "currency": _common_cell(values("currency", left.has_currency, right.has_currency)),
+    }
 
 
 def _align(left: _Table, right: _Table, columns: list[str], options: dict) -> tuple[_Table, int]:
@@ -619,8 +652,13 @@ def _align(left: _Table, right: _Table, columns: list[str], options: dict) -> tu
     row_limit = min(MAX_ROWS, MAX_CELLS // len(kinds))
     right_keys, right_time = options["right_keys"], options["right_time"]
     asof = options["mode"] == "asof_backward"
+    enforce_disclosure = (
+        right.has_published_at and right.has_period_end and options.get("period_end_override_id") is None
+    )
     exact_index, grouped_index = {}, {}
     for row in right.rows:
+        if enforce_disclosure and not _published_by(row.published_at, row.cells[right_time]):
+            continue
         match_key = _join_key(row, right_keys, right_time)
         if match_key is None:
             continue
@@ -643,6 +681,7 @@ def _align(left: _Table, right: _Table, columns: list[str], options: dict) -> tu
     aliases = {target: source for source, target in right_columns.items()}
     rows = []
     matched_rows = 0
+    has_right_metadata = right.has_published_at or right.has_company_id or right.has_currency
     for left_row in left.rows:
         match_key = _join_key(left_row, left_keys, left_time)
         right_row = None
@@ -667,8 +706,17 @@ def _align(left: _Table, right: _Table, columns: list[str], options: dict) -> tu
             continue
         if len(rows) >= row_limit:
             raise DslLimitError("Alignment exceeds the execution row or cell limit")
-        rows.append(_append_aliases(left_row, right_row, aliases))
-    return replace(left, kinds=kinds, rows=rows, removed_rows=()), matched_rows
+        row = _append_aliases(left_row, right_row, aliases)
+        if has_right_metadata:
+            row = replace(row, **_aligned_metadata(left, right, left_row, right_row))
+        rows.append(row)
+    return replace(
+        left, kinds=kinds, rows=rows, removed_rows=(),
+        has_published_at=left.has_published_at or right.has_published_at,
+        has_period_end=left.has_period_end or right.has_period_end,
+        has_company_id=left.has_company_id or right.has_company_id,
+        has_currency=left.has_currency or right.has_currency,
+    ), matched_rows
 
 
 def _match_coverage(matched_rows: int, total_left_rows: int) -> str:
@@ -759,7 +807,8 @@ def _series_metrics(table, calls, kinds, group_by, date_column, dates, positions
             removed_groups.setdefault(_group_key(row, group_by), []).append(row)
     output = []
     for key, rows in groups.items():
-        cells, sizes, reasons = dict(zip(group_by, key)), {}, {}
+        cells = {column: rows[0].cells[column] for column in group_by}
+        sizes, reasons = {}, {}
         observations = _dated_rows(rows, date_column, positions) if date_column else {}
         removed = removed_groups.get(key, ())
         removed_dates = {row.cells[date_column] for row in removed}
@@ -782,8 +831,8 @@ def _series_metrics(table, calls, kinds, group_by, date_column, dates, positions
                     ),
                 )
             _write_metric_cells(cells, sizes, reasons, call, result, result.samples)
-        output.append(_Row(cells, sizes, reason_codes=reasons or None))
-    return _Table(kinds, output)
+        output.append(_Row(cells, sizes, reason_codes=reasons or None, **_group_metadata(table, rows)))
+    return replace(table, kinds=kinds, rows=output, removed_rows=())
 
 
 def _metrics(table: _Table, columns: list[str], options: dict, tables: dict[str, _Table], *, group_limit: int) -> _Table:
@@ -935,7 +984,7 @@ def _metric(row: _Row, field: dict, source: str, *, default_reason: str = "no_va
     }
 
 
-def _render_bar(plot_data: dict, path: Path) -> None:
+def render_bar_chart(plot_data: dict, path: Path) -> None:
     with warnings.catch_warnings(record=True) as plot_warnings:
         warnings.simplefilter("always")
         import matplotlib
@@ -1059,7 +1108,7 @@ def _write_outputs(
             raise DslExecutionError("Bar chart requires non-null coordinates")
         plot_data = {"type": "bar", "x": x, "y": y, "series_column": None, "unit": y_field["unit"], "points": points}
         plot_path, image_path = out_dir / "plot-data.json", out_dir / "chart.png"
-        _render_bar(plot_data, image_path)
+        render_bar_chart(plot_data, image_path)
         _write_json(plot_path, plot_data)
         output.update(type="bar", x=x, y=y, point_count=total)
         tables.append(_artifact(plot_path, "plot_data", source))

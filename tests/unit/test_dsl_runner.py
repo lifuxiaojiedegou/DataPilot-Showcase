@@ -15,7 +15,7 @@ from agent_app.runtime_core import dsl_engine, profile as core_profile
 from agent_app.runtime_core.profile import profile_csv_path
 from agent_app.sandbox import dsl_runner
 from agent_app.sandbox.dsl_runner import DslRunnerError, _verify_snapshot_profile, run_dsl_plan
-from agent_app.sandbox.executor import RunResult, SandboxExecutor
+from agent_app.sandbox.executor import RunResult, SandboxExecutor, _python_import_ms
 from agent_app.schemas import Context, PlanOut, ProfileOut
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import ingest_csv
@@ -84,6 +84,19 @@ def test_dsl_runner_sends_original_authorized_snapshot_once(frozen_run):
     assert call.kwargs["timeout"] == config.TIMEOUT_EXEC_SEC
     assert call.kwargs["finalize_on_success"] is False
     assert sha256(call.kwargs["inputs"]["tiny.csv"]).hexdigest() == record.sha256
+
+
+def test_dsl_runner_closed_admission_does_not_trigger_container(frozen_run, tmp_path):
+    store, _, _, args = frozen_run
+    client = Mock()
+    executor = SandboxExecutor(client, store, tmp_path / "staging")
+
+    with pytest.raises(DslRunnerError, match="DSL sandbox is unavailable") as error:
+        run_dsl_plan(executor, store, IMAGE_ID, **args)
+
+    assert error.value.code == "INFRA_ERROR"
+    assert not error.value.container_triggered
+    client.containers.create.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", ["wrong_session", "tampered"])
@@ -221,10 +234,17 @@ def test_dsl_runner_records_corrupt_gb18030_as_input_invalid(frozen_run, tmp_pat
         finally:
             csv.field_size_limit(previous_limit)
         assert status.value.code == 4
-        assert capsys.readouterr().err == "DSL_ERROR:INPUT_INVALID:CSV is not valid GB18030\n"
+        stderr = capsys.readouterr().err.encode()
+        message, metric = stderr.splitlines()
+        assert message == b"DSL_ERROR:INPUT_INVALID:CSV is not valid GB18030"
+        import_ms = _python_import_ms(metric)
+        assert import_ms is not None and import_ms >= 0
         store.create_run(run_id, session_id="alice")
         store.finish_run(run_id, "FAILED", "EXEC_ERROR")
-        return RunResult(run_id, IMAGE_ID, exit_code=status.value.code, error_code="EXEC_ERROR")
+        return RunResult(
+            run_id, IMAGE_ID, exit_code=status.value.code, error_code="EXEC_ERROR",
+            stderr=stderr, container_triggered=True, python_import_ms=import_ms,
+        )
 
     executor = Mock(spec=SandboxExecutor)
     executor.run_container.side_effect = run_entrypoint
@@ -234,5 +254,6 @@ def test_dsl_runner_records_corrupt_gb18030_as_input_invalid(frozen_run, tmp_pat
 
     assert error.value.code == "INPUT_INVALID"
     assert error.value.container_triggered
+    assert error.value.python_import_ms is not None
     run = store.get_run(ctx.run_id)
     assert (run["status"], run["error_code"], run["error_hint"]) == ("FAILED", "INPUT_INVALID", hint)

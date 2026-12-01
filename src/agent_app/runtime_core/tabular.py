@@ -43,7 +43,11 @@ _FORMAT_LITERALS = re.compile(r'"[^"]*"|\\.|\[[^\]]*\]|[_*].')
 _DATE_FORMATS = {14, 15, 16, 17, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 50, 51, 52, 53, 54, 55, 56, 57, 58}
 _DATETIME_FORMATS = {18, 19, 20, 21, 22, 45, 46, 47}
 _UTF8_TWO_BYTE = re.compile(r"[\u0080-\u07ff]")
+_UTF8_UNCOMMON_THREE_BYTE = re.compile(
+    r"[\u0800-\u1fff\u2070-\u2fff\u4dc0-\u4dff\ua000-\uabff\ud7b0-\uf8ff\ufb00-\uffff]"
+)
 _GB18030_CJK_OR_FULLWIDTH = re.compile(r"[\u3000-\u9fff\uff00-\uffef]")
+_NON_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ue000-\uf8ff\U000f0000-\U0010fffd]")
 
 
 class TabularInputError(ValueError):
@@ -68,15 +72,16 @@ def _detect_csv_encoding(path: Path) -> str:
         has_bom = stream.read(len(codecs.BOM_UTF8)) == codecs.BOM_UTF8
         stream.seek(0)
         utf8 = "utf-8-sig" if has_bom else "utf-8"
-        patterns = {utf8: _UTF8_TWO_BYTE, "gb18030": _GB18030_CJK_OR_FULLWIDTH}
-        decoders = {encoding: codecs.getincrementaldecoder(encoding)() for encoding in patterns}
-        matched = set()
+        encodings = (utf8,) if has_bom else (utf8, "gb18030", "gb2312")
+        decoders = {encoding: codecs.getincrementaldecoder(encoding)() for encoding in encodings}
         has_non_ascii = False
+        utf8_two_byte = utf8_uncommon = False
+        gb_cjk = gb_non_text = gb_common = False
         chunks = iter(lambda: stream.read(_CHUNK_SIZE), b"")
         for chunk in chain(chunks, (b"",)):
             if chunk and not chunk.isascii():
                 has_non_ascii = True
-            for encoding, pattern in patterns.items():
+            for encoding in encodings:
                 decoder = decoders.get(encoding)
                 if decoder is None:
                     continue
@@ -85,16 +90,27 @@ def _detect_csv_encoding(path: Path) -> str:
                 except UnicodeDecodeError:
                     del decoders[encoding]
                     continue
-                if encoding not in matched and pattern.search(decoded):
-                    matched.add(encoding)
+                if not has_bom and encoding == utf8:
+                    utf8_two_byte = utf8_two_byte or bool(_UTF8_TWO_BYTE.search(decoded))
+                    utf8_uncommon = utf8_uncommon or bool(_UTF8_UNCOMMON_THREE_BYTE.search(decoded))
+                elif encoding == "gb18030" and utf8 in decoders:
+                    gb_cjk = gb_cjk or bool(_GB18030_CJK_OR_FULLWIDTH.search(decoded))
+                    gb_non_text = gb_non_text or bool(_NON_TEXT.search(decoded))
+                    if not gb_non_text and not gb_common:
+                        gb_common = not decoded.encode("gb2312", errors="ignore").isascii()
             if not decoders:
                 raise TabularInputError("CSV encoding is invalid or corrupted")
 
-    if not has_non_ascii or (has_bom and utf8 in decoders):
+    if has_bom or not has_non_ascii:
         return "utf-8-sig"
     if utf8 not in decoders:
         return "gb18030"
-    if "gb18030" in decoders and matched == patterns.keys():
+    # Prefer ordinary UTF-8 Chinese over a GBK extension interpretation of the same bytes.
+    # Use csv_gb18030_v1 explicitly for GBK text that shares those bytes (e.g. 鍖椾含 / 北京).
+    if "gb18030" in decoders and (
+        (gb_cjk and (utf8_two_byte or "gb2312" in decoders))
+        or (utf8_uncommon and not gb_non_text and gb_common)
+    ):
         raise TabularInputError(
             "CSV encoding is ambiguous between UTF-8 and GB18030; "
             "specify csv_utf8_v1 or csv_gb18030_v1 explicitly"

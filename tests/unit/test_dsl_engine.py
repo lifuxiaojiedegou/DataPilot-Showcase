@@ -57,7 +57,7 @@ def test_l1_engine_matches_csv_expectations(task_id, tmp_path, monkeypatch, publ
         image_path.write_bytes(b"rendered in the live Docker integration test")
 
     # Matplotlib and the CJK font are installed in the sandbox image.
-    monkeypatch.setattr(dsl_engine, "_render_bar", capture_render)
+    monkeypatch.setattr(dsl_engine, "render_bar_chart", capture_render)
     expected = l1_csv_expectations[task_id]
     task = public_benchmark_tasks[task_id]
     csv_path = BENCHMARK / "data" / task["datasets"][0]
@@ -273,7 +273,7 @@ def test_chart_output_order_uses_timestamp_offsets_without_sort_step(tmp_path, m
     csv_path = tmp_path / "sample.csv"
     csv_path.write_bytes(b"time,value\n2026-01-01T08:30:00+08:00,2\n2026-01-01T00:00:00,1\n")
     context, profile = _plan_context(csv_path)
-    monkeypatch.setattr(dsl_engine, "_render_bar", lambda plot, path: path.write_bytes(b"chart"))
+    monkeypatch.setattr(dsl_engine, "render_bar_chart", lambda plot, path: path.write_bytes(b"chart"))
     plan = _plan(
         [_step("s1", "select", "sample", columns=["c01", "c02"])],
         [_result_field("time", "c01", "string"), _result_field("value", "c02", "integer")],
@@ -298,3 +298,55 @@ def test_tiny_nonzero_mean_preserves_its_value_and_plain_format(tmp_path):
     result, manifest = _execute(plan, context, profile, tmp_path, tmp_path)
 
     assert result["fields"]["mean"]["value"] == manifest.metrics[0].canonical_value == "0.000000000001"
+
+
+def test_timestamp_reductions_compare_utc_instants(tmp_path):
+    csv_path = tmp_path / "sample.csv"
+    csv_path.write_bytes(
+        b"time\n2026-01-01T00:00:00\n2026-01-01T00:00:00+00:00\n2025-12-31T20:00:00-05:00\n"
+    )
+    context, profile = _plan_context(csv_path)
+    plan = _plan(
+        [_step("s1", "aggregate", "sample", group_by=[], aggregations=[
+            _aggregation("distinct", "count_distinct", "c01"),
+            _aggregation("oldest", "min", "c01"),
+            _aggregation("latest", "max", "c01"),
+        ])],
+        [_result_field("distinct", "distinct", "integer"), _result_field("oldest", "oldest", "string"),
+         _result_field("latest", "latest", "string")],
+    )
+
+    result, _ = _execute(plan, context, profile, tmp_path, tmp_path)
+
+    assert {name: field["value"] for name, field in result["fields"].items()} == {
+        "distinct": 2, "oldest": "2026-01-01T00:00:00", "latest": "2025-12-31T20:00:00-05:00",
+    }
+
+
+@pytest.mark.parametrize("operator", ["aggregate", "deduplicate"])
+def test_timestamp_group_keys_and_filter_use_utc_instants(tmp_path, operator):
+    csv_path = tmp_path / "sample.csv"
+    csv_path.write_bytes(
+        b"time,value\n2026-01-01T00:00:00,1\n2026-01-01T08:00:00+08:00,2\n2026-01-01T00:01:00+00:00,3\n"
+    )
+    context, profile = _plan_context(csv_path)
+    steps = [_step("selected", "filter", "sample", filters=[
+        {"column_id": "c01", "operator": "in", "value": ["2026-01-01T00:00:00+00:00"]},
+    ])]
+    if operator == "aggregate":
+        steps.append(_step("s2", operator, "selected", group_by=["c01"],
+                           aggregations=[_aggregation("total", "sum", "c02")]))
+        source, expected = "total", 3
+    else:
+        steps.append(_step("s2", operator, "selected", deduplicate={
+            "keys": ["c01"], "order_by": [{"column_id": "c02", "direction": "desc"}], "keep": "first",
+        }))
+        source, expected = "c02", 2
+    plan = _plan(
+        steps, [_result_field("time", "c01", "string"), _result_field("value", source, "integer")],
+        kind="table", key_columns=["time"],
+    )
+
+    _execute(plan, context, profile, tmp_path, tmp_path)
+
+    assert [row["value"] for row in _read_json(tmp_path / "table.json")["rows"]] == [expected]

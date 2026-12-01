@@ -1,9 +1,10 @@
 """Content-addressed dataset snapshots and session-scoped access."""
 
 import os
+import sqlite3
 import stat
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BufferedReader
@@ -203,6 +204,7 @@ def _ingest_snapshot(
 
             inputs_root.mkdir(parents=True, exist_ok=True)
             _check_inputs_root(inputs_root)
+            inputs_root = inputs_root.resolve(strict=True)
             temp = stack.enter_context(NamedTemporaryFile(dir=inputs_root, delete=False))
             temp_path = Path(temp.name)
             while chunk:
@@ -214,9 +216,12 @@ def _ingest_snapshot(
                 chunk = source.read(_CHUNK_SIZE)
 
         checksum = digest.hexdigest()
+        if dataset_id is None:
+            identity_hash = checksum if sheet is None else sha256(f"{checksum}\x00{sheet}".encode("utf-8")).hexdigest()
+            dataset_id = f"ds_{identity_hash[:12]}"
         try:
             dataset = Dataset(
-                id=f"ds_{checksum[:12]}" if dataset_id is None else dataset_id,
+                id=dataset_id,
                 sha256=checksum,
                 sheet=sheet,
                 parser_profile_id=parser_profile_id,
@@ -225,25 +230,30 @@ def _ingest_snapshot(
             raise IntakeError("INPUT_INVALID", "Invalid dataset ID or parser profile ID") from exc
 
         stored_path = inputs_root / f"{checksum}{extension}"
-        # A hard link publishes the completed file atomically without replacing another snapshot.
-        try:
-            os.link(temp_path, stored_path)
-            created_snapshot = True
-        except FileExistsError:
-            _read_snapshot(stored_path, checksum, byte_size)
-    except OSError as exc:
-        raise IntakeError("INFRA_ERROR", "Could not store the input snapshot") from exc
-    else:
+
+        def prepare_snapshot() -> None:
+            nonlocal created_snapshot
+            # Keep the write lock through registration so a rollback cannot remove this snapshot.
+            try:
+                os.link(temp_path, stored_path)
+                created_snapshot = True
+            except FileExistsError:
+                _read_snapshot(stored_path, checksum, byte_size)
+
         try:
             version = store.register_dataset(
                 session_id, dataset.id, checksum, stored_path, byte_size, source_path.name,
                 parser_profile_id=parser_profile_id, sheet=sheet, media_type=media_type,
+                prepare_snapshot=prepare_snapshot,
             )
         except BaseException:
             if created_snapshot:
-                stored_path.unlink(missing_ok=True)
+                with suppress(OSError, sqlite3.Error):
+                    store.cleanup_unreferenced_snapshot(stored_path, sha256=checksum)
             raise
         return DatasetRecord(dataset, version, stored_path, byte_size)
+    except OSError as exc:
+        raise IntakeError("INFRA_ERROR", "Could not store the input snapshot") from exc
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)

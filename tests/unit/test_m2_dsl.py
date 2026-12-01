@@ -401,10 +401,10 @@ def _align(*inputs, mode="asof_backward", right_time="c02", override=None,
     [
         (False, "c03", None, False, "must use published_at"),
         (True, "c03", None, False, "must use published_at"),
-        (True, "c03", "approved", False, "must use published_at"),
-        (False, "c04", "approved", False, "is not authorized"),
+        (True, "c03", "approved", False, "is not authorized"),
+        (False, "c04", "approved", False, "only permitted for period_end asof_backward"),
         (True, "c03", "approved", True, None),
-        (False, "c04", "approved", True, None),
+        (False, "c04", "approved", True, "only permitted for period_end asof_backward"),
     ],
 )
 def test_financial_asof_override_is_explicit_and_audited(
@@ -436,8 +436,7 @@ def test_financial_asof_override_is_explicit_and_audited(
     bundle, answer = m2_run(plan, left, right, **kwargs)
     assert bundle.manifest.basis_card.warning_codes == bundle.manifest.warnings == ["look_ahead_override"]
     assert "警告：look_ahead_override" in answer.blocks[0].text
-    expected = "2024Q1" if right_time == "c03" else None
-    assert bundle.table_data["rows"] == [{"company": "C01", "quarter": expected}]
+    assert bundle.table_data["rows"] == [{"company": "C01", "quarter": "2024Q1"}]
 
 
 @pytest.mark.parametrize(("mode", "right_time"), [
@@ -473,6 +472,88 @@ def test_financial_alignment_rejects_date_originating_in_another_feeding_dataset
     with pytest.raises(PlanValidationError, match="Financial alignment must use published_at") as exc:
         m2_run(plan, left, right)
     assert exc.value.code == "POLICY_DENIED"
+
+
+@pytest.mark.parametrize(("financial", "reducer", "filtered", "expected"), [
+    (True, "min", False, None),
+    (True, "max", False, [None, 30]),
+    (True, "max", True, None),
+    (False, "min", False, [30, 30]),
+])
+def test_asof_alignment_uses_latest_group_disclosure(m2_run, tmp_path, financial, reducer, filtered, expected):
+    left = _csv(tmp_path, "left", "company_id,observed_on\nA,2024-07-15\nA,2024-07-20\n")
+    date_labels = "period_end,published_at" if financial else "other_date,available_on"
+    right = _csv(
+        tmp_path, "right", f"company_id,{date_labels},revenue\n"
+        "A,2024-06-30,2024-07-10,10\nA,2024-06-30,2024-07-20,20\n",
+    )
+    filters = [_predicate("c04", "eq", 10)] if filtered else []
+    plan = _plan([
+        _step("totals", "aggregate", "right", group_by=["c01"], aggregations=[
+            _aggregation("filing_date", reducer, "c03", filters=filters), _aggregation("revenue", "sum", "c04"),
+        ]),
+        _align("left", "totals", right_time="filing_date", columns=["revenue"]),
+    ], [
+        _field("observed_on", "c02", "string"), _field("revenue", "right__revenue", "integer", nullable=True),
+    ], keys=["observed_on"], order_by=["observed_on"])
+
+    if expected is None:
+        with pytest.raises(PlanValidationError, match="Financial alignment must use published_at") as exc:
+            m2_run(plan, left, right)
+        assert exc.value.code == "POLICY_DENIED"
+    else:
+        bundle, _ = m2_run(plan, left, right)
+        assert [row["revenue"] for row in bundle.table_data["rows"]] == expected
+
+
+@pytest.mark.parametrize("latest_disclosure", [date(2024, 7, 20), None])
+def test_runtime_alignment_skips_groups_with_late_or_unknown_disclosures(latest_disclosure):
+    left = dsl_engine._Table(
+        {"observed_on": "date"}, [dsl_engine._Row({"observed_on": date(2024, 7, 15)})],
+    )
+    period_end = date(2024, 6, 30)
+    first_disclosure = date(2024, 7, 10)
+    right = dsl_engine._Table({"period_end": "date", "published_at": "date", "revenue": "integer"}, [
+        dsl_engine._Row(
+            {"period_end": period_end, "published_at": first_disclosure, "revenue": 10},
+            published_at=first_disclosure,
+        ),
+        dsl_engine._Row(
+            {"period_end": period_end, "published_at": latest_disclosure, "revenue": 20},
+            published_at=latest_disclosure,
+        ),
+    ], has_published_at=True, has_period_end=True)
+    totals = dsl_engine._aggregate(right, {"group_by": [], "aggregations": [
+        _aggregation("filing_date", "min", "published_at"), _aggregation("revenue", "sum", "revenue"),
+    ]}, group_limit=1)
+    aligned, matched = dsl_engine._align(left, totals, ["revenue"], {
+        "mode": "asof_backward", "left_time": "observed_on", "right_time": "filing_date",
+        "left_keys": [], "right_keys": [], "keep_unmatched": True, "tolerance_calendar_days": 30,
+        "period_end_override_id": None,
+    })
+
+    assert matched == 0
+    assert aligned.rows[0].cells["right__revenue"] is None
+
+
+@pytest.mark.parametrize("override", [None, "approved"])
+def test_nonfinancial_alignment_uses_event_date_with_later_publication(m2_run, tmp_path, override):
+    left = _csv(tmp_path, "left", "key,observed_on\na,2024-07-10\n")
+    right = _csv(tmp_path, "right", "key,event_date,published_at,value\na,2024-07-10,2024-07-20,10\n")
+    mode = "asof_backward" if override else "exact"
+    plan = _plan([_align("left", "right", mode=mode, override=override, columns=["c04"])], [
+        _field("key", "c01", "string"), _field("value", "right__c04", "integer", nullable=True),
+    ], keys=["key"])
+
+    if override:
+        with pytest.raises(PlanValidationError, match="only permitted for period_end asof_backward") as exc:
+            m2_run(plan, left, right, authorized_period_end_overrides=frozenset({override}))
+        assert exc.value.code == "POLICY_DENIED"
+        return
+
+    bundle, _ = m2_run(plan, left, right)
+
+    assert bundle.table_data["rows"] == [{"key": "a", "value": 10}]
 
 
 @pytest.mark.parametrize("mode", ["exact", "asof_backward"])

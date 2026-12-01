@@ -40,10 +40,32 @@ from .lock import SandboxProcessLock
 from .policy import PolicyDenied, container_kwargs, verify_container_config
 
 
+PUBLICATION_REVOCATION_MARKER = ".revoked"
+PUBLICATION_REVOCATION_PREFIX = ".revoke-"
+
+
+def write_publication_revocation_marker(marker: Path, run_id: str, published_dir: Path) -> bool:
+    try:
+        with marker.open("x", encoding="utf-8") as stream:
+            json.dump({"run_id": run_id, "published_dir": str(published_dir)}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except FileExistsError:
+        try:
+            metadata = marker.lstat()
+        except OSError:
+            return False
+        return stat.S_ISREG(metadata.st_mode) and not is_link_or_reparse(metadata)
+    except OSError:
+        return False
+    return True
+
+
 class SandboxInfraError(RuntimeError):
-    def __init__(self, code: str, hint: str):
+    def __init__(self, code: str, hint: str, *, container_triggered: bool = False):
         super().__init__(hint)
         self.code = code
+        self.container_triggered = container_triggered
 
 
 def _elapsed_ms(start: float) -> float:
@@ -365,6 +387,59 @@ class SandboxExecutor:
                 if entry.name.startswith(".publish-"):
                     remove(Path(entry.path), skip_unsafe=True)
 
+    def _recover_publications(self) -> None:
+        succeeded = self.store.list_succeeded_publications()
+        interrupted = self.store.list_interrupted_publications()
+        markers: dict[str, set[Path]] = {}
+        for marker in self.staging_root.iterdir():
+            if marker.name.startswith(PUBLICATION_REVOCATION_PREFIX):
+                run_id = marker.name.removeprefix(PUBLICATION_REVOCATION_PREFIX)
+                metadata = marker.lstat()
+                if (
+                    not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", run_id)
+                    or not stat.S_ISREG(metadata.st_mode) or is_link_or_reparse(metadata)
+                ):
+                    raise ValueError(f"Invalid publication revocation marker: {marker}")
+                markers.setdefault(run_id, set()).add(marker)
+        for row in (*succeeded, *interrupted):
+            run_id = row["run_id"]
+            marker = Path(row["published_dir"]).parent / f"{PUBLICATION_REVOCATION_PREFIX}{run_id}"
+            if marker.is_file():
+                markers.setdefault(run_id, set()).add(marker)
+
+        to_revoke = set(markers)
+        for row in succeeded:
+            run_id = row["run_id"]
+            path = Path(row["published_dir"])
+            try:
+                metadata = path.lstat()
+            except FileNotFoundError:
+                revoked = True
+            else:
+                revoked = (
+                    stat.S_ISDIR(metadata.st_mode) and not is_link_or_reparse(metadata)
+                    and (path / PUBLICATION_REVOCATION_MARKER).exists()
+                )
+            if revoked:
+                to_revoke.add(run_id)
+        for run_id in to_revoke:
+            row = self.store.get_run(run_id)
+            if row is not None and row["status"] == "SUCCEEDED":
+                self.store.revoke_run_artifacts(
+                    run_id, "INFRA_ERROR", "Recovered failed publication revocation",
+                )
+
+        publications = self.store.list_interrupted_publications()
+        for row in publications:
+            self._remove_publication(Path(row["published_dir"]))
+        self.store.clear_interrupted_publications([row["run_id"] for row in publications])
+        for run_id, run_markers in markers.items():
+            row = self.store.get_run(run_id)
+            if row is not None and (row["status"] == "SUCCEEDED" or row["published_dir"] is not None):
+                raise ValueError(f"Publication revocation is still pending for {run_id}")
+            for marker in run_markers:
+                marker.unlink(missing_ok=True)
+
     def startup_cleanup(self, *, image_id: str | None = None, run_preflight: bool = True) -> None:
         if not self._slot.acquire(blocking=False):
             raise SandboxInfraError("INFRA_ERROR", "Sandbox slot is busy")
@@ -396,15 +471,17 @@ class SandboxExecutor:
             for container in containers.values():
                 self._cleanup_container(container, terminate=True)
             self.store.mark_runs_interrupted([row["run_id"] for row in unfinished])
+            self.store.recover_orphaned_model_reservations()
+            self._recover_publications()
             # Keep paths pending until deletion succeeds, including across a restart.
-            staging = self.store.list_interrupted_staging()
+            staging = self.store.list_finished_staging()
             for row in staging:
                 self._remove_staging(Path(row["staging_dir"]))
-            self.store.clear_interrupted_staging([row["run_id"] for row in staging])
-            publications = self.store.list_interrupted_publications()
-            for row in publications:
-                self._remove_publication(Path(row["published_dir"]))
-            self.store.clear_interrupted_publications([row["run_id"] for row in publications])
+            for path in self.staging_root.iterdir():
+                metadata = path.lstat()
+                if stat.S_ISDIR(metadata.st_mode) or is_link_or_reparse(metadata):
+                    self._remove_staging(path)
+            self.store.clear_finished_staging([row["run_id"] for row in staging])
             if run_preflight:
                 if not image_id:
                     raise SandboxInfraError("INFRA_ERROR", "Sandbox startup preflight requires an image ID")
@@ -429,12 +506,16 @@ class SandboxExecutor:
         )
         if result.error_code is not None or result.exit_code != 0:
             raise SandboxInfraError(
-                "INFRA_ERROR", f"Sandbox startup preflight failed: {result.error_hint or result.error_code}"
+                "INFRA_ERROR", f"Sandbox startup preflight failed: {result.error_hint or result.error_code}",
+                container_triggered=result.container_triggered,
             )
         report = result.outputs.get("result.json")
         env = report.json_value if report is not None else None
         if not isinstance(env, dict):
-            raise SandboxInfraError("INFRA_ERROR", "Sandbox startup preflight did not return an environment report")
+            raise SandboxInfraError(
+                "INFRA_ERROR", "Sandbox startup preflight did not return an environment report",
+                container_triggered=result.container_triggered,
+            )
         expected = {
             "uid": config.SANDBOX_UID,
             "euid": config.SANDBOX_UID,
@@ -452,7 +533,8 @@ class SandboxExecutor:
         mismatches.extend(name for name in ("out_writable", "mpl_writable") if env.get(name) is not True)
         if mismatches:
             raise SandboxInfraError(
-                "INFRA_ERROR", f"Sandbox startup preflight failed: {', '.join(mismatches)}"
+                "INFRA_ERROR", f"Sandbox startup preflight failed: {', '.join(mismatches)}",
+                container_triggered=result.container_triggered,
             )
 
     def run_container(
@@ -466,6 +548,7 @@ class SandboxExecutor:
         dataset_version: int | None = None,
         attempt: int = 1,
         timeout: float | None = None,
+        deadline_monotonic: float | None = None,
         cancel: threading.Event | None = None,
         finalize_on_success: bool = True,
         run_id: str | None = None,
@@ -484,6 +567,7 @@ class SandboxExecutor:
             return self._run(
                 ticket, image_id, inputs or {}, session_id, dataset_id, dataset_version,
                 attempt, timeout, cancel, finalize_on_success=finalize_on_success, run_id=run_id,
+                deadline_monotonic=deadline_monotonic,
             )
         finally:
             self._slot.release()
@@ -491,6 +575,7 @@ class SandboxExecutor:
     def _run(
         self, ticket, image_id, inputs, session_id, dataset_id, dataset_version, attempt, timeout, cancel,
         *, finalize_on_success: bool = True, run_id: str | None = None,
+        deadline_monotonic: float | None = None,
     ):
         result = RunResult(run_id=run_id or uuid4().hex, image_digest=image_id)
         mode = ticket.get("mode")
@@ -498,10 +583,13 @@ class SandboxExecutor:
         if timeout is not None and timeout < 0:
             raise PolicyDenied("Execution timeout must be non-negative")
         effective_timeout = max_timeout if timeout is None else min(timeout, max_timeout)
+        deadline = time.monotonic() + effective_timeout
+        if deadline_monotonic is not None:
+            deadline = min(deadline, deadline_monotonic)
         container = reader = None
-        creation_requested = started = exited = recorded = False
+        started = exited = recorded = False
         try:
-            if mode not in ("smoke", "profile", "audit_source", "dsl_run", "python_run"):
+            if mode not in ("smoke", "profile", "audit_source", "dsl_run", "python_run", "render_chart"):
                 raise PolicyDenied("Unknown ticket mode")
             if mode in ("dsl_run", "python_run"):
                 run_id = run_id or ticket.get("run_id", f"run_{result.run_id}")
@@ -543,26 +631,29 @@ class SandboxExecutor:
                 "run_id": result.run_id, "attempt": str(attempt), "mode": mode,
             }
             kwargs = container_kwargs(image_id, mounts, labels)
-            creation_requested = True
+            if time.monotonic() >= deadline:
+                raise SandboxInfraError("TIMEOUT", "Execution deadline exceeded before container creation")
             result.container_triggered = True
             container = self.client.containers.create(**kwargs)
             result.container_id = container.id
             self.store.attach_container(result.run_id, container.id, str(stage))
             verify_container_config(container.attrs, image_id, mounts)
+            if time.monotonic() >= deadline:
+                raise SandboxInfraError("TIMEOUT", "Execution deadline exceeded before container start")
             started = True
             start = time.monotonic()
             try:
                 container.start()
                 result.container_start_ms = _elapsed_ms(start)
                 reader = _LogReader(container)
-                self._wait(container, mounts["/out"], reader, start + effective_timeout, cancel)
+                self._wait(container, mounts["/out"], reader, deadline, cancel)
                 exited = True
                 state = container.attrs["State"]
                 result.exit_code = state["ExitCode"]
-                result.oom = state["OOMKilled"] or result.exit_code == 137
+                result.oom = bool(state.get("OOMKilled"))
                 if result.oom:
                     result.error_code = "RESOURCE_LIMIT"
-                    result.error_hint = f"Container exited with {result.exit_code}, OOMKilled={state['OOMKilled']}"
+                    result.error_hint = f"Container exited with {result.exit_code}, OOMKilled=True"
                 elif result.exit_code:
                     result.error_code = "EXEC_ERROR"
                     result.error_hint = f"Container exited with {result.exit_code}"
@@ -577,11 +668,12 @@ class SandboxExecutor:
             result.error_code, result.error_hint = "RESOURCE_LIMIT", str(exc)
         except SandboxInfraError as exc:
             result.error_code, result.error_hint = exc.code, str(exc)
+            result.timeout = exc.code == "TIMEOUT"
         except Exception as exc:
             result.error_code, result.error_hint = "INFRA_ERROR", str(exc)
         finally:
             # A create request can reach the daemon even if the client loses the response.
-            safe_to_collect = not creation_requested or container is not None
+            safe_to_collect = not result.container_triggered or container is not None
             if container is not None:
                 cleanup_start = time.monotonic()
                 try:
@@ -603,27 +695,30 @@ class SandboxExecutor:
                 self._collect_and_finish(
                     result, recorded, finalize_on_success=finalize_on_success, python_run=mode == "python_run",
                 )
-            result.timeout = result.error_code == "TIMEOUT"
         return result
 
     def _wait(self, container, out_dir, reader, deadline, cancel) -> None:
         exited = False
         while True:
             if cancel is not None and cancel.is_set():
-                raise SandboxInfraError("CANCELLED", "Cancellation requested")
+                raise SandboxInfraError("CANCELLED", "Cancellation requested", container_triggered=True)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise SandboxInfraError("TIMEOUT", "Execution deadline exceeded")
+                raise SandboxInfraError("TIMEOUT", "Execution deadline exceeded", container_triggered=True)
             logs_done = reader.done.is_set()
             if reader.exceeded.is_set():
                 raise OutQuotaExceeded("Combined stdout and stderr exceeded 1 MiB")
             if logs_done and reader.error is not None:
-                raise SandboxInfraError("INFRA_ERROR", f"Docker log stream failed: {reader.error}")
+                raise SandboxInfraError(
+                    "INFRA_ERROR", f"Docker log stream failed: {reader.error}", container_triggered=True,
+                )
             scan_out_dir_limits(out_dir)
             if exited:
                 if logs_done:
                     container.reload()
                     scan_out_dir_limits(out_dir)
+                    if time.monotonic() >= deadline:
+                        raise SandboxInfraError("TIMEOUT", "Execution deadline exceeded", container_triggered=True)
                     return
                 reader.done.wait(min(0.25, remaining))
                 continue
@@ -655,6 +750,7 @@ class SandboxExecutor:
                     result.error_hint = str(exc)
                 except TimeoutError as exc:
                     result.error_code, result.error_hint = "TIMEOUT", str(exc)
+                    result.timeout = True
                 finally:
                     result.collect_ms = _elapsed_ms(start)
         except Exception as exc:

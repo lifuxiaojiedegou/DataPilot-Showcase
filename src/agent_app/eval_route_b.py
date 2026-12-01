@@ -9,7 +9,7 @@ from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
-from agent_app.budget import BudgetConfig
+from agent_app.budget import BudgetConfig, offline_model_metadata
 from agent_app.eval_adapter import (
     _evaluation_run_details, _experiment_manifest, _latency_summary, _paired_mean_delta, _paired_rounds, _rate,
     _usage_deltas, _usage_summary, _validate_repeats, _write_json,
@@ -28,6 +28,7 @@ _VARIANTS = {"self_heal_off": 0, "self_heal_on": 2}
 _APPROVAL = "route_b_eval"
 _QUESTION = "Compute portfolio weights by dividing each position by the total position and keep source row order."
 _UNITS = {"weight": "ratio"}
+_RATIO_TOLERANCE = Decimal("1e-6")
 _CODE = """\
 import csv
 import json
@@ -90,6 +91,8 @@ _SCENARIOS = (
 
 
 class _PortfolioPlanner:
+    model_metadata = staticmethod(offline_model_metadata)
+
     def propose_plan(self, plan_in, *, retry_feedback=None, retry_index=0) -> PythonIntent:
         return PythonIntent(
             route="python", goal=_QUESTION, outside_dsl_reason="portfolio_normalization", approval_id=_APPROVAL,
@@ -132,12 +135,14 @@ def _grade_run(outcome: GraphRunOutcome, scenario: _Scenario, repeat: int, outpu
                 and evidence["values"] == values
                 and evidence["sha256"] == canonical_digest(body)
             )
-    correct = {
-        path for path, value in values.items()
-        if keys_match and units_match and valid_evidence and expected_values.get(path) == Decimal(str(value))
-    }
+    correct = set()
+    if keys_match and units_match and valid_evidence:
+        for path, expected in expected_values.items():
+            tolerance = max(_RATIO_TOLERANCE, _RATIO_TOLERANCE * abs(expected))
+            if path in values and abs(Decimal(str(values[path])) - expected) <= tolerance:
+                correct.add(path)
     extra_claims = final.get("extra_claims", [])
-    extra_numeric = {(claim.get("claim_id"), claim["value"]) for claim in extra_claims if "value" in claim}
+    extras = {canonical_digest(claim) for claim in extra_claims}
     disclosure = isinstance(outcome.answer, CompletedAnswer) and any(
         block.claim_id == "basis" and "公式与数值未经独立复算" in block.text for block in outcome.answer.blocks
     )
@@ -171,8 +176,8 @@ def _grade_run(outcome: GraphRunOutcome, scenario: _Scenario, repeat: int, outpu
         "attempt_history": enriched_attempts,
         "disclosure_present": disclosure,
         "grading_errors": errors,
-        "numeric_claims": len(values) + len(extra_numeric),
-        "bad_numeric_claims": len(values) - len(correct) + len(extra_numeric),
+        "numeric_claims": len(values) + len(extras),
+        "bad_numeric_claims": len(values) - len(correct) + len(extras),
         "required_numeric_claims": len(expected_values),
         "covered_numeric_claims": len(correct),
     }

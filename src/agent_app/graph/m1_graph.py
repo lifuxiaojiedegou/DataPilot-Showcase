@@ -5,21 +5,23 @@ import shutil
 import sqlite3
 from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
+from queue import Empty, Queue
+from threading import Event, Lock, Thread
 from time import monotonic
-from typing import Literal, TypeVar, TypedDict, get_args
+from typing import Literal, TypeVar, TypedDict, cast, get_args
 from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
-from agent_app import config
 from agent_app.budget import (
-    BudgetConfig, BudgetExhaustedError, BudgetGuard, DeliveryUncertainError, TransportRetryableError,
+    BudgetConfig, BudgetExhaustedError, BudgetGuard, DeliveryUncertainError, ModelCallMetadata, TransportRetryableError,
     consume_model_usage, estimate_tokens_upper_bound, get_model_metadata,
 )
 from agent_app.dsl.validator import (
@@ -29,14 +31,17 @@ from agent_app.dsl.validator import (
 from agent_app.planner.base import CodegenProvider, PlannerProvider
 from agent_app.planner.service import safe_plan_feedback
 from agent_app.sandbox.dsl_runner import DslRunOutcome, DslRunnerError, run_dsl_plan
-from agent_app.sandbox.executor import SandboxExecutor
+from agent_app.sandbox.executor import (
+    PUBLICATION_REVOCATION_MARKER, PUBLICATION_REVOCATION_PREFIX, SandboxExecutor,
+    write_publication_revocation_marker,
+)
 from agent_app.sandbox.profile_runner import ProfileExecutionError, project_columns_for_plan, run_profile_dataset
 from agent_app.sandbox.python_check import CheckedCandidate, PythonShapeError, check_python_candidate
 from agent_app.sandbox.python_runner import (
     RETRIABLE_PYTHON_CODES, PythonRunOutcome, PythonRunnerError, make_failure, run_python_candidate,
 )
 from agent_app.schemas import (
-    Answer, BoundaryAnswer, Candidate, CodegenIn, Context, Failure, FailureCode, HealIn, PlanIn, PlanOut,
+    Answer, BoundaryAnswer, Candidate, CodegenIn, Context, Failure, FailureCode, HealIn, PlanDecision, PlanIn, PlanOut,
     ProfileOut, PythonIntent, TerminalDecision,
 )
 from agent_app.storage.db import RunStore
@@ -109,6 +114,54 @@ def _budget_failure(state: StateName) -> Failure:
     return _failure(state, "BUDGET_EXHAUSTED", "Remaining execution time budget is exhausted")
 
 
+class _UndispatchedTimeoutError(BudgetExhaustedError):
+    """The request deadline passed before the worker could call the provider."""
+
+
+def _send_model_request(
+    provider: PlannerProvider | CodegenProvider,
+    send: Callable[[], _T],
+    metadata: ModelCallMetadata,
+    call_deadline: float,
+) -> tuple[_T | None, BaseException | None, ModelCallMetadata | None]:
+    results: Queue[tuple[_T | None, BaseException | None, ModelCallMetadata | None]] = Queue(maxsize=1)
+    abandoned = Event()
+    dispatch_lock = Lock()
+    dispatched = False
+
+    def invoke() -> None:
+        nonlocal dispatched
+        response, failure, usage = None, None, None
+        try:
+            with dispatch_lock:
+                if abandoned.is_set() or monotonic() >= call_deadline:
+                    return
+                dispatched = True
+            response = send()
+        except BaseException as exc:
+            failure = exc
+        if not abandoned.is_set() and not isinstance(failure, (DeliveryUncertainError, TransportRetryableError)):
+            with suppress(Exception):
+                usage = consume_model_usage(provider, metadata)
+        results.put_nowait((response, failure, usage))
+
+    # The provider may continue after the deadline if it has no cooperative cancellation.
+    worker = Thread(target=invoke, daemon=True)
+    worker.start()
+    try:
+        return results.get(timeout=max(0.0, call_deadline - monotonic()))
+    except Empty as exc:
+        with dispatch_lock:
+            abandoned.set()
+            was_dispatched = dispatched
+        if not was_dispatched:
+            raise _UndispatchedTimeoutError("Remaining model request time budget is exhausted") from exc
+        raise DeliveryUncertainError("Model request deadline exceeded") from exc
+    finally:
+        with dispatch_lock:
+            abandoned.set()
+
+
 def run_m1_graph(
     *,
     executor: SandboxExecutor,
@@ -134,6 +187,7 @@ def run_m1_graph(
     budget_clock: Callable[[], datetime] | None = None,
 ) -> GraphRunOutcome:
     started = monotonic() if started_monotonic is None else started_monotonic
+    global_deadline = started + global_timeout_ms / 1000
     started_utc = datetime.now(timezone.utc).isoformat()
     if not 0 <= max_plan_retries <= 2:
         raise ValueError("max_plan_retries must be between zero and two")
@@ -144,7 +198,9 @@ def run_m1_graph(
     trace = TraceWriter(logs_root, trace_id=f"trace_{uuid4().hex}", run_id=run_id)
     guard = BudgetGuard(store, run_id=run_id, config=budget_config, clock=budget_clock)
     records = tuple(dataset_records)
-    published_bundle: VerifiedBundle | None = None
+    publication_bundle: VerifiedBundle | None = None
+    publication_commit_started = False
+    publication_rolled_back = False
     decision_recorded = False
     python_route = False
     python_outcome: PythonRunOutcome | None = None
@@ -155,6 +211,11 @@ def run_m1_graph(
     total_verify_ms: float | None = None
     stage_container: dict[str, object] = {}
     latest_container: dict[str, object] = {}
+    active_node: StateName = "PROFILE"
+    active_state: _State = {
+        "plan_retry_count": 0, "dsl_run_count": 0, "container_triggered": False, "heal_count": 0,
+        "python_run_count": 0, "attempts": (), "seen_fingerprints": frozenset(),
+    }
 
     def capture_container(result: object) -> None:
         nonlocal stage_container, latest_container
@@ -170,68 +231,86 @@ def run_m1_graph(
     def call_model(
         provider: PlannerProvider | CodegenProvider,
         request: PlanIn | CodegenIn | HealIn,
-        send: Callable[[], _T],
+        prepare_send: Callable[[], Callable[[], _T]],
         *,
         stage: Literal["PLAN", "CODEGEN", "SELF_HEAL"],
         state: _State,
         route: Literal["python"] | None,
         attempt: int,
         feedback: str | None = None,
+        on_dispatch: Callable[[], None] | None = None,
+        count_dispatch: Callable[[], None] | None = None,
     ) -> _T:
-        nonlocal stage_model_ms, total_model_ms
+        nonlocal active_state, stage_model_ms, total_model_ms
         metadata = get_model_metadata(provider, stage)
-        estimate = max(
-            estimate_tokens_upper_bound(request.model_dump_json() + (feedback or "")),
-            metadata.input_tokens or 0,
-        )
+        estimate = metadata.input_tokens or 0
+        if (metadata.provider, metadata.model_alias) != ("offline", "fixture"):
+            estimate = max(estimate, estimate_tokens_upper_bound(request.model_dump_json() + (feedback or "")))
         for is_retry in (False, True):
-            price = guard.check_before_request(
-                stage=stage, route=route, provider=metadata.provider, model_alias=metadata.model_alias,
-                estimated_input_tokens=estimate, max_output_tokens=metadata.max_output_tokens,
+            if remaining_ms() == 0 or guard.config.model_http_timeout_sec <= 0:
+                raise BudgetExhaustedError("Remaining model request time budget is exhausted")
+            reservation = guard.reserve_call(
+                stage=stage, route=route, metadata=metadata, estimated_input_tokens=estimate,
                 attempt=attempt, is_transport_retry=is_retry,
             )
-            if remaining_ms() == 0:
-                raise BudgetExhaustedError("Remaining execution time budget is exhausted")
-            if is_retry:
-                write_event(
-                    state, stage, "retry", "retrying", datetime.now(timezone.utc).isoformat(), None,
-                    retry_failure=_failure(stage, "PROVIDER_ERROR", "Confirmed undelivered transport attempt"),
-                )
-            model_started = monotonic()
-            call_status: Literal["succeeded", "failed", "uncertain"] = "succeeded"
-            undelivered = False
             try:
-                response = send()
+                if is_retry:
+                    write_event(
+                        state, stage, "retry", "retrying", datetime.now(timezone.utc).isoformat(), None,
+                        retry_failure=_failure(stage, "PROVIDER_ERROR", "Confirmed undelivered transport attempt"),
+                    )
+                elif on_dispatch is not None:
+                    on_dispatch()
+                send = prepare_send()
+                model_started = monotonic()
+                call_deadline = min(model_started + guard.config.model_http_timeout_sec, global_deadline)
+                if call_deadline <= monotonic():
+                    raise BudgetExhaustedError("Remaining model request time budget is exhausted")
+            except BaseException:
+                guard.cancel_reservation(reservation)
+                raise
+            call_status: Literal["succeeded", "failed", "uncertain"] | None = "succeeded"
+            undelivered = False
+            call_metadata = None
+            try:
+                response, error, call_metadata = _send_model_request(provider, send, metadata, call_deadline)
+                if error is not None:
+                    raise error
+            except _UndispatchedTimeoutError:
+                call_status = None
+                guard.cancel_reservation(reservation)
+                raise
             except TransportRetryableError:
                 call_status = "failed"
                 undelivered = True
                 if is_retry or stage == "SELF_HEAL":
                     raise
-            except DeliveryUncertainError:
+            except (DeliveryUncertainError, TimeoutError, KeyboardInterrupt, SystemExit):
                 call_status = "uncertain"
                 raise
             except BaseException:
                 call_status = "failed"
                 raise
             finally:
-                elapsed = (monotonic() - model_started) * 1000
-                stage_model_ms = (stage_model_ms or 0.0) + elapsed
-                total_model_ms = (total_model_ms or 0.0) + elapsed
-                call_metadata = metadata
-                with suppress(Exception):
-                    call_metadata = consume_model_usage(provider, metadata)
-                usage = guard.record_call(
-                    stage=stage, metadata=call_metadata, price=price,
-                    estimated_input_tokens=estimate, attempt=attempt, is_transport_retry=is_retry,
-                    status=call_status, undelivered=undelivered,
-                )
-                stage_model_calls.append(asdict(usage))
+                if call_status is not None:
+                    if not is_retry and count_dispatch is not None:
+                        count_dispatch()
+                        active_state = state
+                    elapsed = (monotonic() - model_started) * 1000
+                    stage_model_ms = (stage_model_ms or 0.0) + elapsed
+                    total_model_ms = (total_model_ms or 0.0) + elapsed
+                    usage = guard.finalize_call(
+                        reservation, metadata=call_metadata, status=call_status, undelivered=undelivered,
+                    )
+                    stage_model_calls.append(asdict(usage))
+                    if call_status != "uncertain":
+                        guard.check_after_request(usage)
             if not undelivered:
-                return response
+                return cast(_T, response)
         raise AssertionError("Model transport retry loop exited without a result")
 
     def remaining_ms() -> int:
-        return max(0, int(global_timeout_ms - (monotonic() - started) * 1000))
+        return max(0, int((global_deadline - monotonic()) * 1000))
 
     def ensure_failed_run_recorded(failure: Failure, *, attempt: int) -> None:
         existing = store.get_run(run_id)
@@ -266,7 +345,7 @@ def run_m1_graph(
                 result = run_profile_dataset(
                     executor, store, image_id, session_id=session_id, dataset_id=record.dataset_id,
                     dataset_version=record.version, inputs_root=inputs_root,
-                    timeout=min(config.TIMEOUT_PROFILE_SEC, budget / 1000),
+                    deadline_monotonic=global_deadline,
                 )
                 profiles[record.dataset_id] = result.profile
                 if result.container_triggered:
@@ -300,25 +379,34 @@ def run_m1_graph(
         budget = remaining_ms()
         if budget == 0:
             return {"failure": _budget_failure("PLAN"), "pending_retry": False}
-        count = state["plan_retry_count"]
         pending_retry = state.get("pending_retry", False)
+        count = state["plan_retry_count"] + int(pending_retry)
         updates: _State = {"pending_retry": False}
-        if pending_retry:
-            count += 1
+        current = {**state, **updates}
         ctx = state["plan_in"].ctx.model_copy(update={"remaining_ms": budget, "plan_retry_count": count})
         plan_in = state["plan_in"].model_copy(update={"ctx": ctx})
-        if pending_retry:
-            if remaining_ms() == 0:
-                return {"failure": _budget_failure("PLAN"), "pending_retry": False}
+        retry_feedback = state.get("retry_feedback")
+
+        def prepare_send() -> Callable[[], PlanDecision]:
+            return partial(
+                planner.propose_plan, plan_in.model_copy(deep=True), retry_feedback=retry_feedback, retry_index=count,
+            )
+
+        def record_retry() -> None:
+            write_event(
+                {**current, "plan_retry_count": count}, "PLAN", "retry", "retrying",
+                datetime.now(timezone.utc).isoformat(), None,
+            )
+        def count_retry() -> None:
             updates["plan_retry_count"] = count
-            write_event({**state, **updates}, "PLAN", "retry", "retrying", datetime.now(timezone.utc).isoformat(), None)
+            current["plan_retry_count"] = count
+
         try:
             proposal = call_model(
-                planner, plan_in, lambda: planner.propose_plan(
-                    plan_in.model_copy(deep=True), retry_feedback=state.get("retry_feedback"), retry_index=count,
-                ),
-                stage="PLAN", state={**state, **updates}, route=None, attempt=count + 1,
-                feedback=state.get("retry_feedback"),
+                planner, plan_in, prepare_send,
+                stage="PLAN", state=current, route=None, attempt=count + 1,
+                feedback=retry_feedback, on_dispatch=record_retry if pending_retry else None,
+                count_dispatch=count_retry if pending_retry else None,
             )
         except BudgetExhaustedError as exc:
             return {**updates, "failure": _failure("PLAN", exc.code, exc.hint)}
@@ -419,7 +507,7 @@ def run_m1_graph(
                 validated=state["validated_plan"], profiles=state["profiles"], inputs_root=inputs_root,
                 authorized_period_end_overrides=authorized_period_end_overrides,
                 allow_explicit_zero_risk_free=allow_explicit_zero_risk_free,
-                deadline_monotonic=started + global_timeout_ms / 1000,
+                deadline_monotonic=global_deadline,
             )
             capture_container(updates["dsl_outcome"])
         except DslRunnerError as exc:
@@ -469,38 +557,48 @@ def run_m1_graph(
         if codegen is None:
             return python_failure(state, stage, make_failure("INFRA_ERROR", stage, "Codegen provider is unavailable"))
         updates: _State = {"candidate": None, "checked_candidate": None, "pending_heal": None}
+        current = {**state, **updates}
+        heal_count = state["heal_count"] + int(healing)
         intent = state["validated_intent"].intent.model_copy(deep=True)
+
+        def record_retry() -> None:
+            write_event(
+                {**current, "heal_count": heal_count}, "SELF_HEAL", "retry", "retrying",
+                datetime.now(timezone.utc).isoformat(), None, retry_failure=state["pending_heal"],
+            )
+        def count_retry() -> None:
+            updates["heal_count"] = heal_count
+            current["heal_count"] = heal_count
+
         if healing:
             failure = state["pending_heal"]
             assert failure is not None
             if state["heal_count"] >= max_heals:
                 return {"failure": failure, "pending_heal": None}
-            updates["heal_count"] = state["heal_count"] + 1
             previous = state.get("candidate")
-            ctx = python_context({**state, **updates}, budget)
+            ctx = python_context({**state, "heal_count": heal_count}, budget)
             request = HealIn(
                 ctx=ctx, plan=intent, previous_candidate=previous.model_copy(deep=True) if previous else None,
                 failure=failure.model_copy(deep=True),
             )
-            write_event(
-                {**state, "heal_count": updates["heal_count"]}, "SELF_HEAL", "retry", "retrying",
-                datetime.now(timezone.utc).isoformat(), None,
-            )
         else:
             request = CodegenIn(ctx=python_context(state, budget), plan=intent, sdk_version="sandbox_py_v1")
-        current = {**state, **updates}
-        try:
-            def send() -> Candidate:
-                if isinstance(request, HealIn):
-                    return codegen.heal_code(request.model_copy(deep=True))
-                return codegen.generate_code(request.model_copy(deep=True))
+        def prepare_send() -> Callable[[], Candidate]:
+            request_copy = request.model_copy(deep=True)
+            if isinstance(request_copy, HealIn):
+                return partial(codegen.heal_code, request_copy)
+            return partial(codegen.generate_code, request_copy)
 
+        try:
             proposal = call_model(
-                codegen, request, send, stage=stage, state=current, route="python",
-                attempt=current["heal_count"] if healing else 1,
+                codegen, request, prepare_send, stage=stage, state=current, route="python",
+                attempt=heal_count if healing else 1, on_dispatch=record_retry if healing else None,
+                count_dispatch=count_retry if healing else None,
             )
         except BudgetExhaustedError as exc:
             failure = make_failure(exc.code, stage, exc.hint)
+            if healing and "heal_count" not in updates:
+                return {**updates, "failure": failure}
             return {**updates, **python_failure(current, stage, failure, retriable=False)}
         except ValidationError:
             failure = make_failure("SCHEMA_INVALID", "CODEGEN", "Provider candidate failed schema validation")
@@ -538,7 +636,7 @@ def run_m1_graph(
                 checked=checked, attempt=state["heal_count"] + 1, dataset_records=records,
                 inputs_root=inputs_root, authorized_python_approvals=authorized_python_approvals,
                 authorized_period_end_overrides=authorized_period_end_overrides,
-                deadline_monotonic=started + global_timeout_ms / 1000,
+                deadline_monotonic=global_deadline,
             )
         except PythonRunnerError as exc:
             if exc.container_triggered:
@@ -555,25 +653,105 @@ def run_m1_graph(
             "container_triggered": True,
         }
 
-    def revoke_publication(bundle: VerifiedBundle, node: StateName, failure: Failure) -> Failure:
-        nonlocal published_bundle
+    def remove_publication_dir(bundle: VerifiedBundle) -> None:
         try:
-            store.revoke_run_artifacts(bundle.run_id, failure.code, failure.hint)
+            shutil.rmtree(bundle.published_dir)
+        except FileNotFoundError:
+            if bundle.published_dir.exists() or bundle.published_dir.is_symlink():
+                raise
+
+    def revoke_publication(bundle: VerifiedBundle, node: StateName, failure: Failure) -> Failure:
+        revoked = True
+        markers: set[Path] = set()
+        inline_marker = bundle.published_dir / PUBLICATION_REVOCATION_MARKER
+        try:
+            store.revoke_run_artifacts(
+                bundle.run_id, failure.code, failure.hint, expected_attempt=bundle.publication_attempt,
+            )
+        except (sqlite3.Error, ValueError):
+            revoked = False
+            failure = _failure(node, "INFRA_ERROR", "Could not revoke the failed publication")
+            marker_name = f"{PUBLICATION_REVOCATION_PREFIX}{bundle.run_id}"
+            for marker in (inline_marker, bundle.published_dir.parent / marker_name, executor.staging_root / marker_name):
+                if write_publication_revocation_marker(marker, bundle.run_id, bundle.published_dir):
+                    markers.add(marker)
+
+        removed = False
+        try:
+            remove_publication_dir(bundle)
+            removed = True
+            markers.discard(inline_marker)
+        except OSError:
+            failure = _failure(node, "INFRA_ERROR", "Could not roll back the failed publication")
+            if not revoked:
+                markers.discard(inline_marker)
+                if write_publication_revocation_marker(inline_marker, bundle.run_id, bundle.published_dir):
+                    markers.add(inline_marker)
+
+        if not revoked:
             try:
-                shutil.rmtree(bundle.published_dir)
-            except FileNotFoundError:
-                if bundle.published_dir.exists() or bundle.published_dir.is_symlink():
-                    raise
-            store.clear_publication_dir(bundle.run_id)
+                store.revoke_run_artifacts(
+                    bundle.run_id, failure.code, failure.hint, expected_attempt=bundle.publication_attempt,
+                )
+            except (sqlite3.Error, ValueError):
+                pass
+            else:
+                revoked = True
+        if not revoked and not markers:
+            executor.admission_open = False
+        try:
+            if revoked and removed:
+                store.clear_publication_dir(bundle.run_id, expected_attempt=bundle.publication_attempt)
+                for marker in markers:
+                    with suppress(OSError):
+                        marker.unlink(missing_ok=True)
         except (OSError, sqlite3.Error, ValueError):
-            return _failure(node, "INFRA_ERROR", "Could not roll back the failed publication")
-        published_bundle = None
+            removed = False
+            failure = _failure(node, "INFRA_ERROR", "Could not roll back the failed publication")
+        if revoked and not removed:
+            with suppress(sqlite3.Error, ValueError):
+                store.update_run_outcome(
+                    bundle.run_id, "FAILED", failure.code, failure.hint,
+                    expected_status="FAILED", expected_attempt=bundle.publication_attempt,
+                )
         return failure
 
-    def revoke_published_state(state: _State, node: StateName, failure: Failure) -> _State:
+    def rollback_publication(bundle: VerifiedBundle, node: StateName, failure: Failure) -> Failure:
+        nonlocal publication_bundle, publication_rolled_back
+        publication_rolled_back = True
+        publication_bundle = None
+        if publication_commit_started:
+            # An exception during commit can arrive after SQLite committed.
+            try:
+                current = store.get_run(bundle.run_id)
+            except sqlite3.Error:
+                return revoke_publication(bundle, node, failure)
+            if current is None or current["attempt"] != bundle.publication_attempt:
+                return _failure(node, "INFRA_ERROR", "Publication attempt changed during commit")
+            if current["status"] == "SUCCEEDED":
+                return revoke_publication(bundle, node, failure)
+
+        removed = False
+        try:
+            remove_publication_dir(bundle)
+            removed = True
+        except OSError:
+            failure = _failure(node, "INFRA_ERROR", "Could not roll back the staged publication")
+        try:
+            store.update_run_outcome(
+                bundle.run_id, "FAILED", failure.code, failure.hint,
+                expected_status="RUNNING", expected_attempt=bundle.publication_attempt,
+            )
+            if removed:
+                store.clear_publication_dir(bundle.run_id, expected_attempt=bundle.publication_attempt)
+        except (sqlite3.Error, ValueError):
+            failure = _failure(node, "INFRA_ERROR", "Could not roll back the staged publication")
+        return failure
+
+    def rollback_publication_state(state: _State, node: StateName, failure: Failure) -> _State:
         bundle = state["bundle"]
         assert bundle is not None
-        failure = revoke_publication(bundle, node, failure)
+        failure = rollback_publication(bundle, node, failure)
         updates: _State = {"failure": failure, "bundle": None}
         attempts = state["attempts"]
         if attempts and attempts[-1]["status"] == "succeeded":
@@ -584,7 +762,7 @@ def run_m1_graph(
         return updates
 
     def verify(state: _State) -> _State:
-        nonlocal published_bundle, stage_verify_ms, total_verify_ms
+        nonlocal publication_bundle, stage_verify_ms, total_verify_ms
         python = state["route"] == "python"
         outcome = state.get("python_outcome") if python else state["dsl_outcome"]
         assert outcome is not None
@@ -617,15 +795,17 @@ def run_m1_graph(
                     outcome, validated=state["validated_intent"], dataset_records=records,
                     inputs_root=inputs_root, published_root=published_root, store=store,
                     attempt_logs=state["attempts"], check_budget=check_budget,
-                    executor=executor, image_id=image_id, deadline_monotonic=started + global_timeout_ms / 1000,
-                    on_audit_container=capture_container,
+                    executor=executor, image_id=image_id, deadline_monotonic=global_deadline,
+                    profiles=state["profiles"],
+                    on_audit_container=capture_container, commit_publication=False,
                 )
             else:
                 bundle = verify_and_publish(
                     outcome, validated=state["validated_plan"], dataset_records=records,
                     published_root=published_root, store=store, check_budget=check_budget,
+                    commit_publication=False,
                 )
-            published_bundle = bundle
+            publication_bundle = bundle
         except VerificationError as exc:
             if isinstance(outcome, PythonRunOutcome):
                 code = exc.code if exc.code in get_args(FailureCode) else "INFRA_ERROR"
@@ -640,7 +820,7 @@ def run_m1_graph(
             stage_verify_ms = (monotonic() - verify_started) * 1000
             total_verify_ms = (total_verify_ms or 0.0) + stage_verify_ms
         if remaining_ms() == 0:
-            failure = revoke_publication(bundle, "VERIFY", _budget_failure("VERIFY"))
+            failure = rollback_publication(bundle, "VERIFY", _budget_failure("VERIFY"))
             if isinstance(outcome, PythonRunOutcome):
                 return {**python_failure(state, "VERIFY", failure, run_details={
                     "container_id": outcome.container_id, "exit_code": outcome.exit_code,
@@ -651,22 +831,32 @@ def run_m1_graph(
         return {"bundle": bundle}
 
     def synthesize(state: _State) -> _State:
+        nonlocal publication_commit_started
         bundle = state["bundle"]
-        assert bundle is not None
+        assert bundle is not None and bundle.pending_artifacts is not None
         if remaining_ms() == 0:
-            return revoke_published_state(state, "SYNTHESIZE", _budget_failure("SYNTHESIZE"))
+            return rollback_publication_state(state, "SYNTHESIZE", _budget_failure("SYNTHESIZE"))
         updates: _State
         try:
             updates = {"answer": synthesize_answer(bundle)}
         except VerificationError as exc:
             updates = {"failure": _failure("SYNTHESIZE", exc.code, "Published evidence failed verification")}
-        except (OSError, ValueError):
+        except Exception:
             updates = {"failure": _failure("SYNTHESIZE", "INFRA_ERROR", "Could not render the verified answer")}
         if remaining_ms() == 0:
             updates = {"failure": _budget_failure("SYNTHESIZE")}
         if failure := updates.get("failure"):
-            return revoke_published_state(state, "SYNTHESIZE", failure)
-        return updates
+            return rollback_publication_state(state, "SYNTHESIZE", failure)
+        try:
+            publication_commit_started = True
+            store.publish_run_artifacts(
+                bundle.run_id, bundle.pending_artifacts, expected_attempt=bundle.publication_attempt,
+            )
+        except (sqlite3.Error, ValueError):
+            return rollback_publication_state(
+                state, "SYNTHESIZE", _failure("SYNTHESIZE", "INFRA_ERROR", "Could not commit the verified publication"),
+            )
+        return {**updates, "bundle": replace(bundle, pending_artifacts=None)}
 
     def write_event(
         state: _State, node: StateName, event: EventName, status: EventStatus,
@@ -716,8 +906,13 @@ def run_m1_graph(
                 if len(values) == 1:
                     model[key] = values.pop()
         artifacts = None
-        if event == "terminal" or (event == "exit" and node == "VERIFY" and bundle is not None):
+        if event == "exit" and node == "VERIFY" and bundle is not None:
             artifacts = [
+                {"name": name, "size_bytes": size, "sha256": digest}
+                for name, digest, size, _ in sorted(bundle.pending_artifacts or ())
+            ]
+        elif event == "terminal":
+            artifacts = [] if bundle is None else [
                 {key: row[key] for key in ("name", "size_bytes", "sha256")} for row in store.list_artifacts(run_id)
             ]
         trace.write(
@@ -743,7 +938,8 @@ def run_m1_graph(
 
     def traced(name: StateName, handler):
         def node(state: _State) -> _State:
-            nonlocal stage_model_ms, stage_verify_ms, stage_container
+            nonlocal active_node, active_state, stage_model_ms, stage_verify_ms, stage_container
+            active_node, active_state = name, state
             stage_model_calls.clear()
             stage_model_ms = stage_verify_ms = None
             stage_container = {}
@@ -752,6 +948,7 @@ def run_m1_graph(
             write_event(state, name, "enter", "running", utc, None)
             updates = handler(state)
             current = {**state, **updates}
+            active_state = current
             retry = bool(updates.get("pending_retry") or updates.get("pending_heal"))
             duration = (monotonic() - start) * 1000
             status = "failed" if current.get("failure") else "retrying" if retry else "completed"
@@ -810,14 +1007,11 @@ def run_m1_graph(
     graph.add_edge("SYNTHESIZE", END)
 
     try:
-        result = graph.compile().invoke({
-            "plan_retry_count": 0, "dsl_run_count": 0, "container_triggered": False, "heal_count": 0,
-            "python_run_count": 0, "attempts": (), "seen_fingerprints": frozenset(),
-        })
+        result = graph.compile().invoke(active_state)
         elapsed = (monotonic() - started) * 1000
         if not result.get("failure") and int(global_timeout_ms - elapsed) <= 0:
             if result.get("bundle") is not None:
-                result.update(revoke_published_state(result, "SYNTHESIZE", _budget_failure("SYNTHESIZE")))
+                result.update(rollback_publication_state(result, "SYNTHESIZE", _budget_failure("SYNTHESIZE")))
                 result.pop("answer", None)
             elif decision_recorded:
                 failure = _budget_failure("PLAN")
@@ -827,28 +1021,41 @@ def run_m1_graph(
                 result.pop("answer", None)
             elapsed = (monotonic() - started) * 1000
         status = "failed" if result.get("failure") else "completed"
-        if status == "failed":
+        if status == "failed" and not publication_rolled_back:
             ensure_failed_run_recorded(result["failure"], attempt=result["heal_count"] + 1)
         usage = store.get_run_model_usage(run_id)
         write_event(result, result["last_node"], "terminal", status, started_utc, elapsed, usage)
-    except BaseException:
+    except BaseException as exc:
+        failure = (
+            _failure(active_node, "CANCELLED", "Interrupted by keyboard") if isinstance(exc, KeyboardInterrupt)
+            else _failure(active_node, "INFRA_ERROR", "Graph execution aborted by infrastructure failure")
+        )
         with suppress(BaseException):
-            failure = _failure("VERIFY", "INFRA_ERROR", "Graph execution aborted by infrastructure failure")
-            existing = store.get_run(run_id)
-            if published_bundle is not None:
-                revoke_publication(published_bundle, "VERIFY", failure)
+            existing = store.get_run(run_id) if publication_bundle is None else None
+            if publication_bundle is not None:
+                failure = rollback_publication(publication_bundle, active_node, failure)
             elif existing is None:
-                store.record_failed_run(run_id, session_id=session_id, error_code=failure.code, error_hint=failure.hint)
-            elif not python_route or (
-                python_outcome is not None and existing["attempt"] == python_outcome.attempt
-                and existing["container_id"] == python_outcome.container_id
+                store.record_failed_run(
+                    run_id, session_id=session_id, error_code=failure.code, error_hint=failure.hint,
+                    attempt=active_state["heal_count"] + 1,
+                )
+            elif existing["session_id"] == session_id and (
+                not python_route
+                or (python_outcome is not None and existing["attempt"] == python_outcome.attempt
+                    and existing["container_id"] == python_outcome.container_id)
+                or (existing["container_id"] is not None and any(
+                    log.get("attempt") == existing["attempt"] and log.get("container_id") == existing["container_id"]
+                    for log in active_state["attempts"]
+                ))
             ):
                 publication = Path(existing["published_dir"]) if existing["published_dir"] else None
-                dir_gone = True
+                dir_gone = publication is None
                 if publication is not None:
                     with suppress(OSError):
                         shutil.rmtree(publication)
                     dir_gone = not (publication.exists() or publication.is_symlink())
+                    if not dir_gone:
+                        failure = _failure(active_node, "INFRA_ERROR", "Could not roll back the failed publication")
                 if existing["status"] == "SUCCEEDED":
                     if store.list_artifacts(run_id):
                         store.revoke_run_artifacts(run_id, failure.code, failure.hint)
@@ -863,8 +1070,17 @@ def run_m1_graph(
                         )
                     else:
                         store.mark_runs_interrupted([run_id])
+                elif existing["status"] in {"FAILED", "CANCELLED"}:
+                    store.update_run_outcome(
+                        run_id, existing["status"], failure.code, failure.hint, expected_status=existing["status"],
+                    )
                 if publication is not None and dir_gone:
                     store.clear_publication_dir(run_id)
+        with suppress(BaseException):
+            write_event(
+                {**active_state, "bundle": None, "failure": failure}, active_node, "terminal", "failed",
+                started_utc, (monotonic() - started) * 1000, store.get_run_model_usage(run_id),
+            )
         raise
     return GraphRunOutcome(
         trace_id=trace.trace_id, run_id=run_id, status=status, plan_retry_count=result["plan_retry_count"],
@@ -872,7 +1088,7 @@ def run_m1_graph(
         container_triggered=result["container_triggered"], python_run_count=result["python_run_count"],
         elapsed_ms=elapsed, trace_path=trace.path, bundle=result.get("bundle"), answer=result.get("answer"),
         failure=result.get("failure"), attempts=result["attempts"],
-        input_tokens=usage["input_tokens"], output_tokens=usage["output_tokens"],
+        input_tokens=usage["observed_input_tokens"], output_tokens=usage["observed_output_tokens"],
         cost_usd=finite_cost(usage["cost_usd"]), model_call_count=usage["call_count"],
         usage_source=usage_source(usage["usage_sources"]),
     )

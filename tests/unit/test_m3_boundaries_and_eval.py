@@ -675,9 +675,9 @@ def local_m3_benchmark(tmp_path, monkeypatch):
         )
         path.write_bytes(png)
 
-    monkeypatch.setattr(dsl_engine_mod, "_render_bar", fake_bar)
+    monkeypatch.setattr(dsl_engine_mod, "render_bar_chart", fake_bar)
 
-    def local_profile(executor, store_arg, image_id, *, session_id, dataset_id, dataset_version, inputs_root, timeout):
+    def local_profile(executor, store_arg, image_id, *, session_id, dataset_id, dataset_version, inputs_root, deadline_monotonic):
         row = store_arg.get_dataset(session_id, dataset_id, dataset_version)
         prof = ProfileOut.model_validate(profile_csv_path(Path(row["stored_path"]), dataset_id=dataset_id, profile_id="p1"))
         return Mock(profile=prof, container_triggered=False)

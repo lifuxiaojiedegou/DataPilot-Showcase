@@ -156,7 +156,9 @@ def test_eval_l1_cli_invokes_grader_and_prints_utf8(
         ]
         assert check is True
         sandbox_context.__exit__.assert_not_called()
-        report_path.write_text(json.dumps({"summary": {
+        report_path.write_text(json.dumps({"runs": [
+            {"task_id": task_id, "repeat": 1} for task_id in cli.L1_TASK_IDS[:total]
+        ], "summary": {
             "n": total,
             "pass_at_1": {"passed": passed, "rate": pass_rate},
             "numeric_hallucination": {
@@ -206,6 +208,43 @@ def test_eval_l1_default_benchmark_dir_is_repo_anchored(tmp_path, monkeypatch):
     assert evaluate.call_args.args[1] == expected
 
 
+@pytest.mark.parametrize(("command", "task_ids"), [
+    ("l1", cli.L1_TASK_IDS), ("m2", cli.M2_TASK_IDS), ("m3", cli.M3_TASK_IDS),
+])
+@pytest.mark.parametrize("defect", [None, "partial", "missing_run", "duplicate", "wrong_task", "wrong_repeat"])
+def test_eval_cli_requires_exact_task_coverage(command, task_ids, defect, tmp_path, monkeypatch, sandbox_cli):
+    report_path = tmp_path / "report.json"
+    runs = [{"task_id": task_id, "repeat": 1} for task_id in task_ids]
+    total = len(runs)
+    if defect == "partial":
+        runs = runs[:1]
+        total = len(runs)
+    elif defect == "missing_run":
+        runs.pop()
+    elif defect == "duplicate":
+        runs[-1] = runs[0].copy()
+    elif defect == "wrong_task":
+        runs[-1]["task_id"] = "unrelated"
+    elif defect == "wrong_repeat":
+        runs[-1]["repeat"] = 2
+    report_path.write_text(json.dumps({
+        "runs": runs,
+        "summary": {
+            "n": total,
+            "pass_at_1": {"passed": total, "rate": 1},
+            "numeric_hallucination": {
+                "tasks": {"bad": 0, "rate": 0},
+                "claims": {"bad": 0, "rate": 0},
+            },
+        },
+    }), encoding="utf-8")
+    monkeypatch.setattr(cli, f"run_{command}_benchmark", Mock(return_value=(tmp_path / "submission.json", {})))
+    monkeypatch.setattr(cli.subprocess, "run", Mock())
+    monkeypatch.setattr(sys, "argv", ["agent_app", f"eval-{command}", "--output-dir", str(tmp_path)])
+
+    assert cli.main() == (0 if defect is None else 1)
+
+
 @pytest.mark.parametrize(
     "command, flags, repeats, evaluator, default_faults",
     [
@@ -229,6 +268,114 @@ def test_paired_eval_cli_parses_variant_options(command, flags, repeats, evaluat
     if command == "eval-m3-paired":
         assert options["fault_task_ids"] == default_faults
         assert options["benchmark_dir"] == cli.DEFAULT_BENCHMARK_DIR
+
+
+def _complete_route_b_report():
+    failures = (None, "SYNTAX_ERROR", "COLUMN_MISMATCH", "COLUMN_MISMATCH", "COLUMN_MISMATCH", "RESOURCE_LIMIT")
+    variants = {}
+    for name, slots, heals in (
+        ("self_heal_off", (1, None, None, None, None, None), (0, 0, 0, 0, 0, 0)),
+        ("self_heal_on", (1, 2, 2, 3, None, None), (0, 1, 1, 2, 1, 0)),
+    ):
+        variants[name] = {
+            "numeric_hallucination": {"tasks": {"bad": 0}, "claims": {"bad": 0}},
+            "runs": [
+                {"scenario_id": f"RB-{index:02d}", "repeat": 1, "first_pass_attempt": slot, "heal_count": heal,
+                 "reason_code": None if slot else failure, "verification_level": "sandbox_audited" if slot else None,
+                 "artifacts": []}
+                for index, (slot, heal, failure) in enumerate(zip(slots, heals, failures, strict=True), start=1)
+            ],
+        }
+    return {"status": "complete", "denominator": {"n": 6, "repeats": 1}, "variants": variants, "paired_deltas": {}}
+
+
+def _complete_m3_report(repeats, faults=("L3-06",)):
+    n = len(cli.M3_TASK_IDS) * repeats
+    variants = {}
+    for name in ("plan_retry_off", "plan_retry_on"):
+        retry_enabled = name == "plan_retry_on"
+        variants[name] = {
+            "n": n, "pass_at_1": {"passed": n if retry_enabled else n - len(faults) * repeats},
+            "heal_count_is_zero": True, "formal_latency": repeats >= 3,
+            "verification_levels": {"sandbox_audited": 0},
+            "numeric_hallucination": {"tasks": {"bad": 0}, "claims": {"bad": 0}},
+            "runs": [
+                {"task_id": task_id, "repeat": repeat,
+                 "first_pass_attempt": 1 if retry_enabled or task_id not in faults else None,
+                 "reason_code": "SCHEMA_INVALID" if not retry_enabled and task_id in faults else None,
+                 "plan_retry_count": int(retry_enabled and task_id in faults)}
+                for task_id in cli.M3_TASK_IDS for repeat in range(1, repeats + 1)
+            ],
+        }
+    return {
+        "status": "complete", "manifest": {"fault_task_ids": list(faults)}, "denominator": {"n": n, "repeats": repeats},
+        "variants": variants, "paired_deltas": {},
+    }
+
+
+@pytest.mark.parametrize("defect", [None, "incomplete", "missing_variant", "duplicate_case", "missing_repeat"])
+def test_route_b_gate_requires_both_variants_and_exact_pairs(defect, tmp_path, monkeypatch, sandbox_cli):
+    report = _complete_route_b_report()
+    if defect == "incomplete":
+        report["status"] = "incomplete"
+    elif defect == "missing_variant":
+        del report["variants"]["self_heal_off"]
+    elif defect == "duplicate_case":
+        runs = report["variants"]["self_heal_on"]["runs"]
+        runs[-1] = runs[0].copy()
+    elif defect == "missing_repeat":
+        report["variants"]["self_heal_on"]["runs"][0]["repeat"] = 2
+    monkeypatch.setattr(cli, "run_route_b_paired_eval", lambda **_: (tmp_path / "report.json", report))
+    monkeypatch.setattr(sys, "argv", ["agent_app", "eval-route-b", "--output-dir", str(tmp_path)])
+
+    assert cli.main() == (0 if defect is None else 1)
+
+
+@pytest.mark.parametrize("defect", [None, "under_three_rounds", "nonformal", "incomplete", "missing_variant", "duplicate_case"])
+def test_m3_paired_gate_requires_complete_formal_rounds(defect, tmp_path, monkeypatch, sandbox_cli):
+    repeats = 2 if defect == "under_three_rounds" else 3
+    report = _complete_m3_report(repeats)
+    if defect == "nonformal":
+        report["variants"]["plan_retry_on"]["formal_latency"] = False
+    elif defect == "incomplete":
+        report["status"] = "incomplete"
+    elif defect == "missing_variant":
+        del report["variants"]["plan_retry_off"]
+    elif defect == "duplicate_case":
+        runs = report["variants"]["plan_retry_on"]["runs"]
+        runs[-1] = runs[-2].copy()
+    monkeypatch.setattr(cli, "run_m3_paired_benchmark", lambda **_: (tmp_path / "report.json", report))
+    monkeypatch.setattr(sys, "argv", ["agent_app", "eval-m3-paired", "--output-dir", str(tmp_path), "--repeats", str(repeats)])
+
+    assert cli.main() == (0 if defect is None else 1)
+
+
+@pytest.mark.parametrize("defect", ["no_faults", "never_retried", "retried_when_off", "retried_without_fault"])
+def test_m3_paired_gate_requires_retries_only_for_injected_faults(defect):
+    report = _complete_m3_report(3, faults=() if defect == "no_faults" else ("L3-06",))
+    off, on = (report["variants"][name] for name in ("plan_retry_off", "plan_retry_on"))
+    if defect == "never_retried":
+        for run in on["runs"]:
+            run["plan_retry_count"] = 0
+    elif defect == "retried_when_off":
+        off["runs"][0]["plan_retry_count"] = 1
+    elif defect == "retried_without_fault":
+        on["runs"][0]["plan_retry_count"] = 1
+
+    assert not cli._m3_paired_gate(report)
+
+
+@pytest.mark.parametrize(("reason_code", "accepted"), [
+    ("SCHEMA_INVALID", True), ("COLUMN_MISMATCH", True), ("TYPE_ERROR", True), ("POLICY_DENIED", True),
+    ("INFRA_ERROR", False), ("TIMEOUT", False), ("PROVIDER_ERROR", False), ("BUDGET_EXHAUSTED", False),
+    ("CANCELLED", False), (None, False),
+])
+def test_m3_paired_gate_requires_plan_validation_failure_for_each_fault(reason_code, accepted):
+    report = _complete_m3_report(3)
+    failed = [run for run in report["variants"]["plan_retry_off"]["runs"] if run["first_pass_attempt"] is None]
+    failed[-1]["reason_code"] = reason_code
+
+    assert cli._m3_paired_gate(report) is accepted
 
 
 @pytest.mark.parametrize("extras", [(), ("corp_financials.csv",)])
@@ -356,7 +503,9 @@ def test_eval_m2_cli_requires_all_twelve_and_zero_hallucinations(
         ]
         assert check is True
         cli.SandboxExecutor.return_value.__exit__.assert_not_called()
-        report_path.write_text(json.dumps({"summary": {
+        report_path.write_text(json.dumps({"runs": [
+            {"task_id": task_id, "repeat": 1} for task_id in cli.M2_TASK_IDS[:total]
+        ], "summary": {
             "n": total,
             "pass_at_1": {"passed": passed, "rate": passed / total},
             "numeric_hallucination": {

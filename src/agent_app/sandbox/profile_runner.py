@@ -52,6 +52,7 @@ def run_profile_dataset(
     dataset_version: int | None = None,
     inputs_root: Path | None = None,
     timeout: float = config.TIMEOUT_PROFILE_SEC,
+    deadline_monotonic: float | None = None,
 ) -> ProfileRunResult:
     started = monotonic()
     record, raw_bytes = load_authorized_dataset_bytes(
@@ -94,9 +95,10 @@ def run_profile_dataset(
             dataset_id=record.dataset_id,
             dataset_version=record.version,
             timeout=timeout,
+            deadline_monotonic=deadline_monotonic,
         )
     except SandboxInfraError as exc:
-        raise ProfileExecutionError(exc.code, str(exc)) from exc
+        raise ProfileExecutionError(exc.code, str(exc), container_triggered=exc.container_triggered) from exc
 
     container_triggered = result.container_triggered or result.container_id is not None
     telemetry = result.telemetry()
@@ -112,10 +114,13 @@ def run_profile_dataset(
             code = {2: "INPUT_INVALID", 3: "RESOURCE_LIMIT"}.get(result.exit_code, code)
         hint = result.error_hint
         prefix = f"PROFILE_ERROR:{code}:".encode()
-        if code in ("INPUT_INVALID", "RESOURCE_LIMIT") and result.stderr.startswith(prefix):
-            message = result.stderr[len(prefix):].partition(b"\n")[0].strip()
-            if message:
-                hint = message[:512].decode("utf-8", errors="replace")
+        if code in ("INPUT_INVALID", "RESOURCE_LIMIT"):
+            for line in reversed(result.stderr.splitlines()):
+                if line.startswith(prefix):
+                    message = line[len(prefix):].strip()
+                    if message:
+                        hint = message[:512].decode("utf-8", errors="replace")
+                    break
         if (
             (result.error_code == "EXEC_ERROR" and code != result.error_code)
             or hint != result.error_hint
@@ -135,7 +140,9 @@ def run_profile_dataset(
     if profile.dataset_id != record.dataset_id:
         raise record_failure("SCHEMA_INVALID", "PROFILE dataset ID does not match the snapshot")
     store.put_cached_profile(record.sha256, profile.model_dump_json(), **cache_key)
-    return ProfileRunResult(profile, False, result.run_id, True, (monotonic() - started) * 1000, **telemetry)
+    return ProfileRunResult(
+        profile, False, result.run_id, container_triggered, (monotonic() - started) * 1000, **telemetry,
+    )
 
 
 _QUESTION_TOKEN = re.compile(r"[^\W_]+")

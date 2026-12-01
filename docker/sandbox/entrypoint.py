@@ -22,7 +22,9 @@ from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 from runtime_core import PROXY_ENV_KEYS
-from runtime_core.dsl_engine import DslExecutionError, DslInputError, DslLimitError, execute_dsl_job
+from runtime_core.dsl_engine import (
+    DslExecutionError, DslInputError, DslLimitError, execute_dsl_job, render_bar_chart,
+)
 from runtime_core.profile import (
     SUPPORTED_PARSER_PROFILES,
     ProfileInputError,
@@ -231,9 +233,6 @@ def python_run(ticket):
         if sha256(raw).hexdigest() != ticket["code_sha256"]:
             python_error("POLICY_DENIED", 2, "Candidate hash mismatch")
         candidate_source = raw.decode("utf-8")
-        if ticket["intent"]["result"]["kind"] == "chart":
-            prepare_matplotlib()
-
         spec = spec_from_file_location("sandbox_candidate", candidate_path)
         module = module_from_spec(spec)
         context = {
@@ -324,7 +323,14 @@ def audit_source(ticket):
         if action == "row_keys":
             fields = [spec["source_field"] for spec in ticket["key_specs"]]
         elif action == "disclosures":
-            fields = ("company_id", "period_end", "published_at")
+            required = ["company_id", "period_end", "published_at"]
+            fields = ticket.get("fields", required)
+            if (
+                not isinstance(fields, list)
+                or any(not isinstance(field, str) or not field.strip() for field in fields)
+                or not set(required).issubset(fields)
+            ):
+                raise TabularInputError("Invalid Excel disclosure audit fields")
         else:
             raise TabularInputError("Unsupported Excel audit action")
         with closing(iter_tabular_rows(
@@ -352,9 +358,7 @@ def audit_source(ticket):
         raise SystemExit(3) from None
 
 
-def main():
-    ticket = json.loads((JOB_DIR / "ticket.json").read_text(encoding="utf-8"))
-    mode = ticket["mode"]
+def _run_ticket(ticket, mode):
     if mode == "profile":
         # The one-shot profiler can accept a field up to the host's input byte limit.
         csv.field_size_limit(64 * MIB)
@@ -383,11 +387,13 @@ def main():
             message = " ".join(str(exc).splitlines())[:512]
             print(f"PROFILE_ERROR:{code}:{message}", file=sys.stderr)
             raise SystemExit(status) from None
-        emit_import_metric()
         return
 
     if mode == "audit_source":
         audit_source(ticket)
+    elif mode == "render_chart":
+        prepare_matplotlib()
+        render_bar_chart(ticket["plot_data"], OUT_DIR / "chart.png")
     elif mode == "smoke":
         prepare_matplotlib(measure_imports=False)
         SMOKE_ACTIONS[ticket["action"]](ticket)
@@ -418,7 +424,16 @@ def main():
         python_run(ticket)
     else:
         raise ValueError(f"Unknown ticket mode: {mode}")
-    emit_import_metric()
+
+
+def main():
+    ticket = json.loads((JOB_DIR / "ticket.json").read_text(encoding="utf-8"))
+    mode = ticket["mode"]
+    try:
+        _run_ticket(ticket, mode)
+    finally:
+        if mode in ("profile", "dsl_run", "python_run", "audit_source", "render_chart"):
+            emit_import_metric()
 
 
 if __name__ == "__main__":

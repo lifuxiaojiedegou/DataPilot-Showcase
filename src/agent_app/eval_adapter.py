@@ -116,14 +116,19 @@ def extract_extra_claims(answer: CompletedAnswer, result: dict, bundle: Verified
         seen.add(claim_id)
 
         expected_block = expected_blocks.get(claim_id)
+        tokens = [token for match in _PROSE_NUMBER.finditer(block.text) if (token := match["number"]) is not None]
         if (
             not block.evidence or expected_block is None
             or _evidence_keys(block.evidence) != _evidence_keys(expected_block.evidence)
         ):
-            extra.append({"claim_id": claim_id, "reason": "invalid_evidence"})
+            claim = {"claim_id": claim_id, "reason": "invalid_evidence"}
+            if tokens:
+                extra.extend({**claim, "value": token} for token in tokens)
+            else:
+                extra.append(claim)
+            continue
 
-        text_mismatch = expected_block is None or block.text != expected_block.text
-        tokens = [token for match in _PROSE_NUMBER.finditer(block.text) if (token := match["number"]) is not None]
+        text_mismatch = block.text != expected_block.text
         if text_mismatch and not tokens:
             extra.append({"claim_id": claim_id, "reason": "text_mismatch", "text": block.text})
         allowed_tokens = basis_tokens if claim_id == "basis" else set()
@@ -565,15 +570,26 @@ def _evaluation_run_details(outcome: GraphRunOutcome, store: RunStore) -> dict:
 
 def _experiment_manifest(executor: SandboxExecutor, image_id: str, budget_config: BudgetConfig | None) -> dict:
     budget = budget_config or BudgetConfig()
+    repo_root = Path(__file__).resolve().parents[2]
     commit = None
     try:
         with subprocess.Popen(
-            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[2],
+            ["git", "rev-parse", "HEAD"], cwd=repo_root,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="ascii",
         ) as git:
             revision, _ = git.communicate()
             if git.returncode == 0:
                 commit = revision.strip()
+    except OSError:
+        pass
+    git_dirty = None
+    try:
+        status = subprocess.run(
+            ["git", "status", "--porcelain"], cwd=repo_root,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+        )
+        if status.returncode == 0:
+            git_dirty = bool(status.stdout)
     except OSError:
         pass
     docker_version = sandbox_python_version = None
@@ -604,6 +620,7 @@ def _experiment_manifest(executor: SandboxExecutor, image_id: str, budget_config
         "global_timeout_ms": 180_000,
         "adapter_version": "m3_step_4",
         "code_commit": commit,
+        "git_dirty": git_dirty,
         "prompt_version": "offline_v1",
         "provider": "offline",
         "model_alias": "fixture",

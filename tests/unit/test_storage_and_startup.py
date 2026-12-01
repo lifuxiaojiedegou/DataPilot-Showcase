@@ -1,10 +1,12 @@
+import os
 import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
 from contextlib import ExitStack
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -18,6 +20,7 @@ from agent_app import config
 from agent_app.sandbox import executor as executor_module
 from agent_app.sandbox.executor import RunResult, SandboxExecutor, SandboxInfraError
 from agent_app.sandbox.policy import PolicyDenied
+from agent_app.sandbox.python_runner import _classify_result
 from agent_app.storage.db import RunStore
 
 
@@ -117,12 +120,19 @@ def test_startup_cleans_labeled_and_recorded_containers(store, tmp_path, make_ex
     staging = tmp_path / "staging"
     recorded_stage = staging / "recorded"
     pending_stage = staging / "pending"
+    orphaned_inputs = staging / "unrecorded" / "in"
+    failed_stage = staging / "failed"
     recorded_stage.mkdir(parents=True)
     pending_stage.mkdir()
+    orphaned_inputs.mkdir(parents=True)
+    failed_stage.mkdir()
+    (orphaned_inputs / "input.csv").write_text("secret\n123\n", encoding="utf-8")
     (recorded_stage / "result.json").write_text("{}", encoding="utf-8")
     store.create_run("recorded-run", session_id="session")
     store.attach_container("recorded-run", "recorded", recorded_stage)
     store.create_run("pending-run", session_id="session", staging_dir=pending_stage)
+    store.create_run("failed-run", session_id="session", staging_dir=failed_stage)
+    store.finish_run("failed-run", "FAILED", "TIMEOUT")
 
     fresh = make_executor(client, staging)
     assert not fresh.admission_open
@@ -141,8 +151,85 @@ def test_startup_cleans_labeled_and_recorded_containers(store, tmp_path, make_ex
         run = store.get_run(run_id)
         assert run["status"] == run["error_code"] == "INTERRUPTED"
         assert run["finished_at_utc"] is not None
-    assert not recorded_stage.exists()
-    assert not pending_stage.exists()
+        assert run["staging_dir"] is None
+    failed_run = store.get_run("failed-run")
+    assert (failed_run["status"], failed_run["staging_dir"]) == ("FAILED", None)
+    assert list(staging.iterdir()) == []
+
+
+def test_startup_rejects_orphaned_staging_link(store, tmp_path, make_executor):
+    client, _ = fake_docker()
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "keep.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+    link = staging / "orphaned-link"
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(link))
+    else:
+        link.symlink_to(outside, target_is_directory=True)
+    executor = make_executor(client, staging)
+
+    with pytest.raises(SandboxInfraError, match="Unsafe staging directory"):
+        executor.startup_cleanup(run_preflight=False)
+
+    assert not executor.admission_open
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+
+
+def test_startup_recovers_reserved_model_usage_without_losing_budget_charges(store, tmp_path, make_executor):
+    def reserve(run_id, attempt=1, stage="PLAN"):
+        return store.reserve_model_usage(
+            run_id=run_id, stage=stage, attempt=attempt, transport_retry=False,
+            provider="provider", model_alias="model", prompt_version="prompt", schema_version="schema",
+            pricing_version="price", input_tokens=100, output_tokens=50, upper_cost=Decimal("0.001"),
+            billed=True, enforce_daily_for_unbilled=False, check_budget=lambda *_: None,
+            clock=lambda: datetime(2026, 6, 1, tzinfo=UTC),
+        )[0]
+
+    reserve("model-only")
+    reserve("model-only", attempt=2)
+    reserve("healing-run", stage="SELF_HEAL")
+    reserve("succeeded-run")
+    finalized = reserve("completed-call")
+    store.finalize_model_usage(
+        finalized, run_id="completed-call", input_tokens=50, output_tokens=9,
+        input_tokens_observed=True, output_tokens_observed=True,
+        cost_usd=Decimal("0.0003"), billed=True, usage_source="provider", status="succeeded",
+    )
+    store.create_run("healing-run", session_id="session")
+    store.finish_run("healing-run", "FAILED", "COLUMN_MISMATCH")
+    store.create_run("succeeded-run", session_id="session")
+    store.finish_run("succeeded-run", "SUCCEEDED")
+    before = store.get_daily_model_usage("2026-06-01")
+    client, _ = fake_docker()
+    executor = make_executor(client, tmp_path / "staging")
+    executor.startup_cleanup(run_preflight=False)
+
+    for run_id in ("model-only", "healing-run", "succeeded-run"):
+        for row in store.get_run_model_usage(run_id)["rows"]:
+            assert (row["status"], row["usage_source"]) == ("uncertain", "estimated")
+            assert (row["input_tokens_observed"], row["output_tokens_observed"]) == (0, 0)
+            assert (row["input_tokens"], row["output_tokens"], row["cost_usd"]) == (100, 50, "0.001")
+    assert store.get_daily_model_usage("2026-06-01") == before == (5, Decimal("0.0043"))
+    interrupted = store.get_run("model-only")
+    assert (interrupted["status"], interrupted["attempt"], interrupted["error_code"], interrupted["error_hint"]) == (
+        "INTERRUPTED", 2, "INTERRUPTED", "Host exited during model request",
+    )
+    assert interrupted["finished_at_utc"] is not None
+    healed = store.get_run("healing-run")
+    assert (healed["session_id"], healed["status"], healed["attempt"], healed["error_code"]) == (
+        "session", "INTERRUPTED", 2, "INTERRUPTED",
+    )
+    assert healed["error_hint"] == "Host exited during model request"
+    assert healed["finished_at_utc"] is not None
+    assert store.get_run("succeeded-run")["status"] == "SUCCEEDED"
+    assert store.get_run("completed-call") is None
+    assert store.recover_orphaned_model_reservations() == []
 
 
 def test_startup_keeps_admission_closed_without_confirmed_removal(store, tmp_path, make_executor):
@@ -301,7 +388,7 @@ def safe_staging():
         pytest.param(True, True, id="confirmed-despite-kill-error"),
     ],
 )
-def test_run_timeout_keeps_reason_only_if_removal_confirmed(
+def test_run_timeout_preserves_telemetry_when_removal_fails(
     store, safe_staging, make_executor, monkeypatch, removable, kill_fails,
 ):
     client, add = fake_docker(removable=removable)
@@ -316,15 +403,18 @@ def test_run_timeout_keeps_reason_only_if_removal_confirmed(
     collected = Mock()
     monkeypatch.setattr(executor_module, "collect_outputs", collected)
     monkeypatch.setattr(executor_module, "verify_container_config", Mock())
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(executor_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
 
     def check_start():
         run, = store.list_unfinished_runs()
         assert run["container_id"] == container.id
         assert run["staging_dir"]
+        clock.now += 2
 
     container.start.side_effect = check_start
     result = sandbox.run_container(
-        {"mode": "smoke", "action": "probe_sleep"}, image_id="sha256:image", timeout=0,
+        {"mode": "smoke", "action": "probe_sleep"}, image_id="sha256:image", timeout=1,
     )
 
     collected.assert_not_called()
@@ -332,7 +422,7 @@ def test_run_timeout_keeps_reason_only_if_removal_confirmed(
     container.remove.assert_called_once_with(force=True)
     client.containers.get.assert_called_once_with(container.id)
     run = store.get_run(result.run_id)
-    assert result.timeout is removable
+    assert result.timeout
     assert result.cleanup_confirmed is removable
     if removable:
         assert result.error_code == run["error_code"] == "TIMEOUT"
@@ -344,6 +434,26 @@ def test_run_timeout_keeps_reason_only_if_removal_confirmed(
         assert run["status"] == "RUNNING"
         assert result.staging_dir.is_dir()
         assert not sandbox.admission_open
+
+
+@pytest.mark.parametrize(("oom_killed", "error_code", "python_code"), [
+    (False, "EXEC_ERROR", "TYPE_ERROR"), (True, "RESOURCE_LIMIT", "RESOURCE_LIMIT"),
+])
+def test_exit_137_uses_docker_oom_flag(safe_staging, make_executor, monkeypatch, oom_killed, error_code, python_code):
+    client, add = fake_docker()
+    sandbox = make_executor(client, safe_staging)
+    sandbox.startup_cleanup(run_preflight=False)
+    container = add("exited", labeled=False)
+    container.attrs["State"] = {"Running": False, "ExitCode": 137, "OOMKilled": oom_killed}
+    container.attach.return_value = (frame for frame in ())
+    client.containers.create.return_value = container
+    monkeypatch.setattr(executor_module, "verify_container_config", Mock())
+
+    result = sandbox.run_container({"mode": "python_run"}, image_id="sha256:image")
+
+    assert (result.exit_code, result.oom, result.error_code) == (137, oom_killed, error_code)
+    assert _classify_result(result)[0] == python_code
+    assert result.container_triggered and result.cleanup_confirmed
 
 
 def test_keyboard_interrupt_cancels_run_and_is_reraised(store, safe_staging, make_executor, monkeypatch):
@@ -452,6 +562,32 @@ def test_negative_timeout_is_denied_before_container_creation(safe_staging, make
         sandbox.run_container({"mode": "profile"}, image_id="sha256:image", timeout=-1)
     client.containers.create.assert_not_called()
     assert list(safe_staging.iterdir()) == []
+
+
+@pytest.mark.parametrize("expired_on_entry", [False, True])
+def test_absolute_deadline_prevents_late_container_start(safe_staging, make_executor, monkeypatch, expired_on_entry):
+    client, add = fake_docker()
+    sandbox = make_executor(client, safe_staging)
+    sandbox.startup_cleanup(run_preflight=False)
+    container = add("slow-create", labeled=False)
+    clock = SimpleNamespace(now=100.0)
+
+    def slow_create(**kwargs):
+        clock.now += 2
+        return container
+
+    client.containers.create.side_effect = slow_create
+    monkeypatch.setattr(executor_module, "verify_container_config", Mock())
+    monkeypatch.setattr(executor_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    result = sandbox.run_container(
+        {"mode": "profile"}, image_id="sha256:image", deadline_monotonic=100.0 if expired_on_entry else 101.0,
+    )
+    assert result.error_code == "TIMEOUT" and result.timeout
+    container.start.assert_not_called()
+    assert client.containers.create.call_count == int(not expired_on_entry)
+    if not expired_on_entry:
+        container.remove.assert_called_once_with(force=True)
+        container.kill.assert_not_called()
 
 
 def test_log_reader_keeps_head_and_tail_and_signals_combined_limit():

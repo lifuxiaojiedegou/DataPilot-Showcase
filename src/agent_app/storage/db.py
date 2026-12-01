@@ -1,10 +1,12 @@
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
+import os
 from pathlib import Path
 import sqlite3
+from typing import TypedDict
 
 from agent_app.schemas import Dataset
 
@@ -61,7 +63,9 @@ CREATE TABLE IF NOT EXISTS artifacts (
     created_at_utc TEXT NOT NULL,
     PRIMARY KEY (run_id, name)
 );
+"""
 
+_MODEL_USAGE_TABLE = """
 CREATE TABLE IF NOT EXISTS model_usage (
     usage_id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
@@ -77,14 +81,19 @@ CREATE TABLE IF NOT EXISTS model_usage (
     usage_source TEXT NOT NULL CHECK (usage_source IN ('provider', 'estimated', 'offline_fixture')),
     input_tokens INTEGER NOT NULL CHECK (input_tokens >= 0),
     output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
+    input_tokens_observed INTEGER NOT NULL CHECK (input_tokens_observed IN (0, 1)),
+    output_tokens_observed INTEGER NOT NULL CHECK (output_tokens_observed IN (0, 1)),
     cost_usd TEXT NOT NULL,
     billed INTEGER NOT NULL CHECK (billed IN (0, 1)),
-    status TEXT NOT NULL CHECK (status IN ('succeeded', 'failed', 'uncertain')),
+    status TEXT NOT NULL CHECK (status IN ('reserved', 'succeeded', 'failed', 'uncertain')),
     created_at_utc TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_model_usage_utc_day ON model_usage (utc_day);
-CREATE INDEX IF NOT EXISTS idx_model_usage_run_id ON model_usage (run_id);
 """
+
+_MODEL_USAGE_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_model_usage_utc_day ON model_usage (utc_day)",
+    "CREATE INDEX IF NOT EXISTS idx_model_usage_run_id ON model_usage (run_id)",
+)
 
 _DATASET_METADATA = {
     "stored_path": "TEXT",
@@ -97,6 +106,27 @@ _DATASET_METADATA = {
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _encode_model_cost(cost_usd: Decimal) -> str:
+    if not cost_usd.is_finite() or cost_usd < 0:
+        raise ValueError("Model usage cost must be finite and non-negative")
+    cost = format(cost_usd, "f") if cost_usd else "0"
+    return cost.rstrip("0").rstrip(".") if "." in cost else cost
+
+
+class ModelUsageSummary(TypedDict):
+    rows: list[sqlite3.Row]
+    call_count: int
+    input_tokens: int
+    output_tokens: int
+    observed_input_tokens: int | None
+    observed_output_tokens: int | None
+    cost_usd: Decimal
+    transport_retries: int
+    heal_round_calls: dict[int, int]
+    billed_calls: int
+    usage_sources: list[str]
 
 
 class RunStore:
@@ -114,7 +144,7 @@ class RunStore:
     def init_db(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
-            connection.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA)
+            connection.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + _MODEL_USAGE_TABLE)
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(datasets)")}
             for name, declaration in _DATASET_METADATA.items():
                 if name not in columns:
@@ -122,6 +152,33 @@ class RunStore:
             run_columns = {row["name"] for row in connection.execute("PRAGMA table_info(runs)")}
             if "published_dir" not in run_columns:
                 connection.execute("ALTER TABLE runs ADD COLUMN published_dir TEXT")
+            usage_columns = {row["name"] for row in connection.execute("PRAGMA table_info(model_usage)")}
+            if "input_tokens_observed" not in usage_columns:
+                connection.execute("ALTER TABLE model_usage RENAME TO model_usage_legacy")
+                connection.execute(_MODEL_USAGE_TABLE)
+                connection.execute(
+                    """
+                    INSERT INTO model_usage (
+                        usage_id, run_id, utc_day, stage, attempt, transport_retry, provider, model_alias,
+                        prompt_version, schema_version, pricing_version, usage_source, input_tokens,
+                        output_tokens, input_tokens_observed, output_tokens_observed, cost_usd,
+                        billed, status, created_at_utc
+                    )
+                    SELECT usage_id, run_id, utc_day, stage, attempt, transport_retry, provider, model_alias,
+                           prompt_version, schema_version, pricing_version, usage_source, input_tokens,
+                           output_tokens, observed, observed, cost_usd, billed, status, created_at_utc
+                    FROM (
+                        SELECT *, status != 'uncertain' AND (
+                            usage_source IN ('provider', 'offline_fixture')
+                            OR (status = 'failed' AND billed = 0 AND input_tokens = 0 AND output_tokens = 0)
+                        ) AS observed
+                        FROM model_usage_legacy
+                    )
+                    """
+                )
+                connection.execute("DROP TABLE model_usage_legacy")
+            for statement in _MODEL_USAGE_INDEXES:
+                connection.execute(statement)
 
     def register_dataset(
         self,
@@ -135,8 +192,12 @@ class RunStore:
         parser_profile_id: str = "csv_utf8_v1",
         sheet: str | None = None,
         media_type: str = "text/csv",
+        prepare_snapshot: Callable[[], None] | None = None,
     ) -> int:
         with self._connect() as connection:
+            if prepare_snapshot is not None:
+                connection.execute("BEGIN IMMEDIATE")
+                prepare_snapshot()
             row = connection.execute(
                 """
                 INSERT INTO datasets (
@@ -154,6 +215,25 @@ class RunStore:
                 ),
             ).fetchone()
             return row["version"]
+
+    def cleanup_unreferenced_snapshot(self, stored_path: Path, *, sha256: str | None = None) -> None:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            query = "SELECT stored_path FROM datasets WHERE stored_path IS NOT NULL"
+            rows = (
+                connection.execute(query + " AND sha256 = ?", (sha256,))
+                if sha256 is not None else connection.execute(query)
+            )
+            canonical_path = os.path.normcase(os.path.realpath(stored_path))
+            for row in rows:
+                registered_path = row["stored_path"]
+                try:
+                    same_snapshot = os.path.samefile(stored_path, registered_path)
+                except OSError:
+                    same_snapshot = os.path.normcase(os.path.realpath(registered_path)) == canonical_path
+                if same_snapshot:
+                    return
+            stored_path.unlink(missing_ok=True)
 
     def get_dataset(
         self, session_id: str, dataset_id: str, version: int | None = None
@@ -420,53 +500,142 @@ class RunStore:
                 "SELECT * FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
 
-    def record_model_usage(
-        self, *, run_id: str, utc_day: str, stage: str, attempt: int,
+    def reserve_model_usage(
+        self, *, run_id: str, stage: str, attempt: int,
         transport_retry: bool, provider: str, model_alias: str, prompt_version: str,
-        schema_version: str, pricing_version: str, usage_source: str, input_tokens: int,
-        output_tokens: int, cost_usd: Decimal, billed: bool, status: str,
-        created_at_utc: str | None = None,
-    ) -> int:
-        if not cost_usd.is_finite() or cost_usd < 0:
-            raise ValueError("Model usage cost must be finite and non-negative")
-        cost = format(cost_usd, "f") if cost_usd else "0"
-        if "." in cost:
-            cost = cost.rstrip("0").rstrip(".")
+        schema_version: str, pricing_version: str, input_tokens: int, output_tokens: int,
+        upper_cost: Decimal, billed: bool, enforce_daily_for_unbilled: bool,
+        check_budget: Callable[[ModelUsageSummary, tuple[int, Decimal]], None],
+        clock: Callable[[], datetime],
+    ) -> tuple[int, str]:
+        cost = _encode_model_cost(upper_cost)
         with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            now = clock()
+            utc_day = now.date().isoformat()
+            run_usage = self._get_run_model_usage(connection, run_id)
+            daily_usage = (
+                self._get_daily_model_usage(connection, utc_day, billed_only=not enforce_daily_for_unbilled)
+                if billed or enforce_daily_for_unbilled else (0, Decimal(0))
+            )
+            check_budget(run_usage, daily_usage)
             row = connection.execute(
                 """
                 INSERT INTO model_usage (
                     run_id, utc_day, stage, attempt, transport_retry, provider, model_alias,
                     prompt_version, schema_version, pricing_version, usage_source, input_tokens,
-                    output_tokens, cost_usd, billed, status, created_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    output_tokens, input_tokens_observed, output_tokens_observed, cost_usd, billed,
+                    status, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'estimated', ?, ?, 0, 0, ?, ?, 'reserved', ?)
                 RETURNING usage_id
                 """,
                 (
                     run_id, utc_day, stage, attempt, transport_retry, provider, model_alias,
-                    prompt_version, schema_version, pricing_version, usage_source, input_tokens,
-                    output_tokens, cost, billed, status, created_at_utc or _utc_now(),
+                    prompt_version, schema_version, pricing_version, input_tokens,
+                    output_tokens, cost, billed, now.isoformat(),
                 ),
             ).fetchone()
-            return row["usage_id"]
+            return row["usage_id"], utc_day
+
+    def finalize_model_usage(
+        self, usage_id: int, *, run_id: str, input_tokens: int, output_tokens: int,
+        input_tokens_observed: bool, output_tokens_observed: bool, cost_usd: Decimal,
+        billed: bool, usage_source: str, status: str,
+    ) -> None:
+        if status not in {"succeeded", "failed", "uncertain"}:
+            raise ValueError("Invalid final model usage status")
+        with self._connect() as connection:
+            updated = connection.execute(
+                """
+                UPDATE model_usage
+                SET input_tokens = ?, output_tokens = ?, input_tokens_observed = ?, output_tokens_observed = ?,
+                    cost_usd = ?, billed = ?, usage_source = ?, status = ?
+                WHERE usage_id = ? AND run_id = ? AND status = 'reserved'
+                """,
+                (
+                    input_tokens, output_tokens, input_tokens_observed, output_tokens_observed,
+                    _encode_model_cost(cost_usd), billed, usage_source, status, usage_id, run_id,
+                ),
+            ).rowcount
+            if updated != 1:
+                raise ValueError("Model usage reservation was not found")
+
+    def cancel_model_usage(self, usage_id: int, *, run_id: str) -> None:
+        with self._connect() as connection:
+            removed = connection.execute(
+                "DELETE FROM model_usage WHERE usage_id = ? AND run_id = ? AND status = 'reserved'",
+                (usage_id, run_id),
+            ).rowcount
+            if removed != 1:
+                raise ValueError("Model usage reservation was not found")
+
+    def recover_orphaned_model_reservations(self) -> list[str]:
+        now = _utc_now()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            recovered = connection.execute(
+                """
+                SELECT run_id, MAX(CASE WHEN stage = 'SELF_HEAL' THEN attempt + 1 ELSE attempt END) AS attempt
+                FROM model_usage
+                WHERE status = 'reserved' GROUP BY run_id ORDER BY run_id
+                """
+            ).fetchall()
+            connection.execute(
+                """
+                UPDATE model_usage SET status = 'uncertain', usage_source = 'estimated',
+                    input_tokens_observed = 0, output_tokens_observed = 0
+                WHERE status = 'reserved'
+                """
+            )
+            # Reservations have no session ID. A model-only run has no dataset or session to recover.
+            connection.executemany(
+                """
+                INSERT INTO runs (
+                    run_id, session_id, status, attempt, error_code, error_hint,
+                    created_at_utc, updated_at_utc, finished_at_utc
+                ) VALUES (?, '', 'INTERRUPTED', ?, 'INTERRUPTED', 'Host exited during model request', ?, ?, ?)
+                ON CONFLICT (run_id) DO UPDATE SET
+                    status = 'INTERRUPTED', attempt = MAX(runs.attempt, excluded.attempt),
+                    error_code = 'INTERRUPTED', error_hint = excluded.error_hint,
+                    updated_at_utc = excluded.updated_at_utc, finished_at_utc = excluded.finished_at_utc
+                WHERE runs.status != 'SUCCEEDED'
+                    AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.run_id = runs.run_id)
+                """,
+                ((row["run_id"], row["attempt"], now, now, now) for row in recovered),
+            )
+        return [row["run_id"] for row in recovered]
 
     def get_daily_model_usage(self, utc_day: str, *, billed_only: bool = True) -> tuple[int, Decimal]:
+        with self._connect() as connection:
+            return self._get_daily_model_usage(connection, utc_day, billed_only=billed_only)
+
+    @staticmethod
+    def _get_daily_model_usage(
+        connection: sqlite3.Connection, utc_day: str, *, billed_only: bool,
+    ) -> tuple[int, Decimal]:
         query = "SELECT cost_usd FROM model_usage WHERE utc_day = ?"
         if billed_only:
             query += " AND billed = 1"
-        with self._connect() as connection:
-            rows = connection.execute(query, (utc_day,)).fetchall()
+        rows = connection.execute(query, (utc_day,)).fetchall()
         return len(rows), sum((Decimal(row["cost_usd"]) for row in rows), Decimal(0))
 
-    def get_run_model_usage(self, run_id: str) -> dict[str, object]:
+    def get_run_model_usage(self, run_id: str) -> ModelUsageSummary:
         with self._connect() as connection:
-            rows = connection.execute(
-                "SELECT * FROM model_usage WHERE run_id = ? ORDER BY usage_id", (run_id,),
-            ).fetchall()
+            return self._get_run_model_usage(connection, run_id)
+
+    @staticmethod
+    def _get_run_model_usage(connection: sqlite3.Connection, run_id: str) -> ModelUsageSummary:
+        rows = connection.execute(
+            "SELECT * FROM model_usage WHERE run_id = ? ORDER BY usage_id", (run_id,),
+        ).fetchall()
+        input_tokens = sum(row["input_tokens"] for row in rows)
+        output_tokens = sum(row["output_tokens"] for row in rows)
         return {
             "call_count": len(rows),
-            "input_tokens": sum(row["input_tokens"] for row in rows),
-            "output_tokens": sum(row["output_tokens"] for row in rows),
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "observed_input_tokens": input_tokens if all(row["input_tokens_observed"] for row in rows) else None,
+            "observed_output_tokens": output_tokens if all(row["output_tokens_observed"] for row in rows) else None,
             "cost_usd": sum((Decimal(row["cost_usd"]) for row in rows), Decimal(0)),
             "transport_retries": sum(row["transport_retry"] for row in rows),
             "heal_round_calls": dict(Counter(row["attempt"] for row in rows if row["stage"] == "SELF_HEAL")),
@@ -562,21 +731,30 @@ class RunStore:
                 ((now, now, run_id, expected_attempt, expected_attempt) for run_id in run_ids),
             )
 
-    def list_interrupted_staging(self) -> list[sqlite3.Row]:
+    def list_finished_staging(self) -> list[sqlite3.Row]:
         with self._connect() as connection:
             return connection.execute(
                 """SELECT run_id, staging_dir FROM runs
-                WHERE status = 'INTERRUPTED' AND staging_dir IS NOT NULL"""
+                WHERE status != 'RUNNING' AND staging_dir IS NOT NULL"""
             ).fetchall()
 
-    def clear_interrupted_staging(self, run_ids: Iterable[str]) -> None:
+    def clear_finished_staging(self, run_ids: Iterable[str]) -> None:
         now = _utc_now()
         with self._connect() as connection:
             connection.executemany(
                 """UPDATE runs SET staging_dir = NULL, updated_at_utc = ?
-                WHERE run_id = ? AND status = 'INTERRUPTED'""",
+                WHERE run_id = ? AND status != 'RUNNING' AND staging_dir IS NOT NULL""",
                 ((now, run_id) for run_id in run_ids),
             )
+
+    def list_succeeded_publications(self) -> list[sqlite3.Row]:
+        with self._connect() as connection:
+            return connection.execute(
+                """
+                SELECT run_id, published_dir FROM runs
+                WHERE status = 'SUCCEEDED' AND published_dir IS NOT NULL
+                """
+            ).fetchall()
 
     def list_interrupted_publications(self) -> list[sqlite3.Row]:
         with self._connect() as connection:

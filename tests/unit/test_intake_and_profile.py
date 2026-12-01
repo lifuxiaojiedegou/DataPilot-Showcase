@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -21,6 +22,7 @@ from agent_app.storage.db import RunStore
 from agent_app.storage.intake import (
     IntakeError,
     ingest_csv,
+    ingest_dataset,
     load_authorized_dataset_bytes,
 )
 
@@ -99,6 +101,27 @@ def test_intake_accepts_mz_csv_header(store, tmp_path):
     assert record.stored_path.read_bytes() == data
 
 
+def test_xlsx_default_dataset_id_includes_selected_sheet(store, tmp_path):
+    workbook = tmp_path / "book.xlsx"
+    workbook.write_bytes(b"PK\x03\x04opaque workbook data")
+    inputs = tmp_path / "inputs"
+    checksum = hashlib.sha256(workbook.read_bytes()).hexdigest()
+
+    default = ingest_dataset(workbook, store, inputs, session_id="alice")
+    first = ingest_dataset(workbook, store, inputs, session_id="alice", sheet="First")
+    second = ingest_dataset(workbook, store, inputs, session_id="alice", sheet="Second")
+    explicit = ingest_dataset(workbook, store, inputs, session_id="alice", dataset_id="custom", sheet="Second")
+
+    assert default.dataset_id == f"ds_{checksum[:12]}"
+    for record in (first, second):
+        digest = hashlib.sha256(f"{checksum}\x00{record.sheet}".encode("utf-8")).hexdigest()
+        assert record.dataset_id == f"ds_{digest[:12]}"
+        assert store.get_dataset("alice", record.dataset_id)["sheet"] == record.sheet
+        assert record.version == 1
+    assert first.dataset_id != second.dataset_id and explicit.dataset_id == "custom"
+    assert list(inputs.iterdir()) == [default.stored_path]
+
+
 @pytest.mark.parametrize("existing_snapshot", [False, True])
 def test_intake_rolls_back_new_snapshot_on_db_failure(store, tmp_path, monkeypatch, existing_snapshot):
     source = tmp_path / "data.csv"
@@ -108,12 +131,58 @@ def test_intake_rolls_back_new_snapshot_on_db_failure(store, tmp_path, monkeypat
     if existing_snapshot:
         record = ingest_csv(source, store, inputs, session_id="alice")
         expected = [record.stored_path]
-    monkeypatch.setattr(store, "register_dataset", Mock(side_effect=sqlite3.OperationalError("DB failure")))
+    register = store.register_dataset
+
+    def fail_after_snapshot(*args, prepare_snapshot, **kwargs):
+        def prepare_and_fail():
+            prepare_snapshot()
+            raise sqlite3.OperationalError("DB failure")
+
+        return register(*args, prepare_snapshot=prepare_and_fail, **kwargs)
+
+    monkeypatch.setattr(store, "register_dataset", fail_after_snapshot)
 
     with pytest.raises(sqlite3.OperationalError, match="DB failure"):
         ingest_csv(source, store, inputs, session_id="bob")
 
     assert list(inputs.iterdir()) == expected
+
+
+def test_intake_rollback_keeps_a_snapshot_committed_by_another_session(store, tmp_path, monkeypatch):
+    source = tmp_path / "data.csv"
+    content = b"name\natlas\n"
+    source.write_bytes(content)
+    inputs = tmp_path / "inputs"
+    concurrent = RunStore(store.path)
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute(
+            """
+            CREATE TRIGGER reject_alice BEFORE INSERT ON datasets
+            WHEN NEW.session_id = 'alice'
+            BEGIN SELECT RAISE(ABORT, 'alice insert failed'); END
+            """
+        )
+    cleanup = store.cleanup_unreferenced_snapshot
+
+    def commit_other_session_before_cleanup(stored_path, *, sha256):
+        # Bob sees the hard link after Alice's transaction fails, before it is cleaned up.
+        assert stored_path.is_file()
+        legacy_path = inputs.with_name("INPUTS") / stored_path.name
+        if not legacy_path.is_file():
+            legacy_path = inputs / ".." / inputs.name / stored_path.name
+        assert str(legacy_path) != str(stored_path)
+        concurrent.register_dataset("bob", "shared", sha256, legacy_path, len(content), source.name)
+        cleanup(stored_path, sha256=sha256)
+
+    monkeypatch.setattr(store, "cleanup_unreferenced_snapshot", commit_other_session_before_cleanup)
+
+    with pytest.raises(sqlite3.IntegrityError, match="alice insert failed"):
+        ingest_csv(source, store, inputs, session_id="alice", dataset_id="shared")
+
+    row = concurrent.get_dataset("bob", "shared")
+    assert Path(row["stored_path"]).read_bytes() == content
+    assert list(inputs.iterdir()) == [inputs.resolve() / Path(row["stored_path"]).name]
+    assert store.get_dataset("alice", "shared") is None
 
 
 def test_intake_and_authorized_load_reject_reparse_inputs_root(store, tmp_path):
@@ -407,14 +476,14 @@ def test_profile_runner_authorizes_and_verifies_before_cache_lookup(store, tmp_p
         assert kwargs == {
             "image_id": image_id, "inputs": {"dataset.csv": raw},
             "session_id": "alice", "dataset_id": "sales", "dataset_version": record.version,
-            "timeout": config.TIMEOUT_PROFILE_SEC,
+            "timeout": config.TIMEOUT_PROFILE_SEC, "deadline_monotonic": None,
         }
         profile = profiler.profile_csv_path(
             source, dataset_id=ticket["dataset_id"], profile_id=ticket["profile_id"],
         )
         data = json.dumps(profile).encode()
         return RunResult(
-            run_id="run", image_digest=image_id, exit_code=0,
+            run_id="run", image_digest=image_id, exit_code=0, container_triggered=True,
             outputs={"result.json": CollectedOutput(data, hashlib.sha256(data).hexdigest(), profile)},
         )
 
@@ -469,7 +538,10 @@ def test_profile_runner_maps_container_failure(store, tmp_path, exit_code, execu
     executor.run_container.return_value = RunResult(
         run_id="run", image_digest="sha256:image", exit_code=exit_code,
         error_code=executor_code, error_hint="Execution failed",
-        stderr=f"PROFILE_ERROR:{profile_code}:Detailed failure\n".encode() if executor_code == "EXEC_ERROR" else b"",
+        stderr=(
+            f"Other stderr\nPROFILE_ERROR:{profile_code}:Detailed failure\nSANDBOX_METRIC:python_import_ms=2.5\n".encode()
+            if executor_code == "EXEC_ERROR" else b""
+        ),
     )
     with pytest.raises(ProfileExecutionError) as error:
         run_profile_dataset(executor, store, "sha256:image", session_id="alice", dataset_id=record.dataset.id)
