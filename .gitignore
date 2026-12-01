@@ -17,6 +17,7 @@ build/
 # Frontend (M4)
 node_modules/
 .vite/
+*.tsbuildinfo
 
 # Local secrets & runtime artifacts
 .env
@@ -25,6 +26,7 @@ node_modules/
 *.db
 *.sqlite
 *.sqlite3
+!src/agent_app/rag/assets/chroma_index/*.sqlite3
 *.sqlite-*
 logs/
 tmp/

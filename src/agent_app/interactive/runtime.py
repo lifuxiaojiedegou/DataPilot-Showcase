@@ -167,7 +167,7 @@ class InteractiveRuntime:
     def __init__(
         self, *, executor: SandboxExecutor, store: RunStore, image_id: str, planner: PlannerProvider,
         checkpoint_db_path: Path, published_root: Path, logs_root: Path, inputs_root: Path | None = None,
-        execution_slot: ExecutionSlot | None = None, **graph_options,
+        execution_slot: ExecutionSlot | None = None, rag_retriever=None, **graph_options,
     ) -> None:
         self.executor = executor
         self.store = store
@@ -178,6 +178,7 @@ class InteractiveRuntime:
         self.logs_root = logs_root
         self.inputs_root = inputs_root
         self.execution_slot = execution_slot if execution_slot is not None else ExecutionSlot()
+        self.rag_retriever = rag_retriever
         self._graph_options = graph_options
         self._commands: SimpleQueue = SimpleQueue()
         self._worker_thread: Thread | None = None
@@ -386,6 +387,7 @@ class InteractiveRuntime:
         authorized_period_end_overrides: frozenset[str] = frozenset(),
         parent_run_id: str | None = None,
         rag_excerpts: Sequence[dict[str, str]] = (),
+        rag_enabled: bool = False,
         authorize_python: bool = False,
         replay_plan: PlanOut | PythonIntent | None = None,
     ) -> RunHandle:
@@ -412,10 +414,16 @@ class InteractiveRuntime:
                 )
                 if authorize_python:
                     authorized_python_approvals = frozenset({f"approval_{job.run_id}"})
+                effective_excerpts = tuple(dict(excerpt) for excerpt in rag_excerpts)
+                if rag_enabled and not effective_excerpts:
+                    if self.rag_retriever is None:
+                        raise RuntimeError("Offline dictionary RAG is not loaded")
+                    hits = self.rag_retriever.retrieve(question, top_k=3)
+                    effective_excerpts = tuple(hit.to_excerpt() for hit in hits)
                 options = _RunOptions(
                     authorized_python_approvals=frozenset(authorized_python_approvals),
                     authorized_period_end_overrides=frozenset(authorized_period_end_overrides),
-                    rag_excerpts=tuple(dict(excerpt) for excerpt in rag_excerpts),
+                    rag_excerpts=effective_excerpts,
                     replay_plan=replay_plan.model_copy(deep=True) if replay_plan is not None else None,
                 )
                 return self._launch(job, lambda: self._run_graph(job, question, refs, options=options))
@@ -804,15 +812,18 @@ class InteractiveRuntime:
                 self._graph.update_state(
                     config, {"summary": summary.model_dump(mode="json")}, as_node="SAVE_SUMMARY",
                 )
+        rag_sources = [str(item["document_id"]) for item in options.rag_excerpts] if options.rag_excerpts else []
         self.store.update_run_metadata(
             job.run_id, route=route, verification_level=verification_level, outcome_kind=kind,
             answer_json=outcome.answer.model_dump_json() if outcome.answer is not None else None,
             trace_path=outcome.trace_path,
+            rag_sources_json=json.dumps(rag_sources, ensure_ascii=False) if rag_sources else None,
         )
         if status == "PAUSED":
             self.store.finish_run(job.run_id, "SUCCEEDED")
             self._emit(job.run_id, "clarification", "CLARIFY", "PAUSED", prompt.model_dump(mode="json"))
         self._emit(job.run_id, "terminal", "CLARIFY" if status == "PAUSED" else None, status, {
             **payload, "outcome_kind": kind, "route": route,
+            **({"rag_sources": rag_sources} if rag_sources else {}),
         })
         return outcome

@@ -1,0 +1,103 @@
+{
+  "corpus_version": "dict_corpus_v1",
+  "documents": [
+    {
+      "document_id": "finance.disclosure-asof.v1",
+      "title": "财报披露时点与防前视规则",
+      "category": "financial_basis",
+      "keywords": ["published_at", "period_end", "as_of", "防前视", "财报披露", "时点对齐"],
+      "text": "右表同时包含 period_end 与 published_at 时，默认禁止按 period_end 做 as-of 对齐，必须使用 published_at <= as_of 且受容差约束；未披露财报不得提前可见。仅绑定运行且用户显式确认的 period_end_override_id 可豁免，并标示 look_ahead_override 高危警告。"
+    },
+    {
+      "document_id": "finance.sharpe.v1",
+      "title": "年化夏普比率与无风险利率对齐",
+      "category": "financial_metric",
+      "keywords": ["sharpe", "夏普比率", "risk_free_daily", "ddof=1", "252", "超额收益"],
+      "text": "夏普比率仅取相邻有效交易日简单收益，按收益结束日与同币种无风险收益对齐：sqrt(K) * mean(r - rf) / std(r - rf, ddof=1)，模拟日频 K=252。需披露有效收益天数与覆盖率；仅用户显式允许时使用零利率，std <= 1e-12 或样本不足时指标标为 unavailable。"
+    },
+    {
+      "document_id": "finance.max-drawdown.v1",
+      "title": "最大回撤与峰谷日期口径",
+      "category": "financial_metric",
+      "keywords": ["max_drawdown", "最大回撤", "峰日", "谷日", "running_max"],
+      "text": "最大回撤要求清洗后净值序列每点严格大于 0，计算 max(1 - W_t / running_max(W)_t) 并输出非负比例。正回撤并列时取最早谷日及不晚于谷日的最早对应峰日；单调不降时回撤为 0，峰谷均取首个有效观测日。"
+    },
+    {
+      "document_id": "finance.cumulative-cagr.v1",
+      "title": "累计收益与交易日跨度 CAGR",
+      "category": "financial_metric",
+      "keywords": ["cumulative_return", "annualized_return", "cagr", "累计收益", "年化收益", "净值"],
+      "text": "区间累计收益为 P_end / P_start - 1（Decimal 域计算）；CAGR 为 (P_end / P_start)^(K/N) - 1，N 为首末有效观测间的完整交易日历跨度（含末日不含首日），允许中间缺日但须披露 N、原始缺失交易日数及显式剔除尖峰数。"
+    },
+    {
+      "document_id": "finance.trading-calendar.v1",
+      "title": "模拟交易日历、波动率与收益覆盖率",
+      "category": "financial_basis",
+      "keywords": ["trading_calendar", "交易日历", "年化波动率", "annual_volatility", "覆盖率", "缺日"],
+      "text": "以多资产日期并集构成模拟交易日历，周末或全市场休市天不计缺日。年化波动率取相邻有效交易日简单收益的样本标准差（ddof=1）乘 sqrt(K)。缺日和剔除观测不跨缺口拼接收益，收益覆盖率为有效收益期数除以完整日历相邻区间数。"
+    },
+    {
+      "document_id": "finance.pearson-corr.v1",
+      "title": "资产与基准收益 Pearson 相关系数",
+      "category": "financial_metric",
+      "keywords": ["pearson_correlation", "相关系数", "相关性", "benchmark", "基准收益"],
+      "text": "Pearson 相关分别在公共交易日历上计算资产与基准的相邻有效简单日收益，按收益结束日精确内连接后计算相关系数并披露配对交易日数；样本不足或任一序列近零方差时返回空。"
+    },
+    {
+      "document_id": "finance.isolated-spike.v1",
+      "title": "行情邻日孤立上尖峰判定规则",
+      "category": "data_quality",
+      "keywords": ["calendar_neighbor_spike", "孤立上尖峰", "1.30", "异常点", "iqr", "mad"],
+      "text": "邻日孤立上尖峰仅当同一资产在当日及交易日历紧邻的前、后两个交易日均有有效观测，且当日净值分别严格超过前后两侧 1.30 倍时成立。紧邻缺日、连续拉升、向下尖峰或仅越一侧均保留；默认标记，仅显式计划允许剔除。"
+    },
+    {
+      "document_id": "finance.roe.v1",
+      "title": "单季 ROE 与非正权益边界",
+      "category": "financial_metric",
+      "keywords": ["roe", "净资产收益率", "平均权益", "zero_denominator", "nonpositive_equity"],
+      "text": "单季 ROE 为当季净利润除以期初与期末权益算术平均，不自动年化，要求同公司、合并范围、归属、币种与单位。平均权益为零发布 undefined/zero_denominator；期初或期末任一非正且均值非零时发布指标级 unavailable/nonpositive_equity，不输出无意义 ROE。"
+    },
+    {
+      "document_id": "finance.ratios-growth.v1",
+      "title": "财务比率与跨期同比环比口径",
+      "category": "financial_metric",
+      "keywords": ["current_ratio", "debt_asset_ratio", "net_margin", "流动比率", "资产负债率", "净利率", "同比", "环比", "period_shift"],
+      "text": "流动比率、资产负债率与净利率均要求同口径分子分母；营收同比和环比分别对比过去 4 季与 1 季，按 current/base - 1 计算，基期缺失、尚未披露或非正时不计算，严禁用 0 替代缺失值。"
+    },
+    {
+      "document_id": "business.orders-dedup.v1",
+      "title": "业务订单去重与缺失值口径",
+      "category": "business_basis",
+      "keywords": ["deduplicate", "去重", "ingest_seq", "重复订单", "缺失", "未知"],
+      "text": "订单明细默认保留原行；显式去重时按 order_id 分组并按 ingest_seq 升序保留最早导入的首行，同时记录删除行数。金额为空不进均值分母，严禁默认用 0 填补；地区为空仅在显式计划指定时归入「未知」。"
+    },
+    {
+      "document_id": "business.net-revenue.v1",
+      "title": "业务订单未退款汇总与退款归属",
+      "category": "business_basis",
+      "keywords": ["净收入", "退款", "is_refunded", "未退款", "品类", "金额合计"],
+      "text": "未退款订单金额按 is_refunded=false 筛选后对有效金额求和（元）；涉及跨月退款归属等歧义问题时，交互模式通过 LangGraph interrupt 暂停并由用户确认口径后以新 run_id 续跑。"
+    },
+    {
+      "document_id": "corp.c01.footnote.v1",
+      "title": "合成公司 C01 财报附注口径",
+      "category": "company_footnote",
+      "keywords": ["c01", "合并范围", "人民币", "cny", "披露日", "附注"],
+      "text": "合成样例公司 C01 财报采用人民币（CNY）合并口径，单季净利润与期末权益均按归属母公司口径列报；回测截至 2024-03-31 时，2024Q1 财报尚未披露，须返回 unavailable/no_published_report。"
+    },
+    {
+      "document_id": "corp.c10.footnote.v1",
+      "title": "合成公司 C10 权益抵消附注说明",
+      "category": "company_footnote",
+      "keywords": ["c10", "平均权益为零", "zero_denominator", "roe", "附注"],
+      "text": "合成样例公司 C10 在 2025Q3 末与 2025Q4 末权益一负一正且算术平均恰好为零，单季 ROE 无定义，必须保留两期原值与真实平均值并发布 undefined/zero_denominator 边界。"
+    },
+    {
+      "document_id": "governance.verification-levels.v1",
+      "title": "结果验证分级与受审边界说明",
+      "category": "governance",
+      "keywords": ["verified_dsl", "sandbox_audited", "路径b", "自定义python", "证据引用"],
+      "text": "路径 A 通过固定版本受审 DSL 容器执行一次并发布 verified_dsl；路径 B 仅在显式单次授权下运行受限 Python 容器，校验结构、来源与声明不变量并发布 sandbox_audited。所有发布结论由宿主模板从登记工件渲染，零无证数字。"
+    }
+  ]
+}

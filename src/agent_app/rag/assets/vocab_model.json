@@ -1,0 +1,27 @@
+{
+  "model_version": "local_lexhash_v1",
+  "dim": 128,
+  "hash_offset": 32,
+  "seed": "agent-research-m4-lexhash-v1",
+  "concept_weight": 3.5,
+  "bigram_weight": 1.2,
+  "token_weight": 1.0,
+  "concepts": {
+    "0": ["夏普", "sharpe", "无风险", "risk_free", "超额收益"],
+    "1": ["最大回撤", "max_drawdown", "回撤", "峰日", "谷日", "running_max"],
+    "2": ["累计收益", "cumulative_return", "cagr", "年化收益", "annualized_return", "净值"],
+    "3": ["年化波动率", "annual_volatility", "波动率", "ddof", "标准差"],
+    "4": ["pearson", "相关系数", "相关性", "基准", "benchmark"],
+    "5": ["roe", "净资产收益率", "平均权益", "期初权益", "期末权益", "非正权益"],
+    "6": ["披露", "published_at", "防前视", "前视", "asof", "时点对齐", "period_end", "look_ahead"],
+    "7": ["交易日历", "缺日", "覆盖率", "相邻交易日", "calendar"],
+    "8": ["孤立上尖峰", "尖峰", "1.30", "spike", "异常点", "iqr", "mad"],
+    "9": ["营收同比", "同比", "环比", "period_shift", "跨期", "基期"],
+    "10": ["流动比率", "current_ratio", "资产负债率", "debt_asset_ratio", "净利率", "net_margin"],
+    "11": ["去重", "deduplicate", "ingest_seq", "重复订单"],
+    "12": ["退款", "is_refunded", "净收入", "订单", "实付", "品类", "地区"],
+    "13": ["缺失", "空值", "null", "fillna", "未知", "分母"],
+    "14": ["c01", "c03", "c04", "c07", "c10", "附注", "合并范围", "归属母公司", "币种"],
+    "15": ["sandbox_audited", "verified_dsl", "路径b", "自定义python", "不变量", "证据"]
+  }
+}

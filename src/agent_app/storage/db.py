@@ -147,7 +147,7 @@ _DATASET_METADATA = {
 
 _RUN_METADATA_COLUMNS = (
     "published_dir", "thread_id", "question", "parent_run_id", "route",
-    "verification_level", "outcome_kind", "answer_json", "trace_path",
+    "verification_level", "outcome_kind", "answer_json", "trace_path", "rag_sources_json",
 )
 
 
@@ -953,17 +953,19 @@ class RunStore:
         outcome_kind: str | None = None,
         answer_json: str | None = None,
         trace_path: str | Path | None = None,
+        rag_sources_json: str | None = None,
     ) -> None:
         with self._connect() as connection:
             update = connection.execute(
                 """
                 UPDATE runs SET route = COALESCE(?, route), verification_level = COALESCE(?, verification_level),
                     outcome_kind = COALESCE(?, outcome_kind), answer_json = COALESCE(?, answer_json),
-                    trace_path = COALESCE(?, trace_path), updated_at_utc = ?
+                    trace_path = COALESCE(?, trace_path), rag_sources_json = COALESCE(?, rag_sources_json),
+                    updated_at_utc = ?
                 WHERE run_id = ?
                 """,
                 (route, verification_level, outcome_kind, answer_json,
-                 str(trace_path) if trace_path is not None else None, _utc_now(), run_id),
+                 str(trace_path) if trace_path is not None else None, rag_sources_json, _utc_now(), run_id),
             )
             if update.rowcount != 1:
                 raise LookupError(f"Unknown run {run_id}")

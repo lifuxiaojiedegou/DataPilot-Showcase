@@ -104,6 +104,7 @@ class TraceWriter:
         log_truncated: bool | None = None,
         artifacts: list[dict[str, object]] | None = None,
         audit_failure_category: str | None = None,
+        rag_sources: list[str] | None = None,
     ) -> None:
         record = {
             "trace_id": self.trace_id, "run_id": self.run_id, "event_seq": self.event_seq + 1,
@@ -124,6 +125,8 @@ class TraceWriter:
             "cleanup_confirmed": cleanup_confirmed, "log_truncated": log_truncated,
             "artifacts": artifacts, "audit_failure_category": audit_failure_category,
         }
+        if rag_sources is not None:
+            record["rag_sources"] = rag_sources
         line = json.dumps(record, allow_nan=False, ensure_ascii=False)
         with self.path.open("a", encoding="utf-8", newline="\n") as stream:
             stream.write(line + "\n")

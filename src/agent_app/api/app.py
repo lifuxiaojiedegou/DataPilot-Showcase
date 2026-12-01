@@ -16,6 +16,7 @@ from starlette.responses import JSONResponse
 
 from agent_app import config
 from agent_app.interactive.runtime import ExecutionSlotBusyError, InteractiveRuntime, PendingClarificationError
+from agent_app.rag.dictionary import DEFAULT_ASSETS_DIR, DEFAULT_INDEX_DIR, DictionaryRetriever, RagStartupError
 from agent_app.sandbox.executor import SandboxExecutor, SandboxInfraError, SandboxRunnerError
 from agent_app.sandbox.smoke import docker_client, resolve_trusted_image
 from agent_app.storage.db import DatasetInUseError, InterruptConflictError, RunStore
@@ -67,6 +68,9 @@ def create_app(
     executor: SandboxExecutor | None = None,
     data_root: Path | None = None,
     image_id: str | None = None,
+    enable_rag: bool = True,
+    rag_assets_dir: Path | None = None,
+    rag_index_dir: Path | None = None,
     extra_lifespan=None,
     mcp_app=None,
 ) -> FastAPI:
@@ -93,14 +97,25 @@ def create_app(
                         stack.push_async_callback(run_in_threadpool, sandbox.close)
                     if digest is None:
                         digest = (await run_in_threadpool(resolve_trusted_image, sandbox.client)).id
+                    retriever = None
+                    if enable_rag:
+                        retriever = await run_in_threadpool(
+                            DictionaryRetriever.load,
+                            rag_assets_dir or DEFAULT_ASSETS_DIR,
+                            rag_index_dir or DEFAULT_INDEX_DIR,
+                        )
                     active = InteractiveRuntime(
                         executor=sandbox, store=store, image_id=digest, planner=InteractiveDemoPlanner(),
                         codegen=InteractiveDemoCodegen(), checkpoint_db_path=root / "checkpoints.sqlite",
                         published_root=root / "published", logs_root=root / "logs", inputs_root=root / "inputs",
+                        rag_retriever=retriever,
                     )
                 app.state.runtime = active
                 stack.push_async_callback(run_in_threadpool, active.close)
                 await run_in_threadpool(active.startup)
+            except RagStartupError:
+                _LOG.exception("Offline RAG startup integrity check failed")
+                raise
             except Exception:
                 _LOG.exception("Interactive runtime startup failed")
             else:

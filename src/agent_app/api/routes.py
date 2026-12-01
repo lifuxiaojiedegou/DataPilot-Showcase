@@ -157,12 +157,25 @@ def _run_response(run_id: str, session_id: str, thread_id: str, **extra) -> dict
 def health(request: Request):
     runtime = request.app.state.runtime
     busy, active_run_id = runtime.slot_status() if runtime is not None else (False, None)
+    rag_available = bool(runtime is not None and runtime.rag_retriever is not None)
     return {
         "status": "ok", "ready": runtime.ready if runtime is not None else False,
         "image_id": runtime.image_id if runtime is not None else request.app.state.image_id,
-        "slot_busy": busy, "active_run_id": active_run_id, "rag_available": False, "rag_enabled_default": False,
+        "slot_busy": busy, "active_run_id": active_run_id, "rag_available": rag_available, "rag_enabled_default": False,
         "mcp_endpoint": "http://127.0.0.1:8000/mcp",
         "mcp_tools": ["profile_dataset", "run_dsl_metric", "list_financial_metrics"],
+    }
+
+
+@router.get("/rag/dictionary")
+def rag_dictionary(runtime: Runtime):
+    retriever = runtime.rag_retriever
+    if retriever is None:
+        return {"available": False, "manifest": None, "documents": []}
+    return {
+        "available": True,
+        "manifest": retriever.manifest.__dict__,
+        "documents": retriever.list_documents(),
     }
 
 
@@ -282,9 +295,11 @@ def submit_run(body: NewRun, request: Request, runtime: Runtime):
                 dataset_id=dataset_id, version=row["version"], sha256=row["sha256"],
                 parser_profile_id=row["parser_profile_id"], sheet=row["sheet"],
             ))
+    if body.rag_enabled and runtime.rag_retriever is None:
+        raise APIError(503, "INFRA_ERROR", "Offline dictionary RAG is not loaded")
     handle = runtime.submit_run(
         session_id, thread_id, question=body.question, dataset_records=pointers,
-        authorize_python=body.authorize_python,
+        authorize_python=body.authorize_python, rag_enabled=body.rag_enabled,
     )
     return _run_response(handle.run_id, session_id, thread_id)
 

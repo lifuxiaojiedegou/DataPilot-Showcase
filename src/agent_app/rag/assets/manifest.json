@@ -1,0 +1,12 @@
+{
+  "collection_name": "agent_research_dictionary_v1",
+  "corpus_sha256": "8953e5741c354108cca8eac669e2612632d2ebaf0b375d16dd0b268889b1aaff",
+  "corpus_version": "dict_corpus_v1",
+  "document_count": 14,
+  "embedding_dim": 128,
+  "index_fingerprint": "5ecd78e9a112ef8114ef26cd6de156e9d7ca38bb430d5cb6456a7e6f957b543e",
+  "index_version": "chroma_idx_v1",
+  "manifest_version": "rag_manifest_v1",
+  "model_sha256": "6302c050486aeaefd39625091fc77ce093a48cd5a3f9638b144380f56bb42ea4",
+  "model_version": "local_lexhash_v1"
+}

@@ -995,6 +995,12 @@ def run_m1_graph(
                 "plan_retry_count": state["plan_retry_count"], "heal_count": state["heal_count"],
                 "route": route, "reason_code": reason_code,
             })
+        rag_sources = None
+        if _planner_context and (event == "terminal" or (node == "PLAN" and event == "exit")):
+            turn_ctx = _planner_context.get("turn_context")
+            excerpts = getattr(turn_ctx, "rag_excerpts", None)
+            if excerpts:
+                rag_sources = [str(item.document_id) for item in excerpts]
         trace.write(
             state=node, event=event, status=status, plan_retry_count=state["plan_retry_count"],
             reason_code=reason_code,
@@ -1007,6 +1013,7 @@ def run_m1_graph(
             verify_ms=total_verify_ms if event == "terminal" else stage_verify_ms if event == "exit" else None,
             policy_version="m1" if triggered else None,
             artifacts=artifacts, audit_failure_category=audit_failure_category(attempt_failed),
+            rag_sources=rag_sources,
             **model, **container,
         )
 

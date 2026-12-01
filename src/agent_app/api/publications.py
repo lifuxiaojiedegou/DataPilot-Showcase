@@ -156,13 +156,20 @@ def run_detail(store: RunStore, run: Row, pending_interrupt: dict | None) -> dic
         replay.setdefault("route", run["route"])
     answer = json.loads(run["answer_json"]) if run["answer_json"] else None
     evidence = answer if run["outcome_kind"] == "row_followup" else None
+    rag_sources = json.loads(run["rag_sources_json"]) if run["rag_sources_json"] else []
+    basis_card = (
+        manifest.basis_card.model_dump(mode="json") if manifest else (
+            dict(evidence["basis_card"]) if evidence is not None else None
+        )
+    )
+    if basis_card is not None and rag_sources:
+        basis_card = {**basis_card, "rag_sources": rag_sources}
     return {
         **run_summary(run), "answer": evidence["answer"] if evidence is not None else answer,
         "row_evidence": evidence, "pending_interrupt": pending_interrupt,
         "manifest": manifest.model_dump(mode="json") if manifest else None,
-        "basis_card": manifest.basis_card.model_dump(mode="json") if manifest else (
-            evidence["basis_card"] if evidence is not None else None
-        ),
+        "basis_card": basis_card,
+        "rag_sources": rag_sources,
         "replay_summary": replay,
         "artifacts": [
             {key: item[key] for key in ("name", "sha256", "size_bytes")}
