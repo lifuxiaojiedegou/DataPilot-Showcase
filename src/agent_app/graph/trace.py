@@ -64,7 +64,7 @@ class TraceWriter:
     def write(
         self,
         *,
-        state: StateName,
+        state: StateName | Literal["FOLLOWUP"],
         event: EventName,
         status: EventStatus,
         plan_retry_count: int,

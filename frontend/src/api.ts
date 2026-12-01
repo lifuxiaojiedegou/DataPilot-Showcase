@@ -1,0 +1,310 @@
+import type {
+  ApiErrorPayload,
+  DatasetView,
+  HealthStatus,
+  PaginatedTableResponse,
+  ProfileOut,
+  RowEvidenceResult,
+  RunDetailResponse,
+  RunEventRecord,
+  RunTraceResponse,
+  ScenarioView,
+  SessionInfo,
+  SessionStateResponse,
+} from './types';
+
+export class ApiError extends Error {
+  status: number;
+  code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function requestJson<T>(
+  path: string,
+  options: {
+    method?: string;
+    sessionId?: string;
+    body?: unknown;
+    formData?: FormData;
+  } = {},
+): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (options.sessionId) {
+    headers['X-Session-Id'] = options.sessionId;
+  }
+  let body: BodyInit | undefined;
+  if (options.formData) {
+    body = options.formData;
+  } else if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(options.body);
+  }
+  const res = await fetch(path, {
+    method: options.method ?? 'GET',
+    headers,
+    body,
+  });
+  if (!res.ok) {
+    let payload: ApiErrorPayload = {
+      code: 'INFRA_ERROR',
+      message: `请求失败 (${res.status})`,
+    };
+    try {
+      const parsed = (await res.json()) as Partial<ApiErrorPayload> & { detail?: unknown };
+      if (parsed.code && parsed.message) {
+        payload = { code: parsed.code, message: parsed.message };
+      } else if (typeof parsed.detail === 'string') {
+        payload = { code: 'INPUT_INVALID', message: parsed.detail };
+      }
+    } catch {
+      // keep default payload
+    }
+    throw new ApiError(res.status, payload.code, payload.message);
+  }
+  return (await res.json()) as T;
+}
+
+export function fetchHealth(): Promise<HealthStatus> {
+  return requestJson<HealthStatus>('/api/health');
+}
+
+export function listSessions(): Promise<{ sessions: SessionInfo[] }> {
+  return requestJson<{ sessions: SessionInfo[] }>('/api/sessions');
+}
+
+export function createSession(title?: string): Promise<SessionInfo> {
+  return requestJson<SessionInfo>('/api/sessions', {
+    method: 'POST',
+    body: title ? { title } : {},
+  });
+}
+
+export function getSessionState(sessionId: string): Promise<SessionStateResponse> {
+  return requestJson<SessionStateResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/state`, {
+    sessionId,
+  });
+}
+
+export function listScenarios(): Promise<{ scenarios: ScenarioView[] }> {
+  return requestJson<{ scenarios: ScenarioView[] }>('/api/scenarios');
+}
+
+export function loadScenario(
+  sessionId: string,
+  scenarioId: string,
+): Promise<{ scenario: ScenarioView; datasets: DatasetView[]; question: string }> {
+  return requestJson(
+    `/api/sessions/${encodeURIComponent(sessionId)}/scenarios/${encodeURIComponent(scenarioId)}/load`,
+    { method: 'POST', sessionId },
+  );
+}
+
+export function uploadDataset(
+  sessionId: string,
+  file: File,
+  opts: { parser_profile_id?: string; sheet?: string; dataset_id?: string } = {},
+): Promise<DatasetView> {
+  const formData = new FormData();
+  formData.append('file', file);
+  if (opts.parser_profile_id) formData.append('parser_profile_id', opts.parser_profile_id);
+  if (opts.sheet) formData.append('sheet', opts.sheet);
+  if (opts.dataset_id) formData.append('dataset_id', opts.dataset_id);
+  return requestJson<DatasetView>(`/api/sessions/${encodeURIComponent(sessionId)}/datasets`, {
+    method: 'POST',
+    sessionId,
+    formData,
+  });
+}
+
+export function profileDataset(
+  sessionId: string,
+  datasetId: string,
+): Promise<{ dataset: DatasetView; profile: ProfileOut }> {
+  return requestJson(
+    `/api/sessions/${encodeURIComponent(sessionId)}/datasets/${encodeURIComponent(datasetId)}/profile`,
+    { method: 'POST', sessionId },
+  );
+}
+
+export function deleteDataset(
+  sessionId: string,
+  datasetId: string,
+): Promise<{ deleted: boolean; dataset_id: string }> {
+  return requestJson(
+    `/api/sessions/${encodeURIComponent(sessionId)}/datasets/${encodeURIComponent(datasetId)}`,
+    { method: 'DELETE', sessionId },
+  );
+}
+
+export function submitRun(
+  sessionId: string,
+  body: {
+    question: string;
+    dataset_ids: string[];
+    thread_id?: string;
+    authorize_python?: boolean;
+    rag_enabled?: boolean;
+  },
+): Promise<{ run_id: string; session_id: string; thread_id: string; status: string }> {
+  return requestJson('/api/runs', { method: 'POST', sessionId, body });
+}
+
+export function submitRowFollowup(
+  sessionId: string,
+  body: {
+    thread_id?: string;
+    run_id: string;
+    artifact_id: string;
+    row_key: string | unknown[];
+    column_id?: string | null;
+    question?: string;
+  },
+): Promise<{ run_id: string; session_id: string; thread_id: string; status: string; route: string }> {
+  return requestJson('/api/runs/row-followup', { method: 'POST', sessionId, body });
+}
+
+export function cancelRun(
+  sessionId: string,
+  runId: string,
+): Promise<{ run_id: string; cancel_requested: boolean }> {
+  return requestJson(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+    method: 'POST',
+    sessionId,
+  });
+}
+
+export function resumeClarification(
+  sessionId: string,
+  threadId: string,
+  body: { interrupt_id: string; selected_option?: string; clarifications?: Record<string, string> },
+): Promise<{ run_id: string; session_id: string; thread_id: string; interrupt_id: string; status: string }> {
+  return requestJson(`/api/threads/${encodeURIComponent(threadId)}/resume`, {
+    method: 'POST',
+    sessionId,
+    body,
+  });
+}
+
+export function cancelClarification(
+  sessionId: string,
+  threadId: string,
+  interruptId?: string,
+): Promise<{ thread_id: string; status: string }> {
+  return requestJson(`/api/threads/${encodeURIComponent(threadId)}/cancel-clarification`, {
+    method: 'POST',
+    sessionId,
+    body: { interrupt_id: interruptId ?? null },
+  });
+}
+
+export function getRunDetail(sessionId: string, runId: string): Promise<RunDetailResponse> {
+  return requestJson<RunDetailResponse>(`/api/runs/${encodeURIComponent(runId)}`, { sessionId });
+}
+
+export function getRunTable(
+  sessionId: string,
+  runId: string,
+  params: { artifact_id?: string; page?: number; page_size?: number } = {},
+): Promise<PaginatedTableResponse> {
+  const qs = new URLSearchParams();
+  if (params.artifact_id) qs.set('artifact_id', params.artifact_id);
+  if (params.page) qs.set('page', String(params.page));
+  if (params.page_size) qs.set('page_size', String(params.page_size));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return requestJson<PaginatedTableResponse>(`/api/runs/${encodeURIComponent(runId)}/table${suffix}`, {
+    sessionId,
+  });
+}
+
+export function getRowEvidence(
+  sessionId: string,
+  runId: string,
+  artifactId: string,
+  rowKey: string | unknown[],
+  columnId?: string,
+): Promise<RowEvidenceResult> {
+  const qs = new URLSearchParams({
+    artifact_id: artifactId,
+    row_key: typeof rowKey === 'string' ? rowKey : JSON.stringify(rowKey),
+  });
+  if (columnId) qs.set('column_id', columnId);
+  return requestJson<RowEvidenceResult>(
+    `/api/runs/${encodeURIComponent(runId)}/row-evidence?${qs.toString()}`,
+    { sessionId },
+  );
+}
+
+export function getRunTrace(sessionId: string, runId: string): Promise<RunTraceResponse> {
+  return requestJson<RunTraceResponse>(`/api/runs/${encodeURIComponent(runId)}/trace`, { sessionId });
+}
+
+export function replayRun(
+  sessionId: string,
+  runId: string,
+): Promise<{ run_id: string; parent_run_id: string; status: string }> {
+  return requestJson(`/api/runs/${encodeURIComponent(runId)}/replay`, {
+    method: 'POST',
+    sessionId,
+  });
+}
+
+export function artifactUrl(sessionId: string, runId: string, artifactName: string): string {
+  const qs = new URLSearchParams({ session_id: sessionId });
+  return `/api/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactName)}?${qs.toString()}`;
+}
+
+export function subscribeRunEvents(
+  sessionId: string,
+  runId: string,
+  afterSeq: number,
+  callbacks: {
+    onEvent: (event: RunEventRecord) => void;
+    onError: (message: string) => void;
+    onDone: () => void;
+  },
+): () => void {
+  const qs = new URLSearchParams({
+    session_id: sessionId,
+    after_seq: String(afterSeq),
+  });
+  const source = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events?${qs.toString()}`);
+  let closed = false;
+  let seenSeq = afterSeq;
+
+  const handleMessage = (raw: MessageEvent) => {
+    try {
+      const parsed = JSON.parse(raw.data) as RunEventRecord;
+      if (parsed.event_seq <= seenSeq) return;
+      seenSeq = parsed.event_seq;
+      callbacks.onEvent(parsed);
+      if (parsed.event_type === 'terminal') {
+        closed = true;
+        source.close();
+        callbacks.onDone();
+      }
+    } catch {
+      // ignore malformed frame
+    }
+  };
+
+  for (const eventName of ['enter', 'exit', 'retry', 'stage', 'clarification', 'terminal', 'error', 'message']) {
+    source.addEventListener(eventName, handleMessage as EventListener);
+  }
+
+  source.onerror = () => {
+    if (closed) return;
+    closed = true;
+    source.close();
+    callbacks.onError('事件流连接已断开，已保留收到的阶段进度。');
+  };
+
+  return () => {
+    closed = true;
+    source.close();
+  };
+}

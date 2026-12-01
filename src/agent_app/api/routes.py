@@ -1,0 +1,468 @@
+"""Session-authorized endpoints for the local web application."""
+
+import json
+from pathlib import Path
+from sqlite3 import Row
+from threading import Event
+from typing import Annotated
+from uuid import uuid4
+
+from anyio import create_task_group, to_thread
+from fastapi import APIRouter, Depends, Query, Request
+from pydantic import Field
+from starlette.responses import StreamingResponse
+
+from agent_app.interactive.evidence import inspect_published_row_evidence
+from agent_app.interactive.runtime import InteractiveRuntime
+from agent_app.interactive.schemas import BoundedText, ClarificationResponse, DatasetPointer, RowFollowupRequest
+from agent_app.runtime_core.profile import PROFILE_VERSION
+from agent_app.sandbox.executor import SandboxInfraError, SandboxRunnerError
+from agent_app.sandbox.profile_runner import run_profile_dataset
+from agent_app.schemas.common import Contract, IdStr, Text, unique_ids
+from agent_app.schemas.profile import ProfileOut
+from agent_app.storage.db import RunStore
+from agent_app.storage.intake import ingest_dataset
+
+from .publications import ARTIFACT_MEDIA_TYPES, Publication, artifact_bytes, replay_datasets, replay_plan, run_detail, run_summary
+from .scenarios import DEMO_DATA_ROOT, SCENARIOS, SCENARIOS_BY_ID
+from .uploads import UploadTooLarge, receive_dataset
+
+router = APIRouter()
+
+
+class APIError(Exception):
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+class NewSession(Contract):
+    session_id: BoundedText | None = None
+    title: BoundedText | None = None
+
+
+class NewRun(Contract):
+    question: Text
+    dataset_ids: Annotated[list[IdStr], Field(min_length=1, max_length=2)] | None = None
+    thread_id: BoundedText | None = None
+    authorize_python: bool = False
+    rag_enabled: bool = False
+
+
+class NewRowFollowup(RowFollowupRequest):
+    thread_id: BoundedText | None = None
+
+
+class Resume(ClarificationResponse):
+    interrupt_id: BoundedText
+
+
+class CancelClarification(Contract):
+    interrupt_id: BoundedText | None = None
+
+
+def _runtime(request: Request) -> InteractiveRuntime:
+    runtime = request.app.state.runtime
+    if runtime is None or not runtime.ready:
+        raise APIError(503, "INFRA_ERROR", "Interactive runtime is not ready")
+    return runtime
+
+
+Runtime = Annotated[InteractiveRuntime, Depends(_runtime)]
+
+
+def _caller(request: Request, *, query_fallback: bool = False) -> str:
+    session_id = request.headers.get("X-Session-Id")
+    if session_id is None and query_fallback:
+        session_id = request.query_params.get("session_id")
+    if session_id is None or len(session_id) > 128 or not session_id.strip():
+        raise PermissionError("A valid session ID is required")
+    return session_id
+
+
+def _session(store: RunStore, session_id: str) -> Row:
+    session = store.get_session(session_id)
+    if session is None:
+        raise LookupError("Unknown session")
+    return session
+
+
+def _owned_session(session_id: str, request: Request, runtime: Runtime) -> Row:
+    if _caller(request) != session_id:
+        raise PermissionError("Session belongs to a different caller")
+    return _session(runtime.store, session_id)
+
+
+OwnedSession = Annotated[Row, Depends(_owned_session)]
+
+
+def _owned_thread(store: RunStore, thread_id: str, session_id: str) -> Row:
+    session = store.get_session_by_thread(thread_id)
+    if session is None:
+        raise LookupError("Unknown thread")
+    if session["session_id"] != session_id:
+        raise PermissionError("Thread belongs to another session")
+    return session
+
+
+def _thread_id(session: Row, requested: str | None, store: RunStore) -> str:
+    return session["thread_id"] if requested is None else _owned_thread(store, requested, session["session_id"])["thread_id"]
+
+
+def _dataset_view(store: RunStore, row: Row) -> dict:
+    view = {
+        key: row[key] for key in (
+            "dataset_id", "version", "sha256", "original_name", "byte_size", "media_type",
+            "parser_profile_id", "sheet", "created_at_utc",
+        )
+    }
+    cached = store.get_cached_profile(
+        row["sha256"], sheet=row["sheet"], parser_profile_id=row["parser_profile_id"],
+        profile_version=PROFILE_VERSION,
+    )
+    profile = None
+    if cached is not None:
+        profile = ProfileOut.model_validate_json(cached).model_dump(mode="json")
+        profile["dataset_id"] = row["dataset_id"]
+        for column in profile["columns"]:
+            column["dataset_id"] = row["dataset_id"]
+    return {**view, "cached_profile": profile}
+
+
+def _datasets(store: RunStore, session_id: str) -> list[dict]:
+    return [_dataset_view(store, row) for row in store.list_latest_datasets_for_session(session_id)]
+
+
+def _runs(store: RunStore, session_id: str) -> list[dict]:
+    return [run_summary(row) for row in store.list_runs_for_session(session_id) if row["thread_id"] is not None]
+
+
+def _pending(store: RunStore, session_id: str, thread_id: str | None, *, source_run: str | None = None) -> dict | None:
+    if thread_id is None:
+        return None
+    pending = store.get_pending_interrupt(thread_id, session_id=session_id)
+    if pending is not None and pending["status"] in {"PENDING", "RESUMING"} and (
+        source_run is None or pending["source_run_id"] == source_run
+    ):
+        return json.loads(pending["prompt_json"])
+    return None
+
+
+def _run_response(run_id: str, session_id: str, thread_id: str, **extra) -> dict:
+    return {"run_id": run_id, "session_id": session_id, "thread_id": thread_id, "status": "RUNNING", **extra}
+
+
+@router.get("/health")
+def health(request: Request):
+    runtime = request.app.state.runtime
+    busy, active_run_id = runtime.slot_status() if runtime is not None else (False, None)
+    return {
+        "status": "ok", "ready": runtime.ready if runtime is not None else False,
+        "image_id": runtime.image_id if runtime is not None else request.app.state.image_id,
+        "slot_busy": busy, "active_run_id": active_run_id, "rag_available": False, "rag_enabled_default": False,
+        "mcp_endpoint": "http://127.0.0.1:8000/mcp",
+        "mcp_tools": ["profile_dataset", "run_dsl_metric", "list_financial_metrics"],
+    }
+
+
+@router.post("/sessions", status_code=201)
+def create_session(runtime: Runtime, body: NewSession | None = None):
+    body = body or NewSession()
+    return dict(runtime.store.create_or_get_session(body.session_id or f"sess_{uuid4().hex}", title=body.title))
+
+
+@router.get("/sessions")
+def list_sessions(runtime: Runtime):
+    return {"sessions": [dict(row) for row in runtime.store.list_sessions()]}
+
+
+@router.get("/sessions/{session_id}/state")
+def session_state(session_id: str, session: OwnedSession, runtime: Runtime):
+    store = runtime.store
+    thread_id = session["thread_id"]
+    return {
+        "session": dict(session),
+        "summary": runtime.get_session_summary(session_id, thread_id).model_dump(mode="json"),
+        "datasets": _datasets(store, session_id), "pending_interrupt": _pending(store, session_id, thread_id),
+        "runs": _runs(store, session_id),
+    }
+
+
+@router.get("/scenarios")
+def list_scenarios():
+    return {"scenarios": SCENARIOS}
+
+
+@router.post("/sessions/{session_id}/scenarios/{scenario_id}/load")
+def load_scenario(session_id: str, scenario_id: str, session: OwnedSession, runtime: Runtime, request: Request):
+    scenario = SCENARIOS_BY_ID.get(scenario_id)
+    if scenario is None:
+        raise LookupError("Unknown scenario")
+    store = runtime.store
+    datasets = []
+    for filename in scenario.dataset_files:
+        record = ingest_dataset(
+            DEMO_DATA_ROOT / filename, store, request.app.state.inputs_root,
+            session_id=session_id, dataset_id=Path(filename).stem,
+        )
+        row = store.get_dataset_for_session(session_id, record.dataset_id, record.version)
+        datasets.append(_dataset_view(store, row))
+    return {"scenario": scenario, "datasets": datasets, "question": scenario.question}
+
+
+@router.post(
+    "/sessions/{session_id}/datasets", status_code=201,
+    openapi_extra={"requestBody": {"required": True, "content": {"multipart/form-data": {"schema": {
+        "type": "object", "required": ["file"], "properties": {
+            "file": {"type": "string", "format": "binary"}, "dataset_id": {"type": "string"},
+            "parser_profile_id": {"type": "string"}, "sheet": {"type": "string"},
+        },
+    }}}}},
+)
+async def upload_dataset(session_id: str, session: OwnedSession, runtime: Runtime, request: Request):
+    store = runtime.store
+    try:
+        record = await receive_dataset(
+            request, store=store, session_id=session_id, inputs_root=request.app.state.inputs_root,
+            upload_root=request.app.state.upload_root,
+        )
+    except UploadTooLarge as exc:
+        raise APIError(413, "INPUT_INVALID", str(exc)) from exc
+    row = await to_thread.run_sync(store.get_dataset_for_session, session_id, record.dataset_id, record.version)
+    return await to_thread.run_sync(_dataset_view, store, row)
+
+
+@router.get("/sessions/{session_id}/datasets")
+def list_datasets(session_id: str, session: OwnedSession, runtime: Runtime):
+    return {"datasets": _datasets(runtime.store, session_id)}
+
+
+@router.post("/sessions/{session_id}/datasets/{dataset_id}/profile")
+def profile_dataset(session_id: str, dataset_id: str, session: OwnedSession, runtime: Runtime, request: Request):
+    store = runtime.store
+    row = store.get_dataset_for_session(session_id, dataset_id)
+    lease = runtime.execution_slot.try_acquire(f"profile_{uuid4().hex}", "profile")
+    cleanup_confirmed = True
+    try:
+        result = run_profile_dataset(
+            runtime.executor, store, runtime.image_id, session_id=session_id, dataset_id=dataset_id,
+            dataset_version=row["version"], inputs_root=request.app.state.inputs_root,
+        )
+        cleanup_confirmed = not result.container_triggered or result.cleanup_confirmed
+        if not cleanup_confirmed:
+            raise APIError(503, "INFRA_ERROR", "Sandbox cleanup could not be confirmed")
+        return {"dataset": _dataset_view(store, row), "profile": result.profile.model_dump(mode="json")}
+    except (SandboxRunnerError, SandboxInfraError) as exc:
+        cleanup_confirmed = not exc.container_triggered or getattr(exc, "cleanup_confirmed", False)
+        raise
+    finally:
+        runtime.finish_profile(lease, cleanup_confirmed=cleanup_confirmed)
+
+
+@router.delete("/sessions/{session_id}/datasets/{dataset_id}")
+def delete_dataset(session_id: str, dataset_id: str, session: OwnedSession, runtime: Runtime):
+    store = runtime.store
+    for path, sha256 in store.delete_dataset_for_session(session_id, dataset_id):
+        store.cleanup_unreferenced_snapshot(Path(path), sha256=sha256)
+    return {"deleted": True, "dataset_id": dataset_id}
+
+
+@router.post("/runs", status_code=202)
+def submit_run(body: NewRun, request: Request, runtime: Runtime):
+    session_id = _caller(request)
+    store = runtime.store
+    thread_id = _thread_id(_session(store, session_id), body.thread_id, store)
+    pointers = None
+    if body.dataset_ids is not None:
+        pointers = []
+        for dataset_id in unique_ids(body.dataset_ids):
+            row = store.get_dataset_for_session(session_id, dataset_id)
+            pointers.append(DatasetPointer(
+                dataset_id=dataset_id, version=row["version"], sha256=row["sha256"],
+                parser_profile_id=row["parser_profile_id"], sheet=row["sheet"],
+            ))
+    handle = runtime.submit_run(
+        session_id, thread_id, question=body.question, dataset_records=pointers,
+        authorize_python=body.authorize_python,
+    )
+    return _run_response(handle.run_id, session_id, thread_id)
+
+
+@router.post("/runs/row-followup", status_code=202)
+def row_followup(body: NewRowFollowup, request: Request, runtime: Runtime):
+    session_id = _caller(request)
+    store = runtime.store
+    store.get_run_for_session(body.run_id, session_id)
+    thread_id = _thread_id(_session(store, session_id), body.thread_id, store)
+    followup = RowFollowupRequest.model_validate(body.model_dump(exclude={"thread_id"}))
+    handle = runtime.submit_row_followup(session_id, thread_id, followup)
+    return _run_response(handle.run_id, session_id, thread_id, route="row_followup")
+
+
+class _EventStream(StreamingResponse):
+    """Stop the synchronous subscription promptly on ASGI disconnect."""
+
+    def __init__(self, events, stop: Event):
+        self.stop = stop
+        self.events = events
+        super().__init__(
+            self.frames(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    async def frames(self):
+        while (event := await to_thread.run_sync(next, self.events, None, abandon_on_cancel=True)) is not None:
+            data = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+            yield f"id: {event['event_seq']}\nevent: {event['event_type']}\ndata: {data}\n\n"
+
+    async def __call__(self, scope, receive, send):
+        try:
+            async with create_task_group() as tasks:
+                async def disconnect():
+                    await self.listen_for_disconnect(receive)
+                    self.stop.set()
+                    tasks.cancel_scope.cancel()
+
+                tasks.start_soon(disconnect)
+                try:
+                    await self.stream_response(send)
+                except OSError:
+                    pass
+                finally:
+                    self.stop.set()
+                    tasks.cancel_scope.cancel()
+        finally:
+            await self.body_iterator.aclose()
+
+
+@router.get("/runs/{run_id}/events", response_class=StreamingResponse)
+def events(run_id: str, request: Request, runtime: Runtime, after_seq: Annotated[int, Query(ge=0)] = 0):
+    session_id = _caller(request, query_fallback=True)
+    runtime.store.get_run_for_session(run_id, session_id)
+    last_id = request.headers.get("Last-Event-ID")
+    if last_id:
+        after_seq = max(after_seq, int(last_id))
+    if after_seq >= 2**63:
+        raise ValueError("Event sequence is out of range")
+    stop = Event()
+    return _EventStream(runtime.subscribe_events(run_id, session_id=session_id, after_seq=after_seq, stop=stop), stop)
+
+
+@router.post("/runs/{run_id}/cancel")
+def cancel_run(run_id: str, request: Request, runtime: Runtime):
+    return {"run_id": run_id, "cancel_requested": runtime.cancel_run(run_id, session_id=_caller(request))}
+
+
+@router.post("/threads/{thread_id}/resume", status_code=202)
+def resume(thread_id: str, body: Resume, request: Request, runtime: Runtime):
+    session_id = _caller(request)
+    _owned_thread(runtime.store, thread_id, session_id)
+    response = ClarificationResponse(selected_option=body.selected_option, clarifications=body.clarifications)
+    handle = runtime.resume_clarification(thread_id, session_id=session_id, interrupt_id=body.interrupt_id, response=response)
+    return _run_response(handle.run_id, session_id, thread_id, interrupt_id=body.interrupt_id)
+
+
+@router.post("/threads/{thread_id}/cancel-clarification")
+def cancel_clarification(thread_id: str, request: Request, runtime: Runtime, body: CancelClarification | None = None):
+    session_id = _caller(request)
+    _owned_thread(runtime.store, thread_id, session_id)
+    runtime.cancel_clarification(thread_id, session_id=session_id, interrupt_id=body.interrupt_id if body else None)
+    return {"thread_id": thread_id, "status": "CANCELLED"}
+
+
+@router.get("/runs")
+def list_runs(request: Request, runtime: Runtime):
+    session_id = _caller(request)
+    _session(runtime.store, session_id)
+    return {"runs": _runs(runtime.store, session_id)}
+
+
+@router.get("/runs/{run_id}")
+def detail(run_id: str, request: Request, runtime: Runtime):
+    session_id = _caller(request)
+    run = runtime.store.get_run_for_session(run_id, session_id)
+    return run_detail(runtime.store, run, _pending(runtime.store, session_id, run["thread_id"], source_run=run_id))
+
+
+@router.get("/runs/{run_id}/table")
+def table(
+    run_id: str, request: Request, runtime: Runtime, artifact_id: str | None = None,
+    page: Annotated[int, Query(ge=1)] = 1, page_size: Annotated[int, Query(ge=1, le=200)] = 50,
+):
+    run = runtime.store.get_run_for_session(run_id, _caller(request))
+    return Publication(runtime.store, run).table(artifact_id, page, page_size)
+
+
+@router.get("/runs/{run_id}/row-evidence")
+def row_evidence(
+    run_id: str, request: Request, runtime: Runtime, artifact_id: str, row_key: str, column_id: str | None = None,
+):
+    session_id = _caller(request)
+    runtime.store.get_run_for_session(run_id, session_id)
+    key = row_key
+    if row_key.lstrip().startswith("["):
+        try:
+            key = json.loads(row_key)
+        except json.JSONDecodeError:
+            pass
+    result = inspect_published_row_evidence(
+        runtime.store, session_id=session_id,
+        request=RowFollowupRequest(run_id=run_id, artifact_id=artifact_id, row_key=key, column_id=column_id),
+    )
+    return result.model_dump(mode="json")
+
+
+@router.get("/runs/{run_id}/artifacts/{artifact_name}", response_class=StreamingResponse)
+def artifact(run_id: str, artifact_name: str, request: Request, runtime: Runtime):
+    session_id = _caller(request, query_fallback=True)
+    store = runtime.store
+    run = store.get_run_for_session(run_id, session_id)
+    record = store.get_artifact_for_session(run_id, artifact_name, session_id)
+    if record is None:
+        raise LookupError("Artifact is not registered")
+    content = artifact_bytes(run, record)
+    return StreamingResponse(iter((content,)), media_type=ARTIFACT_MEDIA_TYPES[artifact_name])
+
+
+def _trace_records(run: Row, root: Path) -> list[dict]:
+    if not run["trace_path"]:
+        return []
+    path = Path(run["trace_path"]).resolve()
+    if path.parent != root.resolve() or path.suffix != ".jsonl" or not path.is_file():
+        return []
+    records = []
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(record, dict) and record.get("run_id") == run["run_id"]:
+                records.append(record)
+    return records
+
+
+@router.get("/runs/{run_id}/trace")
+def trace(run_id: str, request: Request, runtime: Runtime):
+    session_id = _caller(request)
+    run = runtime.store.get_run_for_session(run_id, session_id)
+    return {
+        "run_id": run_id, "events": runtime.store.list_run_events(run_id, session_id=session_id),
+        "trace_records": _trace_records(run, runtime.logs_root),
+    }
+
+
+@router.post("/runs/{run_id}/replay", status_code=202)
+def replay(run_id: str, request: Request, runtime: Runtime):
+    session_id = _caller(request)
+    run = runtime.store.get_run_for_session(run_id, session_id)
+    publication = Publication(runtime.store, run)
+    manifest = publication.manifest()
+    metadata = publication.replay(manifest)
+    frozen_plan = replay_plan(metadata)
+    handle = runtime.submit_run(
+        session_id, run["thread_id"], question=run["question"], dataset_records=replay_datasets(metadata, manifest),
+        parent_run_id=run_id, authorize_python=frozen_plan.route == "python", replay_plan=frozen_plan,
+    )
+    return {"run_id": handle.run_id, "parent_run_id": run_id, "status": "RUNNING"}

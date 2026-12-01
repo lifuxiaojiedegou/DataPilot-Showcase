@@ -66,6 +66,12 @@ CREATE TABLE IF NOT EXISTS artifacts (
     PRIMARY KEY (run_id, name)
 );
 
+CREATE TABLE IF NOT EXISTS run_dataset_refs (
+    run_id TEXT NOT NULL REFERENCES runs (run_id),
+    dataset_id TEXT NOT NULL,
+    PRIMARY KEY (run_id, dataset_id)
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
     thread_id TEXT UNIQUE NOT NULL,
@@ -141,12 +147,16 @@ _DATASET_METADATA = {
 
 _RUN_METADATA_COLUMNS = (
     "published_dir", "thread_id", "question", "parent_run_id", "route",
-    "verification_level", "outcome_kind",
+    "verification_level", "outcome_kind", "answer_json", "trace_path",
 )
 
 
 class InterruptConflictError(RuntimeError):
     """The requested interrupt is stale or does not allow the requested transition."""
+
+
+class DatasetInUseError(RuntimeError):
+    """An unfinished run still references the dataset."""
 
 
 def _utc_now() -> str:
@@ -392,6 +402,9 @@ class RunStore:
                     WHERE run_id = ?""",
                     (thread_id, row["question"], row["source_run_id"], now, resume_run_id),
                 )
+            self._register_run_dataset_refs(
+                connection, resume_run_id, (ref["dataset_id"] for ref in json.loads(row["dataset_refs_json"])),
+            )
             connection.execute(
                 """UPDATE sessions SET updated_at_utc = ? WHERE session_id = ? AND thread_id = ?""",
                 (now, session_id, thread_id),
@@ -513,6 +526,95 @@ class RunStore:
                 return connection.execute(query + " AND version = ?", (session_id, dataset_id, version)).fetchone()
             return connection.execute(query + " ORDER BY version DESC LIMIT 1", (session_id, dataset_id)).fetchone()
 
+    @staticmethod
+    def _require_dataset(
+        connection: sqlite3.Connection, session_id: str, dataset_id: str, version: int | None = None,
+    ) -> sqlite3.Row:
+        query = "SELECT * FROM datasets WHERE session_id = ? AND dataset_id = ?"
+        if version is None:
+            row = connection.execute(query + " ORDER BY version DESC LIMIT 1", (session_id, dataset_id)).fetchone()
+        else:
+            row = connection.execute(query + " AND version = ?", (session_id, dataset_id, version)).fetchone()
+        if row is not None:
+            return row
+        owners = connection.execute(
+            "SELECT DISTINCT session_id FROM datasets WHERE dataset_id = ?", (dataset_id,),
+        ).fetchall()
+        if owners and all(owner["session_id"] != session_id for owner in owners):
+            raise PermissionError("Dataset belongs to another session")
+        raise LookupError("Dataset version was not found")
+
+    def get_dataset_for_session(
+        self, session_id: str, dataset_id: str, version: int | None = None,
+    ) -> sqlite3.Row:
+        with self._connect() as connection:
+            return self._require_dataset(connection, session_id, dataset_id, version)
+
+    def list_latest_datasets_for_session(self, session_id: str) -> list[sqlite3.Row]:
+        with self._connect() as connection:
+            return connection.execute(
+                """
+                SELECT d.* FROM datasets d JOIN (
+                    SELECT dataset_id, MAX(version) AS version FROM datasets
+                    WHERE session_id = ? GROUP BY dataset_id
+                ) latest USING (dataset_id, version)
+                WHERE d.session_id = ? ORDER BY d.dataset_id
+                """,
+                (session_id, session_id),
+            ).fetchall()
+
+    def delete_dataset_for_session(
+        self, session_id: str, dataset_id: str, *, active_run_id: str | None = None,
+    ) -> list[tuple[Path, str]]:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_dataset(connection, session_id, dataset_id)
+            affected = """
+                WITH direct AS (
+                    SELECT run_id FROM runs r WHERE session_id = ? AND (
+                        dataset_id = ? OR EXISTS (
+                            SELECT 1 FROM run_dataset_refs ref WHERE ref.run_id = r.run_id AND ref.dataset_id = ?
+                        )
+                    )
+                ), affected AS (
+                    SELECT run_id FROM direct UNION
+                    SELECT run_id FROM runs WHERE session_id = ? AND route = 'row_followup'
+                        AND parent_run_id IN (SELECT run_id FROM direct)
+                )
+            """
+            params = (session_id, dataset_id, dataset_id, session_id)
+            if connection.execute(
+                affected + """
+                SELECT 1 FROM runs JOIN affected USING (run_id)
+                WHERE status = 'RUNNING' OR run_id = ? LIMIT 1
+                """,
+                (*params, active_run_id),
+            ).fetchone() is not None:
+                raise DatasetInUseError("A running analysis references this dataset")
+            artifacts = connection.execute(
+                affected + "DELETE FROM artifacts WHERE run_id IN (SELECT run_id FROM affected) RETURNING path",
+                params,
+            ).fetchall()
+            connection.execute(
+                affected + """
+                UPDATE runs SET answer_json = NULL, published_dir = NULL
+                WHERE run_id IN (SELECT run_id FROM affected)
+                """,
+                params,
+            )
+            # Old runs retain a foreign key to the first input. Keep their history while detaching it.
+            connection.execute(
+                "UPDATE runs SET dataset_id = NULL, dataset_version = NULL WHERE session_id = ? AND dataset_id = ?",
+                (session_id, dataset_id),
+            )
+            rows = connection.execute(
+                "DELETE FROM datasets WHERE session_id = ? AND dataset_id = ? RETURNING stored_path, sha256",
+                (session_id, dataset_id),
+            ).fetchall()
+        for artifact in artifacts:
+            Path(artifact["path"]).unlink(missing_ok=True)
+        return list(dict.fromkeys((Path(row["stored_path"]), row["sha256"]) for row in rows if row["stored_path"]))
+
     def get_dataset_version(self, session_id: str, dataset: Dataset) -> int | None:
         with self._connect() as connection:
             row = connection.execute(
@@ -582,6 +684,7 @@ class RunStore:
         route: str | None = None,
         verification_level: str | None = None,
         outcome_kind: str | None = None,
+        dataset_ids: Iterable[str] = (),
     ) -> None:
         now = _utc_now()
         with self._connect() as connection:
@@ -611,11 +714,21 @@ class RunStore:
             )
             if update.rowcount != 1:
                 raise sqlite3.IntegrityError("UNIQUE constraint failed: runs.run_id")
+            self._register_run_dataset_refs(connection, run_id, dataset_ids)
             if thread_id is not None:
                 connection.execute(
                     "UPDATE sessions SET updated_at_utc = ? WHERE session_id = ? AND thread_id = ?",
                     (now, session_id, thread_id),
                 )
+
+    @staticmethod
+    def _register_run_dataset_refs(
+        connection: sqlite3.Connection, run_id: str, dataset_ids: Iterable[str],
+    ) -> None:
+        connection.executemany(
+            "INSERT OR IGNORE INTO run_dataset_refs (run_id, dataset_id) VALUES (?, ?)",
+            ((run_id, dataset_id) for dataset_id in dataset_ids),
+        )
 
     def record_failed_run(
         self, run_id: str, *, session_id: str, error_code: str, error_hint: str, attempt: int = 1,
@@ -838,15 +951,19 @@ class RunStore:
         route: str | None = None,
         verification_level: str | None = None,
         outcome_kind: str | None = None,
+        answer_json: str | None = None,
+        trace_path: str | Path | None = None,
     ) -> None:
         with self._connect() as connection:
             update = connection.execute(
                 """
                 UPDATE runs SET route = COALESCE(?, route), verification_level = COALESCE(?, verification_level),
-                    outcome_kind = COALESCE(?, outcome_kind), updated_at_utc = ?
+                    outcome_kind = COALESCE(?, outcome_kind), answer_json = COALESCE(?, answer_json),
+                    trace_path = COALESCE(?, trace_path), updated_at_utc = ?
                 WHERE run_id = ?
                 """,
-                (route, verification_level, outcome_kind, _utc_now(), run_id),
+                (route, verification_level, outcome_kind, answer_json,
+                 str(trace_path) if trace_path is not None else None, _utc_now(), run_id),
             )
             if update.rowcount != 1:
                 raise LookupError(f"Unknown run {run_id}")

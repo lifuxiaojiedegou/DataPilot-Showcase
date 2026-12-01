@@ -389,6 +389,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog="agent_app")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("smoke")
+    serve_parser = commands.add_parser("serve")
+    serve_parser.add_argument("--host", choices=("127.0.0.1", "localhost", "::1"), default="127.0.0.1")
+    serve_parser.add_argument("--port", type=int, default=8000)
     profile_parser = commands.add_parser("profile")
     run_parser = commands.add_parser("run")
     for dataset_parser in (profile_parser, run_parser):
@@ -416,6 +419,13 @@ def main() -> int:
     args = parser.parse_args()
     if args.command == "smoke":
         return smoke()
+    if args.command == "serve":
+        import uvicorn
+
+        from agent_app.api.app import create_app
+
+        uvicorn.run(create_app(), host=args.host, port=args.port)
+        return 0
     if args.command == "profile":
         return profile(args.csv_path, args.session_id, sheet=args.sheet, parser_profile_id=args.parser_profile)
     if args.command == "run":

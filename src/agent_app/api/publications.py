@@ -1,0 +1,172 @@
+"""Read verified publications and build client-facing result views."""
+
+import json
+from pathlib import Path
+from sqlite3 import Row
+
+from agent_app.interactive.evidence import _json_object, _read_verified
+from agent_app.interactive.schemas import DatasetPointer
+from agent_app.schemas.plan import PlanOut, PythonIntent
+from agent_app.schemas.result import ResultManifest
+from agent_app.storage.db import RunStore
+from agent_app.verify.verifier import VerificationError
+
+ARTIFACT_MEDIA_TYPES = {
+    "manifest.json": "application/json",
+    "replay.json": "application/json",
+    "table.json": "application/json",
+    "plot-data.json": "application/json",
+    "chart.png": "image/png",
+}
+
+RUN_SUMMARY_FIELDS = (
+    "run_id", "session_id", "thread_id", "parent_run_id", "question", "status", "outcome_kind", "route",
+    "verification_level", "error_code", "error_hint", "created_at_utc", "updated_at_utc", "finished_at_utc",
+)
+
+
+def run_summary(run: Row) -> dict:
+    view = {key: run[key] for key in RUN_SUMMARY_FIELDS}
+    if run["outcome_kind"] == "clarification" and run["status"] == "SUCCEEDED":
+        view["status"] = "PAUSED"
+    return view
+
+
+def artifact_bytes(run: Row, artifact: Row) -> bytes:
+    path = Path(artifact["path"])
+    if artifact["name"] not in ARTIFACT_MEDIA_TYPES or not run["published_dir"]:
+        raise LookupError("Artifact is not a published result")
+    published = Path(run["published_dir"]).absolute()
+    if path.name != artifact["name"] or path.resolve() != published / artifact["name"]:
+        raise VerificationError("INVARIANT_VIOLATION", "Artifact is outside its publication directory")
+    return _read_verified(artifact)
+
+
+class Publication:
+    def __init__(self, store: RunStore, run: Row):
+        self.run = run
+        self.artifacts = {
+            item["name"]: item for item in store.list_artifacts_for_session(run["run_id"], run["session_id"])
+            if item["name"] in ARTIFACT_MEDIA_TYPES
+        }
+
+    def read(self, name: str) -> bytes:
+        record = self.artifacts.get(name)
+        if record is None:
+            raise LookupError("Artifact is not a registered result")
+        return artifact_bytes(self.run, record)
+
+    def manifest(self) -> ResultManifest:
+        result = ResultManifest.model_validate_json(self.read("manifest.json"))
+        if result.run_id != self.run["run_id"]:
+            raise VerificationError("INVARIANT_VIOLATION", "Manifest belongs to a different run")
+        return result
+
+    def replay(self, manifest: ResultManifest) -> dict:
+        replay = _json_object(self.read("replay.json"))
+        if (
+            replay.get("run_id") != self.run["run_id"]
+            or replay.get("dataset_hashes") != manifest.dataset_hashes
+            or replay.get("plan_sha256") != manifest.plan_sha256
+        ):
+            raise VerificationError("INVARIANT_VIOLATION", "Replay does not match its result manifest")
+        return replay
+
+    def table(self, artifact_id: str | None, page: int, page_size: int) -> dict:
+        manifest = self.manifest()
+        artifact_id = artifact_id or next((item.id for item in manifest.tables), "table")
+        record = next((item for item in manifest.tables if item.id == artifact_id), None)
+        if record is None:
+            raise LookupError("Table is not listed in the result manifest")
+        replay = self.replay(manifest)
+        name = replay.get("artifact_ids", {}).get(artifact_id)
+        if name not in {"table.json", "plot-data.json"} or name not in self.artifacts:
+            raise LookupError("Table is not a registered artifact")
+        registered = self.artifacts[name]
+        if registered["sha256"] != record.sha256 or registered["size_bytes"] != record.bytes:
+            raise VerificationError("INVARIANT_VIOLATION", "Table does not match its result manifest")
+        data = _json_object(self.read(name))
+        if name == "plot-data.json":
+            x, y = data["x"], data["y"]
+            keys = (replay.get("plan") or replay["intent"])["result"]["key_columns"]
+            data = {
+                "columns": [x, y], "key_columns": keys or ([x] if "plan" in replay else []),
+                "units": {} if data.get("unit") is None else {y: data["unit"]},
+                "total_rows": len(data["points"]), "truncated": False, "rows": data["points"],
+            }
+        start = (page - 1) * page_size
+        columns = list(data["columns"].keys()) if isinstance(data["columns"], dict) else list(data["columns"])
+        rows = [
+            _with_row_key(row, data["key_columns"])
+            for row in data["rows"][start:start + page_size]
+        ]
+        return {
+            **data, "columns": columns, "rows": rows, "run_id": self.run["run_id"], "artifact_id": artifact_id,
+            "artifact_sha256": record.sha256, "page": page, "page_size": page_size,
+        }
+
+
+def _with_row_key(row: dict, columns: list[str]) -> dict:
+    if "row_key" in row or not columns:
+        return row
+    values = [row[column] for column in columns]
+    key = values[0] if len(values) == 1 and isinstance(values[0], str) and values[0] else values
+    return {**row, "row_key": key}
+
+
+def replay_datasets(replay: dict, manifest: ResultManifest) -> list[DatasetPointer]:
+    pointers = [
+        DatasetPointer(
+            dataset_id=entry["id"], version=entry["version"], sha256=entry["sha256"],
+            sheet=entry["sheet"], parser_profile_id=entry["parser_profile_id"],
+        )
+        for entry in replay["datasets"]
+    ]
+    if [item.sha256 for item in pointers] != manifest.dataset_hashes:
+        raise VerificationError("INVARIANT_VIOLATION", "Replay inputs do not match the result manifest")
+    return pointers
+
+
+def replay_plan(replay: dict) -> PlanOut | PythonIntent:
+    if "plan" in replay:
+        return PlanOut.model_validate(replay["plan"])
+    return PythonIntent.model_validate(replay["intent"])
+
+
+def run_detail(store: RunStore, run: Row, pending_interrupt: dict | None) -> dict:
+    publication = Publication(store, run)
+    manifest = replay = None
+    stale = False
+    if "manifest.json" in publication.artifacts:
+        manifest = publication.manifest()
+        replay = publication.replay(manifest)
+        active = {row["dataset_id"]: row for row in store.list_latest_datasets_for_session(run["session_id"])}
+        stale = any(
+            (current := active.get(pointer.dataset_id)) is None
+            or (current["sha256"], current["sheet"], current["parser_profile_id"])
+            != (pointer.sha256, pointer.sheet, pointer.parser_profile_id)
+            for pointer in replay_datasets(replay, manifest)
+        )
+        replay = {
+            key: replay[key] for key in (
+                "run_id", "schema_version", "datasets", "dataset_hashes", "plan", "intent", "plan_sha256",
+                "verification_level", "image_digest", "engine_digest", "code_sha256", "invariants_checked",
+            ) if key in replay
+        }
+        replay.setdefault("route", run["route"])
+    answer = json.loads(run["answer_json"]) if run["answer_json"] else None
+    evidence = answer if run["outcome_kind"] == "row_followup" else None
+    return {
+        **run_summary(run), "answer": evidence["answer"] if evidence is not None else answer,
+        "row_evidence": evidence, "pending_interrupt": pending_interrupt,
+        "manifest": manifest.model_dump(mode="json") if manifest else None,
+        "basis_card": manifest.basis_card.model_dump(mode="json") if manifest else (
+            evidence["basis_card"] if evidence is not None else None
+        ),
+        "replay_summary": replay,
+        "artifacts": [
+            {key: item[key] for key in ("name", "sha256", "size_bytes")}
+            for item in publication.artifacts.values()
+        ],
+        "stale_inputs": stale,
+    }

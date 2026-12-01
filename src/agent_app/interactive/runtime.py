@@ -7,6 +7,8 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
 from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from queue import SimpleQueue
 from threading import Condition, Event, Lock, Thread, get_ident
@@ -19,17 +21,22 @@ from langgraph.graph import END
 from langgraph.types import Command, interrupt
 from pydantic import TypeAdapter
 
+from agent_app.budget import offline_model_metadata
 from agent_app.graph.m1_graph import GraphRunOutcome, _State, _build_core_graph, _failure, _needs_clarification, run_m1_graph
-from agent_app.graph.trace import StateName
+from agent_app.graph.trace import StateName, TraceWriter
 from agent_app.planner.base import PlannerProvider
 from agent_app.sandbox.executor import SandboxExecutor
+from agent_app.schemas import PlanOut, PythonIntent
 from agent_app.schemas.common import Dataset, Text
 from agent_app.storage.db import InterruptConflictError, RunStore
 from agent_app.storage.intake import DatasetRecord
 from agent_app.verify.verifier import VerificationError
 
 from .evidence import RowEvidenceResult, build_dynamic_turn_context, build_published_artifact_pointer, inspect_published_row_evidence
-from .schemas import BoundedText, ClarificationPrompt, ClarificationResponse, DatasetPointer, RowFollowupRequest, SessionSummary
+from .schemas import (
+    BoundedText, ClarificationOption, ClarificationPrompt, ClarificationResponse, DatasetPointer,
+    RowFollowupRequest, SessionSummary,
+)
 
 
 class ExecutionSlotBusyError(RuntimeError):
@@ -37,6 +44,10 @@ class ExecutionSlotBusyError(RuntimeError):
 
 
 class PendingClarificationError(InterruptConflictError):
+    pass
+
+
+class RuntimeNotReadyError(RuntimeError):
     pass
 
 
@@ -69,6 +80,13 @@ class ExecutionSlot:
             if self._lease is lease:
                 self._lease = None
 
+    def status(self) -> tuple[bool, str | None]:
+        with self._lock:
+            lease = self._lease
+            if lease is None:
+                return False, None
+            return True, lease.owner_id if lease.kind in {"run", "resume", "row_followup"} else None
+
 
 RunResult = GraphRunOutcome | RowEvidenceResult
 _QUESTION = TypeAdapter(Text)
@@ -100,6 +118,21 @@ class _CheckpointState(TypedDict, total=False):
     run_id: str
     summary: dict
     clarification_fields: list[str]
+    clarification_options: list[dict]
+
+
+@dataclass(frozen=True)
+class _RunOptions:
+    authorized_python_approvals: frozenset[str] = frozenset()
+    authorized_period_end_overrides: frozenset[str] = frozenset()
+    rag_excerpts: tuple[dict[str, str], ...] = ()
+    replay_plan: PlanOut | PythonIntent | None = None
+
+
+@dataclass(frozen=True)
+class _BoundPlanner:
+    model_metadata: Callable
+    propose_plan: Callable
 
 
 @dataclass
@@ -163,6 +196,30 @@ class InteractiveRuntime:
              and parameters[name].kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)),
             None,
         )
+        self._planner_takes_approvals = (
+            "authorized_python_approvals" in parameters and parameters["authorized_python_approvals"].kind
+            in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+
+    @property
+    def ready(self) -> bool:
+        return self._ready
+
+    def slot_status(self) -> tuple[bool, str | None]:
+        return self.execution_slot.status()
+
+    def finish_profile(self, lease: SlotLease, *, cleanup_confirmed: bool) -> None:
+        with self._control:
+            if cleanup_confirmed:
+                lease.release()
+            else:
+                self._ready = False
+                self._unclean_lease = lease
+
+    def delete_dataset_for_session(self, session_id: str, dataset_id: str) -> list[tuple[Path, str]]:
+        with self._control:
+            active_run_id = self._active.run_id if self._active is not None else None
+            return self.store.delete_dataset_for_session(session_id, dataset_id, active_run_id=active_run_id)
 
     def startup(self) -> None:
         with self._lifecycle:
@@ -284,7 +341,24 @@ class InteractiveRuntime:
 
     def _require_ready(self) -> None:
         if not self._ready:
-            raise RuntimeError("Interactive runtime has not started")
+            raise RuntimeNotReadyError("Interactive runtime is unavailable")
+
+    def _load_summary(self, session_id: str, thread_id: str) -> SessionSummary:
+        snapshot = self._snapshot(thread_id)
+        return SessionSummary.model_validate(snapshot.values.get("summary") or {
+            "session_id": session_id, "thread_id": thread_id,
+        })
+
+    def get_session_summary(self, session_id: str, thread_id: str) -> SessionSummary:
+        with self._control:
+            self._require_ready()
+            owner = self.store.get_session_by_thread(thread_id)
+            if owner is None:
+                raise LookupError("Thread was not found")
+            if owner["session_id"] != session_id:
+                raise PermissionError("Thread belongs to another session")
+            future = self._dispatch(lambda: self._load_summary(session_id, thread_id))
+        return future.result()
 
     def _session(self, session_id: str, thread_id: str | None = None) -> str:
         _SESSION_IDENTIFIER.validate_python(session_id)
@@ -308,6 +382,12 @@ class InteractiveRuntime:
     def submit_run(
         self, session_id: str, thread_id: str | None = None, *, question: str,
         dataset_records: Sequence[DatasetRecord | DatasetPointer] | None = None,
+        authorized_python_approvals: frozenset[str] = frozenset(),
+        authorized_period_end_overrides: frozenset[str] = frozenset(),
+        parent_run_id: str | None = None,
+        rag_excerpts: Sequence[dict[str, str]] = (),
+        authorize_python: bool = False,
+        replay_plan: PlanOut | PythonIntent | None = None,
     ) -> RunHandle:
         question = _QUESTION.validate_python(question)
         refs = None if dataset_records is None else tuple(
@@ -318,10 +398,27 @@ class InteractiveRuntime:
             self._require_ready()
             thread_id = self._session(session_id, thread_id)
             self._guard_pending(session_id, thread_id)
+            if parent_run_id is not None:
+                self.store.get_run_for_session(parent_run_id, session_id)
             job = self._admit(session_id, thread_id, "run")
             try:
-                self.store.create_run(job.run_id, session_id=session_id, thread_id=thread_id, question=question)
-                return self._launch(job, lambda: self._run_graph(job, question, refs))
+                registered_refs = refs
+                if registered_refs is None:
+                    summary = self._dispatch(lambda: self._load_summary(session_id, thread_id)).result()
+                    registered_refs = summary.active_datasets
+                self.store.create_run(
+                    job.run_id, session_id=session_id, thread_id=thread_id, question=question,
+                    parent_run_id=parent_run_id, dataset_ids=(ref.dataset_id for ref in registered_refs),
+                )
+                if authorize_python:
+                    authorized_python_approvals = frozenset({f"approval_{job.run_id}"})
+                options = _RunOptions(
+                    authorized_python_approvals=frozenset(authorized_python_approvals),
+                    authorized_period_end_overrides=frozenset(authorized_period_end_overrides),
+                    rag_excerpts=tuple(dict(excerpt) for excerpt in rag_excerpts),
+                    replay_plan=replay_plan.model_copy(deep=True) if replay_plan is not None else None,
+                )
+                return self._launch(job, lambda: self._run_graph(job, question, refs, options=options))
             except BaseException:
                 job.lease.release()
                 raise
@@ -362,6 +459,9 @@ class InteractiveRuntime:
             values[key] = response.selected_option
         if set(values) != set(prompt.clarification_fields):
             raise ValueError("Clarifications must answer exactly the requested fields")
+        if len(prompt.clarification_fields) == 1 and prompt.options:
+            if values[prompt.clarification_fields[0]] not in {option.id for option in prompt.options}:
+                raise ValueError("Selected option is unavailable for this clarification")
         return values
 
     def cancel_clarification(self, thread_id: str, *, session_id: str, interrupt_id: str | None = None):
@@ -460,19 +560,33 @@ class InteractiveRuntime:
                 if job.cleanup_confirmed:
                     job.lease.release()
                 else:
+                    self._ready = False
                     self._unclean_lease = job.lease
             with self._events:
                 self._events.notify_all()
 
     def _followup(self, job: _Job, request: RowFollowupRequest) -> RowEvidenceResult:
+        now = datetime.now(UTC).isoformat()
+        trace = TraceWriter(self.logs_root, trace_id=f"trace_{uuid4().hex}", run_id=job.run_id)
+        self.store.update_run_metadata(job.run_id, trace_path=trace.path)
+        trace_fields = dict(
+            plan_retry_count=0, reason_code=None, route=None, started_at_utc=now,
+            duration_ms=None, container_triggered=False, image_digest=None, model_call_count=0,
+        )
+        trace.write(state="FOLLOWUP", event="enter", status="running", verification_level=None, **trace_fields)
         self._emit(job.run_id, "enter", "FOLLOWUP", "running", {})
         result = inspect_published_row_evidence(self.store, session_id=job.session_id, request=request)
         if self._seal(job):
             raise RuntimeError("Run cancelled")
         self.store.update_run_metadata(
             job.run_id, verification_level=result.verification_level, outcome_kind="row_followup",
+            answer_json=result.model_dump_json(),
         )
         self.store.finish_run(job.run_id, "SUCCEEDED")
+        trace.write(
+            state="FOLLOWUP", event="terminal", status="completed",
+            verification_level=result.verification_level, **trace_fields,
+        )
         self._emit(job.run_id, "terminal", "FOLLOWUP", "SUCCEEDED", {
             "source_run_id": request.run_id, "result_id": result.answer.published.result_id,
             "container_triggered": False, "model_call_count": 0, "outcome_kind": "row_followup",
@@ -521,7 +635,15 @@ class InteractiveRuntime:
                     return {}
                 turn.state = {**turn.state, **turn.handlers[name](turn.state)}
                 if name == "PLAN" and _needs_clarification(turn.state):
-                    return {"clarification_fields": list(turn.state["answer"].details.clarification_fields)}
+                    fields = list(turn.state["answer"].details.clarification_fields)
+                    provider = getattr(self.planner, "clarification_options", None)
+                    options = provider(turn.state["plan_in"].question, fields) if provider is not None else ()
+                    return {
+                        "clarification_fields": fields,
+                        "clarification_options": [
+                            ClarificationOption.model_validate(option).model_dump(mode="json") for option in options
+                        ],
+                    }
             except Exception as exc:
                 # Keep exceptions and their traceback out of LangGraph pending writes.
                 turn.exception = exc
@@ -534,11 +656,15 @@ class InteractiveRuntime:
         fields = state["clarification_fields"]
         payload = {
             "source_run_id": state["run_id"], "clarification_fields": fields,
-            "prompt_text": "Confirm the metric basis for these fields: " + ", ".join(fields), "options": [],
+            "prompt_text": "Confirm the metric basis for these fields: " + ", ".join(fields),
+            "options": state.get("clarification_options", []),
         }
         resumed_run_id = interrupt(payload)
         summary = self._invocations[resumed_run_id].summary
-        return {"run_id": resumed_run_id, "summary": summary.model_dump(mode="json"), "clarification_fields": []}
+        return {
+            "run_id": resumed_run_id, "summary": summary.model_dump(mode="json"),
+            "clarification_fields": [], "clarification_options": [],
+        }
 
     @staticmethod
     def _stage_event(state: str, event: str, status: str, payload: dict) -> None:
@@ -546,7 +672,7 @@ class InteractiveRuntime:
 
     def _run_graph(
         self, job: _Job, question: str, refs: Sequence[DatasetPointer] | None,
-        pending=None, values: dict[str, str] | None = None,
+        pending=None, values: dict[str, str] | None = None, *, options: _RunOptions = _RunOptions(),
     ) -> GraphRunOutcome:
         config = self._config(job.thread_id)
         paused = None
@@ -559,7 +685,8 @@ class InteractiveRuntime:
             self._invocations[job.run_id] = turn
             try:
                 graph_input = {
-                    "run_id": job.run_id, "summary": summary.model_dump(mode="json"), "clarification_fields": [],
+                    "run_id": job.run_id, "summary": summary.model_dump(mode="json"),
+                    "clarification_fields": [], "clarification_options": [],
                 }
                 if pending is not None:
                     graph_input = Command(resume={pending["interrupt_id"]: job.run_id})
@@ -604,16 +731,32 @@ class InteractiveRuntime:
                 updates["confirmed_clarifications"] = dict(list(confirmations.items())[-16:])
             summary = SessionSummary.model_validate({**summary.model_dump(), **updates})
             context = None
-            if self._context_arg is not None:
+            graph_options = dict(self._graph_options)
+            approvals = options.authorized_python_approvals or graph_options.get("authorized_python_approvals", frozenset())
+            graph_options["authorized_python_approvals"] = approvals
+            if options.authorized_period_end_overrides:
+                graph_options["authorized_period_end_overrides"] = options.authorized_period_end_overrides
+            planner = self.planner
+            if (replay := options.replay_plan) is not None:
+                if isinstance(replay, PythonIntent) and approvals:
+                    replay = replay.model_copy(update={"approval_id": min(approvals)})
+                planner = _BoundPlanner(offline_model_metadata, lambda *args, **kwargs: replay.model_copy(deep=True))
+            elif self._planner_takes_approvals:
+                planner = _BoundPlanner(
+                    self.planner.model_metadata,
+                    partial(self.planner.propose_plan, authorized_python_approvals=approvals),
+                )
+            if options.replay_plan is None and self._context_arg is not None:
                 context = {self._context_arg: (
-                    build_dynamic_turn_context(summary) if self._context_arg == "turn_context" else summary.model_copy(deep=True)
+                    build_dynamic_turn_context(summary, rag_excerpts=options.rag_excerpts)
+                    if self._context_arg == "turn_context" else summary.model_copy(deep=True)
                 )}
             outcome = run_m1_graph(
-                executor=_RunExecutor(self.executor, job), store=self.store, image_id=self.image_id, planner=self.planner,
+                executor=_RunExecutor(self.executor, job), store=self.store, image_id=self.image_id, planner=planner,
                 session_id=job.session_id, question=question, dataset_records=records, published_root=self.published_root,
                 logs_root=self.logs_root, inputs_root=self.inputs_root, run_id=job.run_id,
                 _interactive_drive=drive, _planner_context=context, _stage_event=self._stage_event,
-                _seal=lambda: self._seal(job), **self._graph_options,
+                _seal=lambda: self._seal(job), **graph_options,
             )
         finally:
             if pending is not None and not resume_finalized:
@@ -648,8 +791,6 @@ class InteractiveRuntime:
                 checkpoint_id=checkpoint_id, source_run_id=job.run_id, question=question,
                 dataset_refs=[p.model_dump(mode="json") for p in pointers], prompt=prompt.model_dump(mode="json"),
             )
-            self.store.finish_run(job.run_id, "SUCCEEDED")
-            self._emit(job.run_id, "clarification", "CLARIFY", "PAUSED", prompt.model_dump(mode="json"))
         else:
             kind = outcome.answer.outcome.status if hasattr(outcome.answer, "outcome") else outcome.answer.status
             if outcome.bundle is not None:
@@ -663,7 +804,14 @@ class InteractiveRuntime:
                 self._graph.update_state(
                     config, {"summary": summary.model_dump(mode="json")}, as_node="SAVE_SUMMARY",
                 )
-        self.store.update_run_metadata(job.run_id, route=route, verification_level=verification_level, outcome_kind=kind)
+        self.store.update_run_metadata(
+            job.run_id, route=route, verification_level=verification_level, outcome_kind=kind,
+            answer_json=outcome.answer.model_dump_json() if outcome.answer is not None else None,
+            trace_path=outcome.trace_path,
+        )
+        if status == "PAUSED":
+            self.store.finish_run(job.run_id, "SUCCEEDED")
+            self._emit(job.run_id, "clarification", "CLARIFY", "PAUSED", prompt.model_dump(mode="json"))
         self._emit(job.run_id, "terminal", "CLARIFY" if status == "PAUSED" else None, status, {
             **payload, "outcome_kind": kind, "route": route,
         })

@@ -1,0 +1,140 @@
+"""FastAPI application and ownership of the interactive runtime."""
+
+import logging
+import sqlite3
+from contextlib import AsyncExitStack, asynccontextmanager
+from inspect import signature
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import ValidationError
+from starlette.exceptions import HTTPException
+from starlette.responses import JSONResponse
+
+from agent_app import config
+from agent_app.interactive.runtime import ExecutionSlotBusyError, InteractiveRuntime, PendingClarificationError
+from agent_app.sandbox.executor import SandboxExecutor, SandboxInfraError, SandboxRunnerError
+from agent_app.sandbox.smoke import docker_client, resolve_trusted_image
+from agent_app.storage.db import DatasetInUseError, InterruptConflictError, RunStore
+from agent_app.storage.intake import IntakeError
+from agent_app.verify.verifier import VerificationError
+
+from .routes import APIError, router
+from .scenarios import InteractiveDemoCodegen, InteractiveDemoPlanner
+
+_LOG = logging.getLogger(__name__)
+
+
+def _response(status: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse({"code": code, "message": message}, status_code=status)
+
+
+async def _request_error(request: Request, exc: Exception) -> JSONResponse:
+    if isinstance(exc, APIError):
+        return _response(exc.status, exc.code, str(exc))
+    if isinstance(exc, PermissionError):
+        return _response(403, "POLICY_DENIED", str(exc))
+    if isinstance(exc, LookupError) or (isinstance(exc, HTTPException) and exc.status_code == 404):
+        return _response(404, "NOT_FOUND", str(exc))
+    if isinstance(exc, (ExecutionSlotBusyError, DatasetInUseError)):
+        return _response(409, "EXECUTION_SLOT_BUSY", "Another run is currently executing")
+    if isinstance(exc, PendingClarificationError):
+        return _response(409, "PENDING_CLARIFICATION", str(exc))
+    if isinstance(exc, InterruptConflictError):
+        return _response(409, "INTERRUPT_CONFLICT", str(exc))
+    if isinstance(exc, (IntakeError, SandboxRunnerError, VerificationError)):
+        if exc.code == "POLICY_DENIED":
+            return _response(403, "POLICY_DENIED", "Operation denied by the execution policy")
+        if exc.code in {"INFRA_ERROR", "TIMEOUT", "CANCELLED", "INTERRUPTED"}:
+            return _response(503, "INFRA_ERROR", "Sandbox or publication storage is unavailable")
+        code = "SCHEMA_INVALID" if isinstance(exc, VerificationError) or exc.code == "SCHEMA_INVALID" else "INPUT_INVALID"
+        message = str(exc) if isinstance(exc, (IntakeError, VerificationError)) else "Sandbox rejected the dataset"
+        return _response(400, code, message)
+    if isinstance(exc, (RequestValidationError, ValidationError, HTTPException)):
+        return _response(400, "INPUT_INVALID", "Request does not match the API schema")
+    if isinstance(exc, ValueError):
+        return _response(400, "INPUT_INVALID", str(exc))
+    return _response(503, "INFRA_ERROR", "Interactive runtime or storage is unavailable")
+
+
+def create_app(
+    *,
+    runtime: InteractiveRuntime | None = None,
+    store: RunStore | None = None,
+    executor: SandboxExecutor | None = None,
+    data_root: Path | None = None,
+    image_id: str | None = None,
+    extra_lifespan=None,
+    mcp_app=None,
+) -> FastAPI:
+    root = Path(data_root or config.RUNTIME_ROOT).absolute()
+    store = runtime.store if runtime is not None else (
+        store if store is not None else executor.store if executor is not None else RunStore(root / "db.sqlite")
+    )
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        async with AsyncExitStack() as stack:
+            active = runtime
+            try:
+                if active is None:
+                    sandbox = executor
+                    digest = image_id
+                    if sandbox is None:
+                        client = await run_in_threadpool(docker_client)
+                        stack.push_async_callback(run_in_threadpool, client.close)
+                        digest = digest or (await run_in_threadpool(resolve_trusted_image, client)).id
+                        sandbox = SandboxExecutor(
+                            client, store, root / "staging", lock_path=root / ".sandbox.lock",
+                        )
+                        stack.push_async_callback(run_in_threadpool, sandbox.close)
+                    if digest is None:
+                        digest = (await run_in_threadpool(resolve_trusted_image, sandbox.client)).id
+                    active = InteractiveRuntime(
+                        executor=sandbox, store=store, image_id=digest, planner=InteractiveDemoPlanner(),
+                        codegen=InteractiveDemoCodegen(), checkpoint_db_path=root / "checkpoints.sqlite",
+                        published_root=root / "published", logs_root=root / "logs", inputs_root=root / "inputs",
+                    )
+                app.state.runtime = active
+                stack.push_async_callback(run_in_threadpool, active.close)
+                await run_in_threadpool(active.startup)
+            except Exception:
+                _LOG.exception("Interactive runtime startup failed")
+            else:
+                if extra_lifespan is not None:
+                    hook = extra_lifespan
+                    if callable(hook):
+                        try:
+                            signature(hook).bind(app)
+                        except TypeError:
+                            hook = hook()
+                        else:
+                            hook = hook(app)
+                    await stack.enter_async_context(hook)
+            yield
+
+    app = FastAPI(lifespan=lifespan)
+    app.state.runtime = runtime
+    app.state.image_id = image_id
+    app.state.inputs_root = Path(runtime.inputs_root) if runtime is not None and runtime.inputs_root else root / "inputs"
+    app.state.upload_root = app.state.inputs_root.parent / "uploads"
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["X-Session-Id", "Content-Type", "Last-Event-ID"],
+    )
+    for error in (
+        APIError, PermissionError, LookupError, ExecutionSlotBusyError, DatasetInUseError,
+        PendingClarificationError, InterruptConflictError, IntakeError, SandboxRunnerError,
+        SandboxInfraError, VerificationError, RequestValidationError, ValidationError, HTTPException,
+        ValueError, OSError, sqlite3.Error,
+    ):
+        app.add_exception_handler(error, _request_error)
+    app.include_router(router, prefix="/api")
+    if mcp_app is not None:
+        app.mount("/", mcp_app)
+    return app
