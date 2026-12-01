@@ -200,6 +200,7 @@ class InteractiveRuntime:
         self._active: _Job | None = None
         self._unclean_lease: SlotLease | None = None
         self._invocations: dict[str, _Invocation] = {}
+        self._summary_cache: dict[str, SessionSummary] = {}
         parameters = inspect.signature(planner.propose_plan).parameters
         self._context_arg = next(
             (name for name in ("turn_context", "session_summary") if name in parameters
@@ -253,6 +254,7 @@ class InteractiveRuntime:
                     raise SessionInUseError("A running analysis belongs to this session")
                 active_run_id = self._active.run_id if self._active is not None else None
                 thread_id, snapshots = self.store.delete_session(session_id, active_run_id=active_run_id)
+                self._summary_cache.pop(thread_id, None)
                 future = self._dispatch(lambda: self._saver.delete_thread(thread_id) if self._saver is not None else None)
             future.result()
             return snapshots
@@ -400,7 +402,9 @@ class InteractiveRuntime:
             raise RuntimeNotReadyError("Interactive runtime is unavailable")
 
     def _load_summary(self, session_id: str, thread_id: str) -> SessionSummary:
-        return self._filter_summary(self._summary_from_snapshot(session_id, thread_id, self._snapshot(thread_id)))
+        summary = self._filter_summary(self._summary_from_snapshot(session_id, thread_id, self._snapshot(thread_id)))
+        self._summary_cache[thread_id] = summary
+        return summary
 
     @staticmethod
     def _summary_from_snapshot(session_id: str, thread_id: str, snapshot) -> SessionSummary:
@@ -458,6 +462,7 @@ class InteractiveRuntime:
             self._graph.update_state(
                 self._config(thread_id), {"summary": filtered.model_dump(mode="json")}, as_node="SAVE_SUMMARY",
             )
+        self._summary_cache[thread_id] = filtered
 
     def get_session_summary(self, session_id: str, thread_id: str) -> SessionSummary:
         with self._control:
@@ -467,6 +472,11 @@ class InteractiveRuntime:
                 raise LookupError("Thread was not found")
             if owner["session_id"] != session_id:
                 raise PermissionError("Thread belongs to another session")
+            if self._active is not None:
+                cached = self._summary_cache.get(thread_id) or SessionSummary(
+                    session_id=session_id, thread_id=thread_id,
+                )
+                return self._filter_summary(cached)
             future = self._dispatch(lambda: self._load_summary(session_id, thread_id))
         return future.result()
 

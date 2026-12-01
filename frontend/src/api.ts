@@ -84,6 +84,22 @@ export function createSession(title?: string): Promise<SessionInfo> {
   });
 }
 
+export function renameSession(sessionId: string, title: string | null): Promise<SessionInfo> {
+  return requestJson<SessionInfo>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'PATCH',
+    sessionId,
+    body: { title },
+  });
+}
+
+export function fetchRagDictionary(): Promise<{
+  available: boolean;
+  manifest: Record<string, unknown> | null;
+  documents: { doc_id: string; title?: string; category?: string; summary?: string }[];
+}> {
+  return requestJson('/api/rag/dictionary');
+}
+
 export function deleteSession(sessionId: string): Promise<{ deleted: boolean; session_id: string }> {
   return requestJson<{ deleted: boolean; session_id: string }>(
     `/api/sessions/${encodeURIComponent(sessionId)}`,
@@ -269,6 +285,12 @@ export function artifactUrl(sessionId: string, runId: string, artifactName: stri
   return `/api/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactName)}?${qs.toString()}`;
 }
 
+export function tableCsvUrl(sessionId: string, runId: string, artifactId?: string): string {
+  const qs = new URLSearchParams({ session_id: sessionId });
+  if (artifactId) qs.set('artifact_id', artifactId);
+  return `/api/runs/${encodeURIComponent(runId)}/table.csv?${qs.toString()}`;
+}
+
 export function subscribeRunEvents(
   sessionId: string,
   runId: string,
@@ -308,6 +330,10 @@ export function subscribeRunEvents(
   for (const eventName of ['enter', 'exit', 'retry', 'stage', 'clarification', 'terminal', 'error', 'message']) {
     source.addEventListener(eventName, handleMessage as EventListener);
   }
+
+  source.onopen = () => {
+    consecutiveErrors = 0;
+  };
 
   source.onerror = () => {
     if (closed) return;

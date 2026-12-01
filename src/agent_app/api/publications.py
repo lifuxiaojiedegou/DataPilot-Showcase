@@ -1,5 +1,7 @@
 """Read verified publications and build client-facing result views."""
 
+import csv
+import io
 import json
 from sqlite3 import Row
 
@@ -67,7 +69,7 @@ class Publication:
             raise VerificationError("INVARIANT_VIOLATION", "Replay does not match its result manifest")
         return replay
 
-    def table(self, artifact_id: str | None, page: int, page_size: int) -> dict:
+    def _verified_table(self, artifact_id: str | None) -> tuple[str, object, list[str], dict]:
         manifest = self.manifest()
         artifact_id = artifact_id or next((item.id for item in manifest.tables), "table")
         record = next((item for item in manifest.tables if item.id == artifact_id), None)
@@ -89,8 +91,12 @@ class Publication:
                 "units": {} if data.get("unit") is None else {y: data["unit"]},
                 "total_rows": len(data["points"]), "truncated": False, "rows": data["points"],
             }
-        start = (page - 1) * page_size
         columns = list(data["columns"].keys()) if isinstance(data["columns"], dict) else list(data["columns"])
+        return artifact_id, record, columns, data
+
+    def table(self, artifact_id: str | None, page: int, page_size: int) -> dict:
+        artifact_id, record, columns, data = self._verified_table(artifact_id)
+        start = (page - 1) * page_size
         key_columns = data["key_columns"]
         rows, row_key_tokens = [], []
         for row in data["rows"][start:start + page_size]:
@@ -105,6 +111,24 @@ class Publication:
             "run_id": self.run["run_id"], "artifact_id": artifact_id,
             "artifact_sha256": record.sha256, "page": page, "page_size": page_size,
         }
+
+    def table_csv(self, artifact_id: str | None) -> tuple[str, bytes]:
+        artifact_id, _, columns, data = self._verified_table(artifact_id)
+        buffer = io.StringIO(newline="")
+        writer = csv.writer(buffer, lineterminator="\r\n")
+        writer.writerow(columns)
+        for row in data["rows"]:
+            formatted = []
+            for column in columns:
+                value = row.get(column)
+                if value is None:
+                    formatted.append("")
+                elif isinstance(value, (dict, list)):
+                    formatted.append(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+                else:
+                    formatted.append(str(value))
+            writer.writerow(formatted)
+        return artifact_id, ("\ufeff" + buffer.getvalue()).encode("utf-8")
 
 
 def _row_key(row: dict, key_columns: list[str]) -> str | list | None:

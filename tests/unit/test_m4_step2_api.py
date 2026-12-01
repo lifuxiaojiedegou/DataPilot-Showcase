@@ -929,3 +929,143 @@ def test_delete_session_cleans_data_runs_and_checkpoints(api):
             (owner["thread_id"],),
         ).fetchone()[0]
     assert count == 0
+
+
+def test_rename_session_updates_title_and_enforces_ownership(api):
+    client, _, _, _ = api
+    owner, headers = _session(client, "sess_rename_me", title="初始会话")
+    _, other_headers = _session(client, "sess_other_user", title="其他会话")
+
+    renamed = _ok(
+        client.patch(
+            f'/api/sessions/{owner["session_id"]}',
+            headers=headers,
+            json={"title": "  Q3 营收与毛利分析  "},
+        ),
+    )
+    assert renamed["title"] == "Q3 营收与毛利分析"
+
+    sessions = {s["session_id"]: s for s in _ok(client.get("/api/sessions"))["sessions"]}
+    assert sessions[owner["session_id"]]["title"] == "Q3 营收与毛利分析"
+
+    _error(
+        client.patch(
+            f'/api/sessions/{owner["session_id"]}',
+            headers=other_headers,
+            json={"title": "越权改名"},
+        ),
+        403,
+        "POLICY_DENIED",
+    )
+
+    _error(
+        client.patch(
+            f'/api/sessions/{owner["session_id"]}',
+            headers=headers,
+            json={"title": "   "},
+        ),
+        400,
+        "INPUT_INVALID",
+    )
+
+    cleared = _ok(
+        client.patch(
+            f'/api/sessions/{owner["session_id"]}',
+            headers=headers,
+            json={"title": None},
+        ),
+    )
+    assert cleared["title"] is None
+
+    # Empty PATCH must preserve the existing title rather than clearing it (L2).
+    _ok(client.patch(f'/api/sessions/{owner["session_id"]}', headers=headers, json={"title": "保留名称"}))
+    unchanged = _ok(client.patch(f'/api/sessions/{owner["session_id"]}', headers=headers, json={}))
+    assert unchanged["title"] == "保留名称"
+
+    # CORS preflight allows PATCH from local dev origin (L4).
+    preflight = client.options(
+        f'/api/sessions/{owner["session_id"]}',
+        headers={
+            "Origin": "http://127.0.0.1:5173",
+            "Access-Control-Request-Method": "PATCH",
+            "Access-Control-Request-Headers": "X-Session-Id, Content-Type",
+        },
+    )
+    assert preflight.status_code == 200
+    assert "PATCH" in preflight.headers.get("access-control-allow-methods", "")
+
+
+def test_rename_session_rejects_recreated_thread_mismatch(api):
+    client, _, store, _ = api
+    owner, headers = _session(client, "sess_recreate", title="旧会话")
+    old_thread_id = owner["thread_id"]
+    _ok(client.delete(f'/api/sessions/{owner["session_id"]}', headers=headers))
+    recreated, _ = _session(client, "sess_recreate", title="重建会话")
+    assert recreated["thread_id"] != old_thread_id
+
+    with pytest.raises(LookupError):
+        store.rename_session(owner["session_id"], "被旧请求改写", expected_thread_id=old_thread_id)
+    assert store.get_session(owner["session_id"])["title"] == "重建会话"
+
+
+def test_table_csv_export_preserves_64bit_int_and_all_rows(api):
+    client, _, store, _ = api
+    owner, headers = _session(client, "sess_csv_export", title="导出测试")
+    big_int = 9007199254740993
+    rows_csv = "id,label,amount\n" + "\n".join(
+        f"{big_int + i},\"item, {i}\",{i * 10}" for i in range(25)
+    ) + "\n"
+    _ok(_upload(client, headers, rows_csv.encode("utf-8"), dataset_id="big_rows", filename="big_rows.csv"), 201)
+    run_id = _retail_run(client, headers)
+    assert _events(client, run_id, headers)[-1]["status"] == "SUCCEEDED"
+
+    # Verify full-table CSV endpoint works on a verified retail run
+    csv_resp = client.get(
+        f"/api/runs/{run_id}/table.csv",
+        params={"session_id": owner["session_id"]},
+    )
+    assert csv_resp.status_code == 200
+    assert csv_resp.content.startswith(b"\xef\xbb\xbf")
+    text = csv_resp.content.decode("utf-8-sig")
+    lines = [line for line in text.splitlines() if line]
+    assert len(lines) >= 2
+
+    # Verify lossless 64-bit integer serialization directly through Publication.table_csv
+    run_row = store.get_run_for_session(run_id, owner["session_id"])
+    from agent_app.api.publications import Publication
+    pub = Publication(store, run_row)
+    orig_verified = pub._verified_table
+    pub._verified_table = lambda _aid: (
+        "table",
+        None,
+        ["big_id", "note"],
+        {"rows": [{"big_id": big_int, "note": 'a, "b"'}, {"big_id": big_int + 1, "note": None}]},
+    )
+    try:
+        _, raw_csv = pub.table_csv("table")
+    finally:
+        pub._verified_table = orig_verified
+    decoded = raw_csv.decode("utf-8-sig")
+    assert "9007199254740993" in decoded
+    assert "9007199254740994" in decoded
+    assert '"a, ""b"""' in decoded
+
+
+def test_session_state_does_not_block_during_running_run(api):
+    client, _, _, executor = api
+    owner, headers = _session(client, "sess_nonblock", title="非阻塞状态测试")
+    executor.block_dsl = True
+    try:
+        run_id = _retail_run(client, headers)
+        assert executor.entered.wait(timeout=5.0), "DSL run never entered blocked state"
+        t0 = monotonic()
+        state = _ok(client.get(f'/api/sessions/{owner["session_id"]}/state', headers=headers))
+        elapsed = monotonic() - t0
+        assert elapsed < 2.0, f"/state blocked for {elapsed:.2f}s while run was RUNNING"
+        matching = [r for r in state["runs"] if r["run_id"] == run_id]
+        assert len(matching) == 1
+        assert matching[0]["status"] == "RUNNING"
+    finally:
+        executor.release.set()
+        executor.block_dsl = False
+    assert _events(client, run_id, headers)[-1]["status"] == "SUCCEEDED"

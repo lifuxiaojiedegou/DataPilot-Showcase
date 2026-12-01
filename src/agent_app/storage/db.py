@@ -303,6 +303,39 @@ class RunStore:
                 "SELECT * FROM sessions ORDER BY created_at_utc ASC, rowid ASC",
             ).fetchall()
 
+    def rename_session(
+        self, session_id: str, title: str | None, *, expected_thread_id: str | None = None,
+    ) -> sqlite3.Row:
+        normalized = title.strip() if title is not None else None
+        if normalized == "":
+            normalized = None
+        now = _utc_now()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if expected_thread_id is not None:
+                row = connection.execute(
+                    """
+                    UPDATE sessions
+                    SET title = ?, updated_at_utc = ?
+                    WHERE session_id = ? AND thread_id = ?
+                    RETURNING *
+                    """,
+                    (normalized, now, session_id, expected_thread_id),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    """
+                    UPDATE sessions
+                    SET title = ?, updated_at_utc = ?
+                    WHERE session_id = ?
+                    RETURNING *
+                    """,
+                    (normalized, now, session_id),
+                ).fetchone()
+            if row is None:
+                raise LookupError("Session was not found")
+            return row
+
     def delete_session(
         self, session_id: str, *, active_run_id: str | None = None,
     ) -> tuple[str, list[tuple[Path, str]]]:

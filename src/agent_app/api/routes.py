@@ -42,6 +42,10 @@ class NewSession(Contract):
     title: BoundedText | None = None
 
 
+class UpdateSession(Contract):
+    title: BoundedText | None = None
+
+
 class NewRun(Contract):
     question: Text
     dataset_ids: Annotated[list[IdStr], Field(min_length=1, max_length=2)] | None = None
@@ -206,6 +210,17 @@ def create_session(runtime: Runtime, body: NewSession | None = None):
 @router.get("/sessions")
 def list_sessions(runtime: Runtime):
     return {"sessions": [dict(row) for row in runtime.store.list_sessions()]}
+
+
+@router.patch("/sessions/{session_id}")
+def update_session(session_id: str, body: UpdateSession, session: OwnedSession, runtime: Runtime):
+    if "title" not in body.model_fields_set:
+        return dict(session)
+    return dict(
+        runtime.store.rename_session(
+            session_id, body.title, expected_thread_id=session["thread_id"],
+        )
+    )
 
 
 @router.delete("/sessions/{session_id}")
@@ -439,6 +454,22 @@ def table(
 ):
     run = runtime.store.get_run_for_session(run_id, _caller(request))
     return Publication(runtime.store, run).table(artifact_id, page, page_size)
+
+
+@router.get("/runs/{run_id}/table.csv", response_class=StreamingResponse)
+def table_csv(
+    run_id: str, request: Request, runtime: Runtime, artifact_id: str | None = None,
+):
+    session_id = _caller(request, query_fallback=True)
+    run = runtime.store.get_run_for_session(run_id, session_id)
+    resolved_id, content = Publication(runtime.store, run).table_csv(artifact_id)
+    safe_id = "".join(ch if ch.isalnum() or ch in {"_", "-"} else "_" for ch in resolved_id)
+    filename = f"datapilot_{run_id[:10]}_{safe_id}.csv"
+    return StreamingResponse(
+        iter((content,)),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get("/runs/{run_id}/row-evidence")

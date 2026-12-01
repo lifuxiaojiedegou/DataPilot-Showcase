@@ -1,14 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  FileSpreadsheet,
-  FolderPlus,
-  Play,
-  Plus,
-  ShieldAlert,
-  Square,
-  Trash2,
-  Upload,
-} from 'lucide-react';
+import { Database, Pencil, X } from 'lucide-react';
 import {
   ApiError,
   cancelClarification,
@@ -17,12 +8,15 @@ import {
   deleteDataset,
   deleteSession,
   fetchHealth,
+  fetchRagDictionary,
+  getRowEvidence,
   getRunDetail,
   getSessionState,
   listScenarios,
   listSessions,
   loadScenario,
   profileDataset,
+  renameSession,
   replayRun,
   resumeClarification,
   submitRowFollowup,
@@ -30,1195 +24,1205 @@ import {
   subscribeRunEvents,
   uploadDataset,
 } from './api';
-import ReportView from './components/ReportView';
+import ClarificationCard from './components/ClarificationCard';
+import Composer from './components/Composer';
+import DataDrawer from './components/DataDrawer';
+import EvidenceDrawer, { type ActiveEvidenceContext } from './components/EvidenceDrawer';
+import ReportCard, { type RowReturnTarget } from './components/ReportCard';
+import Sidebar from './components/Sidebar';
+import WelcomeView from './components/WelcomeView';
 import type {
-  DatasetView,
   HealthStatus,
   ProfileOut,
   RunDetailResponse,
   RunEventRecord,
+  RunSummaryView,
   ScenarioView,
   SessionInfo,
   SessionStateResponse,
 } from './types';
+import { nextSessionTitle, sessionDisplayTitle } from './utils';
 
-type PageView = 'work' | 'cases' | 'history' | 'settings';
+type RightDrawer =
+  | { kind: 'none' }
+  | { kind: 'data'; tab: 'datasets' | 'scenarios' }
+  | { kind: 'evidence' };
 
-const STAGE_STEPS = [
-  { key: 'PROFILE', label: '探查输入', nodes: ['PROFILE'] },
-  { key: 'PLAN', label: '计划与口径校验', nodes: ['PLAN', 'CLARIFY', 'CODEGEN'] },
-  { key: 'EXEC', label: '隔离沙箱执行', nodes: ['DSL_RUN', 'SANDBOX_RUN', 'SELF_HEAL', 'FOLLOWUP'] },
-  { key: 'VERIFY', label: '审计与发布', nodes: ['VERIFY', 'SYNTHESIZE'] },
-] as const;
+const ACTIVE_SESSION_STORAGE_KEY = 'datapilot.activeSessionId';
+const MAX_SSE_AUTO_RETRIES = 2;
+const MAX_SSE_TOTAL_ATTACHES = 3;
 
-function computeStageState(
-  events: RunEventRecord[],
-  nodes: readonly string[],
-): 'wait' | 'active' | 'done' | 'failed' {
-  const relevant = events.filter((e) => e.state && nodes.includes(e.state));
-  if (!relevant.length) return 'wait';
-  const latest = relevant[relevant.length - 1];
-  if (latest.status === 'failed' || latest.status === 'FAILED' || latest.status === 'CANCELLED') {
-    return 'failed';
+function readSavedSessionId(): string | null {
+  try {
+    return window.localStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
+  } catch {
+    return null;
   }
-  if (
-    latest.event_type === 'exit' ||
-    latest.event_type === 'terminal' ||
-    latest.status === 'completed' ||
-    latest.status === 'SUCCEEDED'
-  ) {
-    return 'done';
-  }
-  return 'active';
 }
 
-function nextSessionTitle(list: SessionInfo[]): string {
-  let maxNum = 0;
-  for (const s of list) {
-    const match = /^会话\s+(\d+)$/.exec((s.title ?? '').trim());
-    if (match) {
-      const n = Number(match[1]);
-      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+function saveActiveSessionId(sid: string | null): void {
+  try {
+    if (sid) {
+      window.localStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, sid);
+    } else {
+      window.localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
     }
+  } catch {
+    // ignore storage errors in restricted environments
   }
-  return `会话 ${Math.max(maxNum, list.length) + 1}`;
 }
 
-function statusBadge(status: string, outcomeKind: string | null): { label: string; kind: string } {
-  if (outcomeKind === 'clarification') return { label: '等待澄清', kind: 'warn' };
-  if (status === 'SUCCEEDED') return { label: '已完成', kind: 'good' };
-  if (status === 'RUNNING') return { label: '运行中', kind: 'progress' };
-  if (status === 'CANCELLED') return { label: '已取消', kind: 'warn' };
-  if (status === 'INTERRUPTED') return { label: '已中断', kind: 'warn' };
-  return { label: '失败', kind: 'bad' };
+function makeOptimisticRun(params: {
+  runId: string;
+  sessionId: string;
+  threadId: string | null;
+  question: string;
+  parentRunId?: string | null;
+  route?: string | null;
+}): RunSummaryView {
+  const now = new Date().toISOString();
+  return {
+    run_id: params.runId,
+    session_id: params.sessionId,
+    thread_id: params.threadId,
+    parent_run_id: params.parentRunId ?? null,
+    question: params.question,
+    status: 'RUNNING',
+    outcome_kind: null,
+    route: params.route ?? null,
+    verification_level: null,
+    error_code: null,
+    error_hint: null,
+    created_at_utc: now,
+    updated_at_utc: now,
+    finished_at_utc: null,
+  };
 }
 
 export default function App() {
-  const [page, setPage] = useState<PageView>('work');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [health, setHealth] = useState<HealthStatus | null>(null);
+  const [ragDocCount, setRagDocCount] = useState<number | null>(null);
+
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [sessionId, setSessionId] = useState<string>('');
   const [sessionState, setSessionState] = useState<SessionStateResponse | null>(null);
   const [scenarios, setScenarios] = useState<ScenarioView[]>([]);
 
   const [selectedDatasetIds, setSelectedDatasetIds] = useState<string[]>([]);
-  const [question, setQuestion] = useState<string>('');
-  const [authorizePython, setAuthorizePython] = useState<boolean>(false);
-  const [ragEnabled, setRagEnabled] = useState<boolean>(false);
+  const [question, setQuestion] = useState('');
+  const [ragEnabled, setRagEnabled] = useState(false);
+  const [authorizePython, setAuthorizePython] = useState(false);
 
-  const [dataDrawerOpen, setDataDrawerOpen] = useState<boolean>(false);
-  const [uploadParserProfile, setUploadParserProfile] = useState<string>('csv_utf8_v1');
-  const [uploadSheet, setUploadSheet] = useState<string>('');
-  const [uploading, setUploading] = useState<boolean>(false);
-  const [dataError, setDataError] = useState<string | null>(null);
-  const [formError, setFormError] = useState<string | null>(null);
-  const [viewingProfile, setViewingProfile] = useState<{ dataset: DatasetView; profile: ProfileOut } | null>(null);
-  const [profilingId, setProfilingId] = useState<string | null>(null);
-
+  const [runDetails, setRunDetails] = useState<Record<string, RunDetailResponse>>({});
+  const [optimisticRun, setOptimisticRun] = useState<RunSummaryView | null>(null);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [activeRunSessionId, setActiveRunSessionId] = useState<string | null>(null);
   const [liveEvents, setLiveEvents] = useState<RunEventRecord[]>([]);
-  const [streamError, setStreamError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState<boolean>(false);
-  const [canceling, setCanceling] = useState<boolean>(false);
-  const [deletingSession, setDeletingSession] = useState<boolean>(false);
-  const [viewingRun, setViewingRun] = useState<RunDetailResponse | null>(null);
 
-  const [selectedClarifyOption, setSelectedClarifyOption] = useState<string>('');
-  const [customClarifyText, setCustomClarifyText] = useState<string>('');
-  const [liveNotice, setLiveNotice] = useState<string>('');
+  const [rightDrawer, setRightDrawer] = useState<RightDrawer>({ kind: 'none' });
+  const [evidenceCtx, setEvidenceCtx] = useState<ActiveEvidenceContext | null>(null);
+  const [returnFocusTarget, setReturnFocusTarget] = useState<RowReturnTarget | null>(null);
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [editingTopTitle, setEditingTopTitle] = useState(false);
+  const [topTitleDraft, setTopTitleDraft] = useState('');
+
+  const [submitting, setSubmitting] = useState(false);
+  const [cancelingRunId, setCancelingRunId] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [profilingId, setProfilingId] = useState<string | null>(null);
+  const [deletingSessionId, setDeletingSessionId] = useState<string | null>(null);
+
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [dataError, setDataError] = useState<string | null>(null);
+  const [noticeBanner, setNoticeBanner] = useState<string | null>(null);
+
+  // Guard refs (M2/M3/M5: isolate stale async responses, deletion races, and SSE retry bounds)
+  const activeSessionIdRef = useRef<string>('');
+  const sessionEpochRef = useRef<number>(0);
+  const sessionLoadSeqRef = useRef<number>(0);
+  const evidenceSeqRef = useRef<number>(0);
+  const sessionsRef = useRef<SessionInfo[]>([]);
+  const runDetailsRef = useRef<Record<string, RunDetailResponse>>({});
+  const subscribedRunIdRef = useRef<string | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
+  const sseFailureCountRef = useRef<Record<string, number>>({});
+  const sseTotalAttachCountRef = useRef<Record<string, number>>({});
+  const lastEventSeqRef = useRef<Record<string, number>>({});
+  const sseRetryTimerRef = useRef<number | null>(null);
+  const quickUploadRef = useRef<HTMLInputElement | null>(null);
+  const scrollBottomRef = useRef<HTMLDivElement | null>(null);
+  const topTitleInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    activeSessionIdRef.current = sessionId;
+    if (sessionId) {
+      saveActiveSessionId(sessionId);
+    }
+  }, [sessionId]);
+
+  useEffect(() => {
+    sessionsRef.current = sessions;
+  }, [sessions]);
+
+  useEffect(() => {
+    runDetailsRef.current = runDetails;
+  }, [runDetails]);
+
+  useEffect(() => {
+    if (editingTopTitle && topTitleInputRef.current) {
+      topTitleInputRef.current.focus();
+      topTitleInputRef.current.select();
+    }
+  }, [editingTopTitle]);
+
+  const clearRetryTimer = useCallback(() => {
+    if (sseRetryTimerRef.current !== null) {
+      window.clearTimeout(sseRetryTimerRef.current);
+      sseRetryTimerRef.current = null;
+    }
+  }, []);
+
+  const stopStream = useCallback(() => {
+    clearRetryTimer();
+    if (unsubscribeRef.current) {
+      unsubscribeRef.current();
+      unsubscribeRef.current = null;
+    }
+    subscribedRunIdRef.current = null;
+  }, [clearRetryTimer]);
 
   const refreshHealth = useCallback(async () => {
     try {
       const h = await fetchHealth();
       setHealth(h);
+      if (h.rag_available) {
+        fetchRagDictionary()
+          .then((dict) => setRagDocCount(dict.documents.length))
+          .catch(() => undefined);
+      }
     } catch {
-      // ignore initial boot error
+      // ignore initial health failure
     }
   }, []);
 
-  const refreshSession = useCallback(async (sid: string) => {
-    if (!sid) return;
-    const state = await getSessionState(sid);
-    setSessionState(state);
-    setSelectedDatasetIds((prev) => {
-      const available = new Set(state.datasets.map((d) => d.dataset_id));
-      const kept = prev.filter((id) => available.has(id)).slice(0, 2);
-      if (kept.length > 0) return kept;
-      if (state.summary.active_datasets.length > 0) {
-        return state.summary.active_datasets
-          .map((d) => d.dataset_id)
-          .filter((id) => available.has(id))
-          .slice(0, 2);
+  const loadDetailsForRuns = useCallback(async (sid: string, runIds: string[], seq: number) => {
+    if (!runIds.length) return;
+    const results = await Promise.allSettled(runIds.map((rid) => getRunDetail(sid, rid)));
+    if (activeSessionIdRef.current !== sid || sessionLoadSeqRef.current !== seq) return;
+    setRunDetails((prev) => {
+      const next = { ...prev };
+      for (const res of results) {
+        if (res.status === 'fulfilled') {
+          next[res.value.run_id] = res.value;
+        }
       }
-      return state.datasets.slice(0, 2).map((d) => d.dataset_id);
+      return next;
     });
-    if (state.pending_interrupt?.options.length) {
-      setSelectedClarifyOption((prev) => prev || state.pending_interrupt!.options[0].id);
-    }
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        const [h, sc, sessRes] = await Promise.all([fetchHealth(), listScenarios(), listSessions()]);
-        if (!active) return;
-        setHealth(h);
-        setRagEnabled(h.rag_enabled_default);
-        setScenarios(sc.scenarios);
-        let list = sessRes.sessions;
-        if (list.length === 0) {
-          const created = await createSession('会话 1');
-          list = [created];
+  const attachRunStreamRef = useRef<(sid: string, runId: string) => void>(() => undefined);
+
+  const refreshSession = useCallback(
+    async (sid: string, opts?: { forceDetailIds?: string[]; allowSseAutoAttach?: boolean }) => {
+      if (!sid) return;
+      const seq = ++sessionLoadSeqRef.current;
+      const state = await getSessionState(sid);
+      if (activeSessionIdRef.current !== sid || sessionLoadSeqRef.current !== seq) return;
+
+      setSessionState(state);
+      setOptimisticRun((prev) => {
+        if (!prev || prev.session_id !== sid) return null;
+        return state.runs.some((r) => r.run_id === prev.run_id) ? null : prev;
+      });
+
+      setSelectedDatasetIds((prev) => {
+        const available = new Set(state.datasets.map((d) => d.dataset_id));
+        const kept = prev.filter((id) => available.has(id)).slice(0, 2);
+        if (kept.length > 0) return kept;
+        if (state.summary.active_datasets.length > 0) {
+          return state.summary.active_datasets
+            .map((d) => d.dataset_id)
+            .filter((id) => available.has(id))
+            .slice(0, 2);
         }
-        setSessions(list);
-        const initialId = list[0].session_id;
-        setSessionId(initialId);
-        await refreshSession(initialId);
-      } catch (err: unknown) {
-        if (active) {
-          setFormError(err instanceof Error ? err.message : '无法连接到本地后端服务');
+        return state.datasets.slice(0, 2).map((d) => d.dataset_id);
+      });
+
+      const forceSet = new Set(opts?.forceDetailIds ?? []);
+      const existingDetails = runDetailsRef.current;
+      const idsToFetch = state.runs
+        .map((r) => r.run_id)
+        .filter((rid) => forceSet.has(rid) || !existingDetails[rid] || existingDetails[rid].status === 'RUNNING');
+      void loadDetailsForRuns(sid, idsToFetch, seq);
+
+      // M1 + M5: Auto-reattach SSE stream on refresh/switch with bounded retry limit per run_id
+      const runningRun = state.runs.find((r) => r.status === 'RUNNING');
+      const allowAutoAttach = opts?.allowSseAutoAttach ?? true;
+      if (runningRun) {
+        const failures = sseFailureCountRef.current[runningRun.run_id] ?? 0;
+        const totalAttaches = sseTotalAttachCountRef.current[runningRun.run_id] ?? 0;
+        if (
+          allowAutoAttach &&
+          subscribedRunIdRef.current !== runningRun.run_id &&
+          failures < MAX_SSE_AUTO_RETRIES &&
+          totalAttaches < MAX_SSE_TOTAL_ATTACHES
+        ) {
+          attachRunStreamRef.current(sid, runningRun.run_id);
+        } else {
+          setActiveRunId(runningRun.run_id);
+          setActiveRunSessionId(sid);
         }
+      } else {
+        setActiveRunId((prev) => (activeRunSessionId === sid ? null : prev));
+        setActiveRunSessionId((prev) => (prev === sid ? null : prev));
       }
-    })();
-    return () => {
-      active = false;
-      unsubscribeRef.current?.();
-    };
-  }, [refreshSession]);
+    },
+    [activeRunSessionId, loadDetailsForRuns],
+  );
+
+  const safeRefreshSession = useCallback(
+    (sid: string, opts?: { forceDetailIds?: string[]; allowSseAutoAttach?: boolean }) => {
+      void refreshSession(sid, opts).catch((err: unknown) => {
+        if (activeSessionIdRef.current === sid) {
+          setErrorBanner(err instanceof Error ? err.message : '刷新会话状态失败，请稍后重试。');
+        }
+      });
+    },
+    [refreshSession],
+  );
 
   const attachRunStream = useCallback(
-    (sid: string, runId: string, afterSeq = 0) => {
-      unsubscribeRef.current?.();
+    (sid: string, runId: string) => {
+      stopStream();
+      const startAfterSeq = lastEventSeqRef.current[runId] ?? 0;
+      sseTotalAttachCountRef.current[runId] = (sseTotalAttachCountRef.current[runId] ?? 0) + 1;
+      subscribedRunIdRef.current = runId;
       setActiveRunId(runId);
-      setStreamError(null);
-      if (afterSeq === 0) setLiveEvents([]);
-      setCanceling(false);
+      setActiveRunSessionId(sid);
+      setCancelingRunId((prev) => (prev === runId ? prev : null));
+      if (startAfterSeq === 0) {
+        setLiveEvents([]);
+      }
+      setErrorBanner(null);
 
-      unsubscribeRef.current = subscribeRunEvents(sid, runId, afterSeq, {
-        onEvent: (evt) => {
-          setLiveEvents((prev) => (prev.some((p) => p.event_seq === evt.event_seq) ? prev : [...prev, evt]));
+      unsubscribeRef.current = subscribeRunEvents(sid, runId, startAfterSeq, {
+        onEvent: (event) => {
+          const prevSeq = lastEventSeqRef.current[runId] ?? 0;
+          if (event.event_seq > prevSeq) {
+            lastEventSeqRef.current[runId] = event.event_seq;
+            sseFailureCountRef.current[runId] = 0;
+          }
+          if (activeSessionIdRef.current !== sid) return;
+          setLiveEvents((prev) =>
+            prev.some((e) => e.event_seq === event.event_seq) ? prev : [...prev, event],
+          );
+          // Reconcile terminal status immediately so a transient /state 503 never leaves the card stuck in RUNNING.
+          if (event.event_type === 'terminal') {
+            const payloadOutcome =
+              typeof event.payload?.outcome_kind === 'string' ? event.payload.outcome_kind : null;
+            const payloadLevel =
+              event.payload?.verification_level === 'verified_dsl' ||
+              event.payload?.verification_level === 'sandbox_audited'
+                ? event.payload.verification_level
+                : null;
+            const terminalStatus = event.status || 'SUCCEEDED';
+            setOptimisticRun((prev) =>
+              prev && prev.run_id === runId
+                ? {
+                    ...prev,
+                    status: terminalStatus,
+                    outcome_kind: payloadOutcome ?? prev.outcome_kind,
+                    verification_level: payloadLevel ?? prev.verification_level,
+                    finished_at_utc: event.created_at_utc,
+                  }
+                : prev,
+            );
+            setSessionState((prev) => {
+              if (!prev || prev.session.session_id !== sid) return prev;
+              if (!prev.runs.some((r) => r.run_id === runId)) return prev;
+              return {
+                ...prev,
+                runs: prev.runs.map((r) =>
+                  r.run_id === runId
+                    ? {
+                        ...r,
+                        status: terminalStatus,
+                        outcome_kind: payloadOutcome ?? r.outcome_kind,
+                        verification_level: payloadLevel ?? r.verification_level,
+                        finished_at_utc: event.created_at_utc,
+                      }
+                    : r,
+                ),
+              };
+            });
+            setRunDetails((prev) => {
+              const cached = prev[runId];
+              if (!cached || cached.status !== 'RUNNING') return prev;
+              return {
+                ...prev,
+                [runId]: {
+                  ...cached,
+                  status: terminalStatus,
+                  outcome_kind: payloadOutcome ?? cached.outcome_kind,
+                  verification_level: payloadLevel ?? cached.verification_level,
+                  finished_at_utc: event.created_at_utc,
+                },
+              };
+            });
+          }
         },
         onError: (msg) => {
-          setStreamError(msg);
-          void getRunDetail(sid, runId)
-            .then((detail) => {
-              if (detail.status !== 'RUNNING') {
-                setActiveRunId(null);
-                setCanceling(false);
-                setViewingRun(detail);
-                void Promise.all([refreshSession(sid), refreshHealth()]);
-              }
-            })
-            .catch(() => {
-              setActiveRunId(null);
-              setCanceling(false);
-            });
+          subscribedRunIdRef.current = null;
+          setCancelingRunId((prev) => (prev === runId ? null : prev));
+          const attempts = (sseFailureCountRef.current[runId] ?? 0) + 1;
+          const totalAttaches = sseTotalAttachCountRef.current[runId] ?? 0;
+          sseFailureCountRef.current[runId] = attempts;
+          if (activeSessionIdRef.current !== sid) return;
+
+          if (attempts < MAX_SSE_AUTO_RETRIES && totalAttaches < MAX_SSE_TOTAL_ATTACHES) {
+            setErrorBanner(`${msg} 正在尝试重新连接（${attempts}/${MAX_SSE_AUTO_RETRIES}）…`);
+            clearRetryTimer();
+            sseRetryTimerRef.current = window.setTimeout(() => {
+              sseRetryTimerRef.current = null;
+              if (activeSessionIdRef.current !== sid) return;
+              safeRefreshSession(sid, { forceDetailIds: [runId], allowSseAutoAttach: true });
+            }, 1200 * attempts);
+          } else {
+            setErrorBanner(`${msg} 已达到自动重连上限，请刷新页面查看最新进度。`);
+            safeRefreshSession(sid, { forceDetailIds: [runId], allowSseAutoAttach: false });
+          }
+          void refreshHealth();
         },
         onDone: () => {
-          setActiveRunId(null);
-          setCanceling(false);
-          void Promise.all([
-            getRunDetail(sid, runId).then((detail) => setViewingRun(detail)),
-            refreshSession(sid),
-            refreshHealth(),
-          ]);
-          setLiveNotice(`运行 ${runId} 已更新至终态。`);
+          subscribedRunIdRef.current = null;
+          delete sseFailureCountRef.current[runId];
+          delete sseTotalAttachCountRef.current[runId];
+          delete lastEventSeqRef.current[runId];
+          setCancelingRunId((prev) => (prev === runId ? null : prev));
+          if (activeSessionIdRef.current === sid) {
+            setActiveRunId((prev) => (prev === runId ? null : prev));
+            setActiveRunSessionId((prev) => (prev === sid ? null : prev));
+            safeRefreshSession(sid, { forceDetailIds: [runId], allowSseAutoAttach: false });
+          }
+          void refreshHealth();
         },
       });
     },
-    [refreshHealth, refreshSession],
+    [clearRetryTimer, refreshHealth, safeRefreshSession, stopStream],
   );
 
-  const handleSwitchSession = async (nextId: string) => {
+  useEffect(() => {
+    attachRunStreamRef.current = attachRunStream;
+  }, [attachRunStream]);
+
+  // Initial bootstrap (M1: restore previously active session from localStorage)
+  useEffect(() => {
+    let cancelled = false;
+    async function boot() {
+      await refreshHealth();
+      try {
+        const [{ sessions: existing }, { scenarios: sc }] = await Promise.all([
+          listSessions(),
+          listScenarios(),
+        ]);
+        if (cancelled) return;
+        setScenarios(sc);
+        let targetList = existing;
+        if (targetList.length === 0) {
+          const created = await createSession('会话 1');
+          targetList = [created];
+        }
+        if (cancelled) return;
+        setSessions(targetList);
+        sessionsRef.current = targetList;
+        const savedId = readSavedSessionId();
+        const initialSession =
+          (savedId ? targetList.find((s) => s.session_id === savedId) : null) ?? targetList[0];
+        const firstId = initialSession.session_id;
+        activeSessionIdRef.current = firstId;
+        setSessionId(firstId);
+        await refreshSession(firstId);
+      } catch (err) {
+        if (!cancelled) {
+          setErrorBanner(err instanceof Error ? err.message : '初始化工作台失败，请确认后端服务已启动。');
+        }
+      }
+    }
+    void boot();
+    return () => {
+      cancelled = true;
+      stopStream();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const orderedRuns = useMemo(() => {
+    const runs = [...(sessionState?.runs ?? [])];
+    if (
+      optimisticRun &&
+      optimisticRun.session_id === sessionId &&
+      !runs.some((r) => r.run_id === optimisticRun.run_id)
+    ) {
+      runs.push(optimisticRun);
+    }
+    return runs.sort((a, b) => Date.parse(a.created_at_utc) - Date.parse(b.created_at_utc));
+  }, [optimisticRun, sessionId, sessionState?.runs]);
+
+  // Gently scroll to newest turn when a new run or clarification arrives
+  useEffect(() => {
+    if (orderedRuns.length > 0 || sessionState?.pending_interrupt) {
+      scrollBottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [orderedRuns.length, sessionState?.pending_interrupt?.interrupt_id]);
+
+  const currentSessionIndex = sessions.findIndex((s) => s.session_id === sessionId);
+  const currentSession = currentSessionIndex >= 0 ? sessions[currentSessionIndex] : null;
+  const currentSessionTitle = currentSession
+    ? sessionDisplayTitle(currentSession, currentSessionIndex)
+    : 'DataPilot';
+
+  const isCurrentSessionRunning = Boolean(activeRunId && activeRunSessionId === sessionId);
+  const isCurrentRunCanceling = Boolean(activeRunId && cancelingRunId === activeRunId);
+  const isBusy = Boolean(activeRunId || submitting);
+
+  const resetSessionTransientUi = useCallback(() => {
+    sessionEpochRef.current += 1;
+    stopStream();
+    lastEventSeqRef.current = {};
+    sseTotalAttachCountRef.current = {};
+    sseFailureCountRef.current = {};
     setAuthorizePython(false);
-    if (nextId === '__new__') {
-      const created = await createSession(nextSessionTitle(sessions));
-      setSessions((prev) => [...prev, created]);
-      setSessionId(created.session_id);
-      setViewingRun(null);
-      setViewingProfile(null);
-      setLiveEvents([]);
-      setActiveRunId(null);
-      unsubscribeRef.current?.();
-      await refreshSession(created.session_id);
-      return;
-    }
-    setSessionId(nextId);
-    setViewingRun(null);
-    setViewingProfile(null);
-    setLiveEvents([]);
+    setOptimisticRun(null);
     setActiveRunId(null);
-    unsubscribeRef.current?.();
-    await refreshSession(nextId);
+    setActiveRunSessionId(null);
+    setCancelingRunId(null);
+    setLiveEvents([]);
+    setRunDetails({});
+    setEvidenceCtx(null);
+    setReturnFocusTarget(null);
+    setRightDrawer({ kind: 'none' });
+    setErrorBanner(null);
+    setDataError(null);
+    setNoticeBanner(null);
+    setEditingTopTitle(false);
+  }, [stopStream]);
+
+  const handleSelectSession = async (nextId: string) => {
+    if (nextId === sessionId) return;
+    resetSessionTransientUi();
+    activeSessionIdRef.current = nextId;
+    setSessionId(nextId);
+    setSessionState(null);
+    setSelectedDatasetIds([]);
+    try {
+      await refreshSession(nextId);
+    } catch (err) {
+      if (activeSessionIdRef.current === nextId) {
+        setErrorBanner(err instanceof Error ? err.message : '切换会话失败');
+      }
+    }
   };
 
-  const handleDeleteSession = async () => {
-    if (!sessionId || isBusy || deletingSession) return;
-    const currentIndex = sessions.findIndex((s) => s.session_id === sessionId);
-    const currentTitle = sessions[currentIndex]?.title || sessionId;
-    if (!window.confirm(`确定删除「${currentTitle}」及其全部数据集与运行记录吗？此操作不可撤销。`)) {
-      return;
-    }
-    setDeletingSession(true);
-    setFormError(null);
-    setDataError(null);
+  const handleCreateSession = async () => {
     try {
-      await deleteSession(sessionId);
-      unsubscribeRef.current?.();
-      setAuthorizePython(false);
-      setViewingRun(null);
-      setViewingProfile(null);
-      setLiveEvents([]);
-      setActiveRunId(null);
-      const remaining = sessions.filter((s) => s.session_id !== sessionId);
+      const created = await createSession(nextSessionTitle(sessionsRef.current));
+      setSessions((prev) => {
+        const next = [...prev, created];
+        sessionsRef.current = next;
+        return next;
+      });
+      resetSessionTransientUi();
+      // M2: clear previous session view BEFORE fetching new session state
+      setSessionState(null);
+      setQuestion('');
+      activeSessionIdRef.current = created.session_id;
+      setSessionId(created.session_id);
+      setSelectedDatasetIds([]);
+      await refreshSession(created.session_id);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : '创建会话失败');
+    }
+  };
+
+  const handleRenameSession = async (targetId: string, newTitle: string) => {
+    try {
+      const updated = await renameSession(targetId, newTitle);
+      setSessions((prev) => {
+        const next = prev.map((s) => (s.session_id === targetId ? updated : s));
+        sessionsRef.current = next;
+        return next;
+      });
+      // M2: never let a delayed rename from session A overwrite session B's sessionState / thread_id
+      if (activeSessionIdRef.current === targetId) {
+        setSessionState((prev) =>
+          prev && prev.session.session_id === targetId
+            ? { ...prev, session: updated }
+            : prev,
+        );
+      }
+    } catch (err) {
+      if (activeSessionIdRef.current === targetId) {
+        setErrorBanner(err instanceof Error ? err.message : '重命名会话失败');
+      }
+    }
+  };
+
+  const handleDeleteSession = async (targetId: string) => {
+    if (deletingSessionId) return;
+    setDeletingSessionId(targetId);
+    setErrorBanner(null);
+    try {
+      await deleteSession(targetId);
+      // M3: compute remaining from latest ref and inspect activeSessionIdRef AFTER await
+      const remaining = sessionsRef.current.filter((s) => s.session_id !== targetId);
+      const currentSid = activeSessionIdRef.current;
+
       if (remaining.length === 0) {
-        const created = await createSession('会话 1');
-        setSessions([created]);
-        setSessionId(created.session_id);
-        await refreshSession(created.session_id);
+        // Remove the deleted session immediately so concurrent manual creates see the right base list
+        setSessions([]);
+        sessionsRef.current = [];
+        const fresh = await createSession('会话 1');
+        // Merge with any sessions created manually while the fallback create was in flight
+        const latestWithoutDeleted = sessionsRef.current.filter((s) => s.session_id !== targetId);
+        const merged = latestWithoutDeleted.some((s) => s.session_id === fresh.session_id)
+          ? latestWithoutDeleted
+          : [fresh, ...latestWithoutDeleted];
+        setSessions(merged);
+        sessionsRef.current = merged;
+
+        const currentAfter = activeSessionIdRef.current;
+        if (!currentAfter || currentAfter === targetId || !merged.some((s) => s.session_id === currentAfter)) {
+          resetSessionTransientUi();
+          setSessionState(null);
+          setQuestion('');
+          activeSessionIdRef.current = fresh.session_id;
+          setSessionId(fresh.session_id);
+          setSelectedDatasetIds([]);
+          safeRefreshSession(fresh.session_id);
+        }
       } else {
-        const nextIndex = Math.min(Math.max(currentIndex, 0), remaining.length - 1);
-        const nextId = remaining[nextIndex].session_id;
         setSessions(remaining);
-        setSessionId(nextId);
-        await refreshSession(nextId);
+        sessionsRef.current = remaining;
+        if (currentSid === targetId) {
+          const nextId = remaining[remaining.length - 1].session_id;
+          resetSessionTransientUi();
+          setSessionState(null);
+          activeSessionIdRef.current = nextId;
+          setSessionId(nextId);
+          setSelectedDatasetIds([]);
+          safeRefreshSession(nextId);
+        }
       }
-      setLiveNotice(`已删除「${currentTitle}」。`);
-    } catch (err: unknown) {
-      setFormError(err instanceof Error ? err.message : '删除会话失败');
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : '删除会话失败');
     } finally {
-      setDeletingSession(false);
+      setDeletingSessionId(null);
     }
   };
 
-  const handleLoadScenario = async (scenario: ScenarioView) => {
-    if (!sessionId) return;
-    setFormError(null);
-    setDataError(null);
-    try {
-      const loaded = await loadScenario(sessionId, scenario.id);
-      await refreshSession(sessionId);
-      setSelectedDatasetIds(loaded.datasets.map((d) => d.dataset_id).slice(0, 2));
-      setQuestion(loaded.question);
-      setAuthorizePython(false);
-      setPage('work');
-      setLiveNotice(
-        scenario.requires_python_approval
-          ? `已载入场景「${scenario.title}」，运行前请手动勾选单次 Python 沙箱授权。`
-          : `已载入场景「${scenario.title}」。`,
-      );
-    } catch (err: unknown) {
-      setDataError(err instanceof Error ? err.message : '载入场景失败');
-    }
-  };
-
-  const handleUploadFiles = async (files: FileList | null) => {
-    if (!files || !files.length || !sessionId) return;
-    setDataError(null);
+  const handleUploadFile = async (
+    file: File,
+    opts: { parser_profile_id?: string; sheet?: string } = {},
+  ) => {
+    const targetSid = sessionId;
+    const epoch = sessionEpochRef.current;
+    if (!targetSid) return;
     setUploading(true);
+    setDataError(null);
+    setErrorBanner(null);
     try {
-      const uploadedIds: string[] = [];
-      for (const file of Array.from(files).slice(0, 2)) {
-        const isXlsx = file.name.toLowerCase().endsWith('.xlsx');
-        const profile = isXlsx ? 'xlsx_ooxml_v1' : uploadParserProfile;
-        const view = await uploadDataset(sessionId, file, {
-          parser_profile_id: profile,
-          sheet: isXlsx && uploadSheet.trim() ? uploadSheet.trim() : undefined,
-        });
-        uploadedIds.push(view.dataset_id);
+      const ds = await uploadDataset(targetSid, file, opts);
+      if (activeSessionIdRef.current !== targetSid || sessionEpochRef.current !== epoch) return;
+      setSelectedDatasetIds((prev) => {
+        const dedup = prev.filter((id) => id !== ds.dataset_id);
+        return [ds.dataset_id, ...dedup].slice(0, 2);
+      });
+      await refreshSession(targetSid);
+      if (activeSessionIdRef.current !== targetSid || sessionEpochRef.current !== epoch) return;
+      setNoticeBanner(`已上传 ${ds.original_name}，可在右上角“数据集”点击“探查结构”查看沙箱解析字段。`);
+    } catch (err) {
+      if (activeSessionIdRef.current === targetSid) {
+        const msg = err instanceof Error ? err.message : '上传表格失败';
+        setDataError(msg);
+        setErrorBanner(msg);
       }
-      await refreshSession(sessionId);
-      if (uploadedIds.length) {
-        setSelectedDatasetIds((prev) => {
-          const merged = [...uploadedIds, ...prev.filter((id) => !uploadedIds.includes(id))];
-          return merged.slice(0, 2);
-        });
-      }
-      setLiveNotice('数据集上传成功。');
-    } catch (err: unknown) {
-      setDataError(err instanceof Error ? err.message : '上传文件失败');
     } finally {
       setUploading(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
-  const handleProfileDataset = async (datasetId: string) => {
-    if (!sessionId) return;
-    setDataError(null);
+  const handleProfileDataset = async (datasetId: string): Promise<ProfileOut | null> => {
+    const targetSid = sessionId;
+    const epoch = sessionEpochRef.current;
+    if (!targetSid) return null;
     setProfilingId(datasetId);
+    setDataError(null);
     try {
-      const res = await profileDataset(sessionId, datasetId);
-      setViewingProfile(res);
-      await refreshSession(sessionId);
-    } catch (err: unknown) {
-      setDataError(err instanceof Error ? err.message : '探查数据结构失败');
+      const res = await profileDataset(targetSid, datasetId);
+      if (activeSessionIdRef.current !== targetSid || sessionEpochRef.current !== epoch) return null;
+      await refreshSession(targetSid);
+      return res.profile;
+    } catch (err) {
+      if (activeSessionIdRef.current === targetSid) {
+        setDataError(err instanceof Error ? err.message : '沙箱探查失败');
+      }
+      return null;
     } finally {
-      setProfilingId(null);
+      setProfilingId((prev) => (prev === datasetId ? null : prev));
     }
   };
 
   const handleDeleteDataset = async (datasetId: string) => {
-    if (!sessionId) return;
+    const targetSid = sessionId;
+    const epoch = sessionEpochRef.current;
+    if (!targetSid) return;
     setDataError(null);
     try {
-      await deleteDataset(sessionId, datasetId);
-      if (viewingProfile?.dataset.dataset_id === datasetId) {
-        setViewingProfile(null);
+      await deleteDataset(targetSid, datasetId);
+      if (activeSessionIdRef.current !== targetSid || sessionEpochRef.current !== epoch) return;
+      setSelectedDatasetIds((prev) => prev.filter((id) => id !== datasetId));
+      await refreshSession(targetSid);
+    } catch (err) {
+      if (activeSessionIdRef.current === targetSid) {
+        setDataError(err instanceof Error ? err.message : '删除数据集失败');
       }
-      await refreshSession(sessionId);
-    } catch (err: unknown) {
-      setDataError(err instanceof Error ? err.message : '删除数据集失败');
     }
   };
 
-  const handleToggleDataset = (datasetId: string) => {
-    setSelectedDatasetIds((prev) => {
-      if (prev.includes(datasetId)) return prev.filter((id) => id !== datasetId);
-      if (prev.length >= 2) {
-        setDataError('单次分析最多选择 2 份数据集，请先取消一份。');
-        return prev;
+  const handleLoadScenario = async (scenario: ScenarioView) => {
+    const targetSid = sessionId;
+    const epoch = sessionEpochRef.current;
+    if (!targetSid) return;
+    setDataError(null);
+    setErrorBanner(null);
+    try {
+      const res = await loadScenario(targetSid, scenario.id);
+      // M2: ignore stale scenario load response if user switched session
+      if (activeSessionIdRef.current !== targetSid || sessionEpochRef.current !== epoch) return;
+      setSelectedDatasetIds(res.datasets.slice(0, 2).map((d) => d.dataset_id));
+      setQuestion(res.question);
+      setAuthorizePython(false); // Never auto-check one-time Python approval
+      setRightDrawer({ kind: 'none' });
+      await refreshSession(targetSid);
+      if (activeSessionIdRef.current !== targetSid || sessionEpochRef.current !== epoch) return;
+      setNoticeBanner(
+        scenario.requires_python_approval
+          ? `已装载「${scenario.title}」并预填问题（该场景需手动勾选一次性沙箱 Python 授权后发送）。`
+          : `已装载「${scenario.title}」并预填问题，点击“发送分析”或按 Enter 开始。`,
+      );
+    } catch (err) {
+      if (activeSessionIdRef.current === targetSid) {
+        const msg = err instanceof Error ? err.message : '装载示例场景失败';
+        setDataError(msg);
+        setErrorBanner(msg);
       }
-      setDataError(null);
-      return [...prev, datasetId];
-    });
+    }
   };
 
   const handleSubmitRun = async () => {
-    if (!sessionId) return;
-    setFormError(null);
-    if (!selectedDatasetIds.length) {
-      setFormError('请先导入 CSV/Excel 或载入一份示例数据。');
-      return;
-    }
-    if (!question.trim()) {
-      setFormError('请输入需要分析的问题。');
-      return;
-    }
+    const targetSid = sessionId;
+    const epoch = sessionEpochRef.current;
+    const targetThreadId =
+      sessionState?.session.session_id === targetSid ? sessionState.session.thread_id : undefined;
+    if (!targetSid || !question.trim() || selectedDatasetIds.length === 0 || isBusy) return;
+    const submittedQuestion = question.trim();
+    const usePython = authorizePython;
+    // H1: Immediately consume one-time Python approval upon submission
+    setAuthorizePython(false);
     setSubmitting(true);
-    const usePythonApproval = authorizePython;
+    setErrorBanner(null);
+    setNoticeBanner(null);
     try {
-      const res = await submitRun(sessionId, {
-        question: question.trim(),
+      const res = await submitRun(targetSid, {
+        question: submittedQuestion,
         dataset_ids: selectedDatasetIds,
-        thread_id: sessionState?.session.thread_id,
-        authorize_python: usePythonApproval,
+        thread_id: targetThreadId,
+        authorize_python: usePython,
         rag_enabled: ragEnabled,
       });
-      if (usePythonApproval) {
-        setAuthorizePython(false);
-      }
-      attachRunStream(sessionId, res.run_id, 0);
-    } catch (err: unknown) {
-      if (err instanceof ApiError && err.code === 'EXECUTION_SLOT_BUSY') {
-        setFormError('本地执行槽正忙（已有 Web、MCP 或澄清恢复任务运行中），输入已保留，请稍后重试。');
-      } else if (err instanceof ApiError && err.code === 'PENDING_CLARIFICATION') {
-        setFormError('当前会话存在待答复的口径澄清，请先确认选项或取消澄清后再提新问题。');
-      } else {
-        setFormError(err instanceof Error ? err.message : '提交分析失败');
-      }
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleCancelActiveRun = async () => {
-    if (!sessionId || !activeRunId) return;
-    setCanceling(true);
-    try {
-      await cancelRun(sessionId, activeRunId);
-      setLiveNotice('已发送取消请求，正在等待容器清理与终态确认。');
-    } catch (err: unknown) {
-      setStreamError(err instanceof Error ? err.message : '取消运行失败');
-      setCanceling(false);
-    }
-  };
-
-  const handleResumeClarification = async () => {
-    if (!sessionId || !sessionState?.pending_interrupt) return;
-    const pending = sessionState.pending_interrupt;
-    setFormError(null);
-    setSubmitting(true);
-    try {
-      const body = pending.options.length
-        ? { interrupt_id: pending.interrupt_id, selected_option: selectedClarifyOption }
-        : {
-            interrupt_id: pending.interrupt_id,
-            clarifications: Object.fromEntries(
-              pending.clarification_fields.map((f) => [f, customClarifyText.trim() || 'confirmed']),
-            ),
-          };
-      const res = await resumeClarification(sessionId, pending.thread_id, body);
-      attachRunStream(sessionId, res.run_id, 0);
-    } catch (err: unknown) {
-      setFormError(err instanceof Error ? err.message : '恢复澄清失败');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleCancelClarification = async () => {
-    if (!sessionId || !sessionState?.pending_interrupt) return;
-    try {
-      await cancelClarification(
-        sessionId,
-        sessionState.pending_interrupt.thread_id,
-        sessionState.pending_interrupt.interrupt_id,
+      if (activeSessionIdRef.current !== targetSid || sessionEpochRef.current !== epoch) return;
+      setQuestion('');
+      // M1: show live running turn & progress strip immediately without waiting for /state
+      setOptimisticRun(
+        makeOptimisticRun({
+          runId: res.run_id,
+          sessionId: targetSid,
+          threadId: res.thread_id,
+          question: submittedQuestion,
+        }),
       );
-      await refreshSession(sessionId);
-      setLiveNotice('已取消待答澄清，可继续提交新问题。');
-    } catch (err: unknown) {
-      setFormError(err instanceof Error ? err.message : '取消澄清失败');
+      attachRunStream(targetSid, res.run_id);
+      safeRefreshSession(targetSid);
+    } catch (err) {
+      if (activeSessionIdRef.current === targetSid) {
+        setErrorBanner(
+          err instanceof ApiError ? err.message : err instanceof Error ? err.message : '提交分析失败',
+        );
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
-  const handleViewRun = async (runId: string) => {
-    if (!sessionId) return;
+  const handleCancelRun = async () => {
+    const targetSid = sessionId;
+    const targetRunId = activeRunId;
+    if (!targetSid || !targetRunId || cancelingRunId === targetRunId) return;
+    setCancelingRunId(targetRunId);
     try {
-      const detail = await getRunDetail(sessionId, runId);
-      setViewingRun(detail);
-      setPage('work');
-    } catch (err: unknown) {
-      setFormError(err instanceof Error ? err.message : '读取运行详情失败');
+      await cancelRun(targetSid, targetRunId);
+    } catch (err) {
+      if (activeSessionIdRef.current === targetSid) {
+        setErrorBanner(err instanceof Error ? err.message : '取消运行失败');
+      }
+      setCancelingRunId((prev) => (prev === targetRunId ? null : prev));
     }
   };
 
-  const handleReplay = async (runId: string) => {
-    if (!sessionId) return;
-    setFormError(null);
+  const handleResumeClarification = async (payload: {
+    interrupt_id: string;
+    selected_option?: string;
+    clarifications?: Record<string, string>;
+  }) => {
+    const targetSid = sessionId;
+    const epoch = sessionEpochRef.current;
+    const targetThreadId =
+      sessionState?.session.session_id === targetSid ? sessionState.session.thread_id : null;
+    if (!targetSid || !targetThreadId) return;
+    setErrorBanner(null);
+    setNoticeBanner(null);
     try {
-      const res = await replayRun(sessionId, runId);
-      attachRunStream(sessionId, res.run_id, 0);
-    } catch (err: unknown) {
-      setFormError(err instanceof Error ? err.message : '重放运行失败');
+      const res = await resumeClarification(targetSid, targetThreadId, payload);
+      if (activeSessionIdRef.current !== targetSid || sessionEpochRef.current !== epoch) return;
+      setOptimisticRun(
+        makeOptimisticRun({
+          runId: res.run_id,
+          sessionId: targetSid,
+          threadId: res.thread_id,
+          question: sessionState?.pending_interrupt?.question ?? '确认口径后继续分析',
+        }),
+      );
+      attachRunStream(targetSid, res.run_id);
+      safeRefreshSession(targetSid);
+    } catch (err) {
+      if (activeSessionIdRef.current === targetSid) {
+        setErrorBanner(err instanceof Error ? err.message : '提交口径确认失败');
+      }
     }
   };
 
-  const handleRowFollowup = async (params: {
+  const handleCancelClarification = async (interruptId: string) => {
+    const targetSid = sessionId;
+    const epoch = sessionEpochRef.current;
+    const targetThreadId =
+      sessionState?.session.session_id === targetSid ? sessionState.session.thread_id : null;
+    if (!targetSid || !targetThreadId) return;
+    setErrorBanner(null);
+    try {
+      await cancelClarification(targetSid, targetThreadId, interruptId);
+      if (activeSessionIdRef.current !== targetSid || sessionEpochRef.current !== epoch) return;
+      await refreshSession(targetSid);
+    } catch (err) {
+      if (activeSessionIdRef.current === targetSid) {
+        setErrorBanner(err instanceof Error ? err.message : '取消澄清失败');
+      }
+    }
+  };
+
+  const handleInspectRow = async (params: {
     runId: string;
     artifactId: string;
     rowKey: string | unknown[];
     rowKeyToken?: string;
-    label: string;
+    rowLabel: string;
+    page: number;
+    rowIndex: number;
   }) => {
-    if (!sessionId) return;
-    setFormError(null);
+    const targetSid = sessionId;
+    if (!targetSid) return;
+    const reqSeq = ++evidenceSeqRef.current;
+    setRightDrawer({ kind: 'evidence' });
+    setEvidenceCtx({
+      ...params,
+      loading: true,
+      error: null,
+      data: null,
+    });
     try {
-      const res = await submitRowFollowup(sessionId, {
-        thread_id: sessionState?.session.thread_id,
-        run_id: params.runId,
-        artifact_id: params.artifactId,
-        ...(params.rowKeyToken ? { row_key_json: params.rowKeyToken } : { row_key: params.rowKey }),
-        question: `「${params.label}」这一行是如何计算出来的？请给出已核验证据。`,
-      });
-      attachRunStream(sessionId, res.run_id, 0);
-    } catch (err: unknown) {
-      setFormError(err instanceof Error ? err.message : '行级追问提交失败');
+      const result = await getRowEvidence(
+        targetSid,
+        params.runId,
+        params.artifactId,
+        params.rowKey,
+        undefined,
+        params.rowKeyToken,
+      );
+      if (activeSessionIdRef.current !== targetSid || evidenceSeqRef.current !== reqSeq) return;
+      setEvidenceCtx((prev) => (prev ? { ...prev, loading: false, data: result } : null));
+    } catch (err) {
+      if (activeSessionIdRef.current !== targetSid || evidenceSeqRef.current !== reqSeq) return;
+      setEvidenceCtx((prev) =>
+        prev
+          ? {
+              ...prev,
+              loading: false,
+              error: err instanceof Error ? err.message : '读取行级证据失败',
+            }
+          : null,
+      );
     }
   };
 
-  const quickScenarios = useMemo(() => scenarios.slice(0, 4), [scenarios]);
-  const isBusy = Boolean(activeRunId) || submitting;
+  const handleFollowupRow = async (params: {
+    runId: string;
+    artifactId: string;
+    rowKey: string | unknown[];
+    rowKeyToken?: string;
+    rowLabel: string;
+  }) => {
+    const targetSid = sessionId;
+    const epoch = sessionEpochRef.current;
+    const targetThreadId =
+      sessionState?.session.session_id === targetSid ? sessionState.session.thread_id : undefined;
+    if (!targetSid || isBusy) return;
+    const followupQuestion = `核查并解释行「${params.rowLabel}」的数值来源与计算口径`;
+    setSubmitting(true);
+    setErrorBanner(null);
+    setNoticeBanner(null);
+    try {
+      const res = await submitRowFollowup(targetSid, {
+        thread_id: targetThreadId,
+        run_id: params.runId,
+        artifact_id: params.artifactId,
+        row_key: params.rowKeyToken ? undefined : params.rowKey,
+        row_key_json: params.rowKeyToken,
+        question: followupQuestion,
+      });
+      if (activeSessionIdRef.current !== targetSid || sessionEpochRef.current !== epoch) return;
+      setOptimisticRun(
+        makeOptimisticRun({
+          runId: res.run_id,
+          sessionId: targetSid,
+          threadId: res.thread_id,
+          parentRunId: params.runId,
+          question: followupQuestion,
+          route: 'row_followup',
+        }),
+      );
+      attachRunStream(targetSid, res.run_id);
+      safeRefreshSession(targetSid);
+    } catch (err) {
+      if (activeSessionIdRef.current === targetSid) {
+        setErrorBanner(err instanceof Error ? err.message : '发起点行追问失败');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleReplay = async (runId: string) => {
+    const targetSid = sessionId;
+    const epoch = sessionEpochRef.current;
+    if (!targetSid || isBusy) return;
+    setSubmitting(true);
+    setErrorBanner(null);
+    try {
+      const res = await replayRun(targetSid, runId);
+      if (activeSessionIdRef.current !== targetSid || sessionEpochRef.current !== epoch) return;
+      setOptimisticRun(
+        makeOptimisticRun({
+          runId: res.run_id,
+          sessionId: targetSid,
+          threadId: sessionState?.session.thread_id ?? null,
+          parentRunId: runId,
+          question: `重放验证（来源 ${runId.slice(0, 12)}）`,
+        }),
+      );
+      attachRunStream(targetSid, res.run_id);
+      safeRefreshSession(targetSid);
+    } catch (err) {
+      if (activeSessionIdRef.current === targetSid) {
+        setErrorBanner(err instanceof Error ? err.message : '发起重放验证失败');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleToggleDatasetSelection = (datasetId: string) => {
+    setSelectedDatasetIds((prev) => {
+      if (prev.includes(datasetId)) {
+        return prev.filter((id) => id !== datasetId);
+      }
+      if (prev.length >= 2) return prev;
+      return [...prev, datasetId];
+    });
+  };
+
+  const commitTopTitle = async () => {
+    setEditingTopTitle(false);
+    const trimmed = topTitleDraft.trim();
+    if (!trimmed || !sessionId || trimmed === currentSessionTitle) return;
+    await handleRenameSession(sessionId, trimmed);
+  };
+
+  const datasets = sessionState?.datasets ?? [];
   const pendingInterrupt = sessionState?.pending_interrupt ?? null;
 
   return (
-    <div className="ar-shell">
-      <header className="ar-top">
-        <div className="ar-top-inner">
-          <div className="ar-brand">
-            <span className="ar-mark" aria-hidden="true" />
-            Agent Research
-          </div>
-          <nav className="ar-nav" aria-label="工作台导航">
-            <button
-              type="button"
-              aria-current={page === 'work' ? 'page' : undefined}
-              onClick={() => setPage('work')}
-            >
-              工作台
-            </button>
-            <button
-              type="button"
-              aria-current={page === 'cases' ? 'page' : undefined}
-              onClick={() => setPage('cases')}
-            >
-              场景库
-            </button>
-            <button
-              type="button"
-              aria-current={page === 'history' ? 'page' : undefined}
-              onClick={() => setPage('history')}
-            >
-              运行记录
-            </button>
-          </nav>
-          <button
-            type="button"
-            className="ar-link ar-settings"
-            aria-current={page === 'settings' ? 'page' : undefined}
-            onClick={() => setPage('settings')}
-          >
-            词典与接入
-          </button>
-        </div>
-      </header>
+    <div className="dp-app">
+      <input
+        ref={quickUploadRef}
+        type="file"
+        accept=".csv,.xlsx"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) {
+            const isExcel = /\.xlsx$/i.test(file.name);
+            void handleUploadFile(file, {
+              parser_profile_id: isExcel ? 'xlsx_ooxml_v1' : 'csv_utf8_v1',
+            });
+          }
+          e.target.value = '';
+        }}
+      />
 
-      <main className="ar-main">
-        {page === 'work' && (
-          <section aria-labelledby="ar-work-title">
-            <div className="ar-lead ar-work-lead">
-              <svg
-                className="ar-orbits"
-                viewBox="0 0 1440 200"
-                preserveAspectRatio="none"
-                aria-hidden="true"
-              >
-                <path
-                  d="M -60 190 Q 420 20 980 120 T 1520 35"
-                  fill="none"
-                  stroke="#d5cff2"
-                  strokeWidth="1.2"
-                />
-                <path
-                  d="M -40 120 Q 520 210 1080 55 T 1500 165"
-                  fill="none"
-                  stroke="#dcd7f6"
-                  strokeWidth="1"
-                />
-              </svg>
-              <div className="ar-work-title">
-                <p className="ar-eyebrow">M4 分析工作台</p>
-                <h2 id="ar-work-title">分析工作台</h2>
-                <p className="ar-sub">导入数据、运行受审分析，并逐项核对每条结论的来源证据。</p>
+      <Sidebar
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        sessions={sessions}
+        activeSessionId={sessionId}
+        runningSessionId={activeRunSessionId}
+        deletingSessionId={deletingSessionId}
+        health={health}
+        ragDocCount={ragDocCount}
+        onSelectSession={(id) => void handleSelectSession(id)}
+        onCreateSession={() => void handleCreateSession()}
+        onRenameSession={handleRenameSession}
+        onDeleteSession={(id) => void handleDeleteSession(id)}
+        busy={submitting}
+      />
+
+      <div className="dp-workspace">
+        <main className="dp-main">
+          {/* Minimal Apple Top Bar */}
+          <header className="dp-topbar">
+            <div className="dp-topbar-inner">
+              <div className="dp-topbar-title-wrap">
+                {editingTopTitle ? (
+                  <input
+                    ref={topTitleInputRef}
+                    className="dp-topbar-title-input"
+                    value={topTitleDraft}
+                    maxLength={80}
+                    onChange={(e) => setTopTitleDraft(e.target.value)}
+                    onBlur={() => void commitTopTitle()}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void commitTopTitle();
+                      } else if (e.key === 'Escape') {
+                        setEditingTopTitle(false);
+                      }
+                    }}
+                    aria-label="编辑当前会话名称"
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className="dp-topbar-title-btn"
+                    onClick={() => {
+                      setTopTitleDraft(currentSessionTitle);
+                      setEditingTopTitle(true);
+                    }}
+                    title="点击重命名当前会话"
+                  >
+                    <h1 className="dp-topbar-title">{currentSessionTitle}</h1>
+                    <Pencil size={14} color="var(--dp-muted)" />
+                  </button>
+                )}
               </div>
-              <div className="ar-session-bar">
-                <div className="ar-session-controls">
-                  <label htmlFor="ar-session" className="ar-session-prefix">
-                    当前会话：
-                  </label>
-                  <div className="ar-session-select-wrap">
-                    <select
-                      id="ar-session"
-                      className="ar-select"
-                      value={sessionId}
-                      onChange={(e) => void handleSwitchSession(e.target.value)}
-                    >
-                      {sessions.map((s) => (
-                        <option key={s.session_id} value={s.session_id}>
-                          {s.title || s.session_id}
-                        </option>
-                      ))}
-                      <option value="__new__">+ 新建会话</option>
-                    </select>
-                  </div>
-                </div>
+
+              <div className="dp-topbar-actions">
                 <button
                   type="button"
-                  className="ar-button"
-                  disabled={deletingSession}
-                  onClick={() => void handleSwitchSession('__new__')}
+                  className={`dp-pill-btn ${rightDrawer.kind === 'data' ? 'is-active' : ''}`}
+                  onClick={() =>
+                    setRightDrawer((prev) =>
+                      prev.kind === 'data'
+                        ? { kind: 'none' }
+                        : { kind: 'data', tab: datasets.length > 0 ? 'datasets' : 'scenarios' },
+                    )
+                  }
                 >
-                  <Plus size={14} aria-hidden="true" />
-                  新建会话
-                </button>
-                <button
-                  type="button"
-                  className="ar-button ar-danger"
-                  disabled={isBusy || deletingSession || !sessionId}
-                  onClick={() => void handleDeleteSession()}
-                >
-                  <Trash2 size={14} aria-hidden="true" />
-                  {deletingSession ? '删除中…' : '删除会话'}
+                  <Database size={14} />
+                  <span>{datasets.length} 个数据集</span>
                 </button>
               </div>
             </div>
+          </header>
 
-            <div className="ar-container ar-stack">
-              <section className="ar-paper" aria-labelledby="ar-data-title">
-                <div className="ar-setup-grid">
-                  <div className="ar-setup-data">
-                    <div className="ar-row ar-between">
-                      <h3 id="ar-data-title">数据集（单次最多 2 份）</h3>
-                      <button
-                        type="button"
-                        className="ar-link"
-                        aria-expanded={dataDrawerOpen}
-                        onClick={() => setDataDrawerOpen((v) => !v)}
-                      >
-                        {dataDrawerOpen ? '收起管理' : '导入与管理'}
-                      </button>
-                    </div>
-
-                    {sessionState && sessionState.datasets.length === 0 ? (
-                      <div className="ar-import">
-                        <button
-                          type="button"
-                          className="ar-button"
-                          onClick={() => fileInputRef.current?.click()}
-                        >
-                          <Upload size={14} aria-hidden="true" />
-                          选择 CSV 或 Excel
-                        </button>
-                        {scenarios[0] && (
-                          <button
-                            type="button"
-                            className="ar-button"
-                            onClick={() => void handleLoadScenario(scenarios[0])}
-                          >
-                            <FileSpreadsheet size={14} aria-hidden="true" />
-                            试用订单示例
-                          </button>
-                        )}
-                        <span className="ar-caption">单文件 ≤ 64 MiB，单次最多选两份。</span>
-                      </div>
-                    ) : (
-                      <div className="ar-data-list">
-                        {sessionState?.datasets.map((ds) => {
-                          const selected = selectedDatasetIds.includes(ds.dataset_id);
-                          return (
-                            <div key={ds.dataset_id} className="ar-file" data-selected={selected}>
-                              <input
-                                type="checkbox"
-                                checked={selected}
-                                aria-label={`选中数据集 ${ds.original_name}`}
-                                onChange={() => handleToggleDataset(ds.dataset_id)}
-                              />
-                              <span
-                                className="ar-identifier"
-                                title={`${ds.original_name} (v${ds.version})`}
-                              >
-                                {ds.original_name} (v{ds.version})
-                              </span>
-                              <button
-                                type="button"
-                                className="ar-link"
-                                disabled={profilingId === ds.dataset_id || isBusy}
-                                onClick={() => void handleProfileDataset(ds.dataset_id)}
-                              >
-                                {profilingId === ds.dataset_id ? '探查中…' : '查看结构'}
-                              </button>
-                              <button
-                                type="button"
-                                className="ar-link"
-                                aria-label={`删除 ${ds.original_name}`}
-                                onClick={() => void handleDeleteDataset(ds.dataset_id)}
-                              >
-                                <Trash2 size={13} aria-hidden="true" />
-                              </button>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept=".csv,.xlsx"
-                      multiple
-                      hidden
-                      onChange={(e) => void handleUploadFiles(e.target.files)}
-                    />
-                  </div>
-
-                  <div className="ar-composer" role="group" aria-labelledby="ar-question-label">
-                    <div className="ar-row ar-between">
-                      <label htmlFor="ar-question" id="ar-question-label">
-                        <strong>分析问题</strong>
-                      </label>
-                      <label className="ar-caption" style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
-                        <input
-                          type="checkbox"
-                          checked={authorizePython}
-                          onChange={(e) => setAuthorizePython(e.target.checked)}
-                        />
-                        显式授权单次 Python 沙箱（路径 B）
-                      </label>
-                    </div>
-                    <div className="ar-query-row">
-                      <textarea
-                        id="ar-question"
-                        rows={2}
-                        maxLength={1000}
-                        value={question}
-                        onChange={(e) => setQuestion(e.target.value)}
-                        onKeyDown={(e) => {
-                          if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !isBusy) {
-                            e.preventDefault();
-                            void handleSubmitRun();
-                          }
-                        }}
-                        placeholder="例如：按品类统计 2025 年第四季度未退款明细的行数和金额合计（元）。"
-                      />
-                      <button
-                        type="button"
-                        className="ar-button ar-primary"
-                        disabled={isBusy}
-                        aria-keyshortcuts="Control+Enter Meta+Enter"
-                        onClick={() => void handleSubmitRun()}
-                      >
-                        <Play size={15} aria-hidden="true" />
-                        {submitting ? '提交中…' : activeRunId ? '运行中…' : '运行分析'}
-                      </button>
-                    </div>
-
-                    {formError && (
-                      <div className="ar-inline-error" role="alert">
-                        {formError}
-                      </div>
-                    )}
-
-                    <div className="ar-suggestions" aria-label="快捷示例场景">
-                      {quickScenarios.map((sc) => (
-                        <button
-                          key={sc.id}
-                          type="button"
-                          className="ar-link"
-                          onClick={() => void handleLoadScenario(sc)}
-                        >
-                          {sc.title}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+          {/* Scrollable Conversational Timeline */}
+          <div className="dp-scroll">
+            <div className="dp-timeline">
+              {errorBanner && (
+                <div className="dp-banner is-error" role="alert">
+                  <span>{errorBanner}</span>
+                  <button
+                    type="button"
+                    className="dp-icon-btn"
+                    onClick={() => setErrorBanner(null)}
+                    aria-label="关闭错误提示"
+                  >
+                    <X size={15} />
+                  </button>
                 </div>
+              )}
 
-                {dataDrawerOpen && (
-                  <div className="ar-drawer">
-                    <div className="ar-row ar-between">
-                      <h4>导入新文件与解析配置</h4>
-                      <span className="ar-caption">CSV 支持 UTF-8 / GB18030，Excel 由容器解析工作表</span>
-                    </div>
-                    <div className="ar-row" style={{ marginTop: 8 }}>
-                      <label className="ar-caption">
-                        CSV 编码：
-                        <select
-                          className="ar-select"
-                          style={{ marginLeft: 6 }}
-                          value={uploadParserProfile}
-                          onChange={(e) => setUploadParserProfile(e.target.value)}
-                        >
-                          <option value="csv_utf8_v1">UTF-8 (csv_utf8_v1)</option>
-                          <option value="csv_gb18030_v1">GB18030 (csv_gb18030_v1)</option>
-                          <option value="csv_auto_v1">自动检测 (csv_auto_v1)</option>
-                        </select>
-                      </label>
-                      <label className="ar-caption">
-                        Excel 工作表（可选）：
-                        <input
-                          type="text"
-                          className="ar-input"
-                          style={{ marginLeft: 6, width: 150 }}
-                          placeholder="默认首个工作表"
-                          value={uploadSheet}
-                          onChange={(e) => setUploadSheet(e.target.value)}
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        className="ar-button"
-                        disabled={uploading}
-                        onClick={() => fileInputRef.current?.click()}
-                      >
-                        <FolderPlus size={14} aria-hidden="true" />
-                        {uploading ? '上传中…' : '选择文件上传'}
-                      </button>
-                    </div>
-                  </div>
-                )}
+              {noticeBanner && (
+                <div className="dp-banner is-info" role="status">
+                  <span>{noticeBanner}</span>
+                  <button
+                    type="button"
+                    className="dp-icon-btn"
+                    onClick={() => setNoticeBanner(null)}
+                    aria-label="关闭提示"
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+              )}
 
-                {dataError && (
-                  <div className="ar-inline-error" role="alert">
-                    {dataError}
-                  </div>
-                )}
-
-                {viewingProfile && (
-                  <div className="ar-drawer">
-                    <div className="ar-row ar-between">
-                      <h4>
-                        数据结构 · {viewingProfile.dataset.original_name}（{viewingProfile.profile.row_count.toLocaleString('zh-CN')} 行）
-                      </h4>
-                      <button
-                        type="button"
-                        className="ar-link"
-                        onClick={() => setViewingProfile(null)}
-                      >
-                        关闭
-                      </button>
-                    </div>
-                    <div className="ar-table-wrap">
-                      <table>
-                        <thead>
-                          <tr>
-                            <th scope="col">列 ID</th>
-                            <th scope="col">列名</th>
-                            <th scope="col">推断类型</th>
-                            <th scope="col" className="ar-numeric">
-                              空值数
-                            </th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {viewingProfile.profile.columns.map((col) => (
-                            <tr key={col.id}>
-                              <td className="ar-identifier">{col.id}</td>
-                              <td>{col.label}</td>
-                              <td>{col.kind}</td>
-                              <td className="ar-numeric">{col.null_count}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                )}
-
-                {sessionState &&
-                  (sessionState.summary.last_basis_run_id ||
-                    Object.keys(sessionState.summary.confirmed_clarifications).length > 0) && (
-                    <div className="ar-drawer">
-                      <div className="ar-row ar-between">
-                        <h4>多轮口径记忆（仅保留指针与已确认口径，零原始行写入检查点）</h4>
-                        <span className="ar-caption">
-                          已登记指针 {sessionState.summary.published_artifacts.length} 项
-                        </span>
-                      </div>
-                      <p className="ar-caption" style={{ marginTop: 4 }}>
-                        {sessionState.summary.last_basis_run_id && (
-                          <>
-                            最近口径来源运行：
-                            <span className="ar-identifier">{sessionState.summary.last_basis_run_id}</span>
-                          </>
-                        )}
-                        {Object.keys(sessionState.summary.confirmed_clarifications).length > 0 && (
-                          <>
-                            {' · '}已确认澄清：
-                            {Object.entries(sessionState.summary.confirmed_clarifications)
-                              .map(([k, v]) => `${k}=${v}`)
-                              .join('，')}
-                          </>
-                        )}
-                      </p>
-                    </div>
-                  )}
-              </section>
-
-              <section className="ar-paper" aria-label="当前运行与结果">
-                {activeRunId && (
-                  <div>
-                    <div className="ar-row ar-between">
-                      <div>
-                        <h3>
-                          正在执行分析 <span className="ar-identifier">{activeRunId}</span>
-                        </h3>
-                        <p className="ar-caption">通过服务端 SSE 事件流按序号实时更新阶段状态。</p>
-                      </div>
-                      <button
-                        type="button"
-                        className="ar-button ar-danger"
-                        disabled={canceling}
-                        onClick={() => void handleCancelActiveRun()}
-                      >
-                        <Square size={13} aria-hidden="true" />
-                        {canceling ? '正在取消并清理容器…' : '取消运行'}
-                      </button>
-                    </div>
-
-                    <ol className="ar-runline">
-                      {STAGE_STEPS.map((step) => {
-                        const st = computeStageState(liveEvents, step.nodes);
-                        const symbol = st === 'done' ? '✓' : st === 'active' ? '●' : st === 'failed' ? '✕' : '○';
-                        const statusText =
-                          st === 'done' ? '已完成' : st === 'active' ? '执行中' : st === 'failed' ? '已终止' : '等待中';
-                        return (
-                          <li key={step.key} data-state={st}>
-                            <span aria-hidden="true">{symbol}</span>
-                            <strong>{step.label}</strong>
-                            <small>{statusText}</small>
-                          </li>
-                        );
-                      })}
-                    </ol>
-
-                    {streamError && (
-                      <div className="ar-alert" data-kind="warn" role="alert">
-                        <strong>连接提示</strong>
-                        <span>{streamError}</span>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {!activeRunId && pendingInterrupt && (
-                  <div className="ar-alert" data-kind="warn" style={{ marginTop: 0 }}>
-                    <div className="ar-row ar-between">
-                      <strong>
-                        <ShieldAlert size={15} aria-hidden="true" style={{ verticalAlign: '-2px', marginRight: 5 }} />
-                        需要确认计算口径后继续（LangGraph interrupt 断点）
-                      </strong>
-                      <span className="ar-identifier">来源运行 {pendingInterrupt.source_run_id}</span>
-                    </div>
-                    <p>{pendingInterrupt.prompt_text}</p>
-
-                    {pendingInterrupt.options.length > 0 ? (
-                      <div className="ar-stack" style={{ gap: 8, marginTop: 4 }}>
-                        {pendingInterrupt.options.map((opt) => (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            className="ar-clarify-option"
-                            data-selected={selectedClarifyOption === opt.id}
-                            onClick={() => setSelectedClarifyOption(opt.id)}
-                          >
-                            <strong>{opt.label}</strong>
-                            <span className="ar-caption">{opt.impact}</span>
-                          </button>
-                        ))}
-                      </div>
-                    ) : (
-                      <input
-                        type="text"
-                        className="ar-input"
-                        placeholder={`请输入 ${pendingInterrupt.clarification_fields.join(', ')} 的口径值`}
-                        value={customClarifyText}
-                        onChange={(e) => setCustomClarifyText(e.target.value)}
-                      />
-                    )}
-
-                    <div className="ar-row" style={{ marginTop: 6 }}>
-                      <button
-                        type="button"
-                        className="ar-button ar-primary"
-                        disabled={submitting}
-                        onClick={() => void handleResumeClarification()}
-                      >
-                        确认口径并以新运行 ID 续跑
-                      </button>
-                      <button
-                        type="button"
-                        className="ar-button"
-                        disabled={submitting}
-                        onClick={() => void handleCancelClarification()}
-                      >
-                        取消本次澄清
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {!activeRunId && viewingRun && (
-                  <div style={{ marginTop: pendingInterrupt ? 16 : 0 }}>
-                    <ReportView
-                      sessionId={sessionId}
-                      run={viewingRun}
-                      onReplay={(rid) => void handleReplay(rid)}
-                      onRowFollowup={(params) => void handleRowFollowup(params)}
-                      busy={isBusy}
-                    />
-                  </div>
-                )}
-
-                {!activeRunId && !viewingRun && !pendingInterrupt && (
-                  <div style={{ paddingBlock: 18 }}>
-                    <h3>尚未运行分析</h3>
-                    <p className="ar-sub" style={{ marginTop: 5 }}>
-                      上传 CSV / Excel 文件，或点击上方快捷场景 / 前往「场景库」载入合成样例后运行分析。
-                    </p>
-                  </div>
-                )}
-              </section>
-            </div>
-          </section>
-        )}
-
-        {page === 'cases' && (
-          <section className="ar-container" aria-labelledby="ar-cases-title">
-            <div className="ar-lead">
-              <div>
-                <h2 id="ar-cases-title">场景库</h2>
-                <p className="ar-sub">选择合成业务或金融样例，自动导入数据与问题到当前会话。</p>
-              </div>
-              <button type="button" className="ar-button" onClick={() => setPage('work')}>
-                返回工作台
-              </button>
-            </div>
-            <div className="ar-paper">
-              <div className="ar-case-grid">
-                {scenarios.map((sc) => (
-                  <article key={sc.id} className="ar-case">
-                    <div>
-                      <div className="ar-row ar-between" style={{ marginBottom: 6 }}>
-                        <span className="ar-status">{sc.category}</span>
-                        <span className="ar-caption">
-                          {sc.requires_python_approval
-                            ? '路径 B 需授权'
-                            : sc.is_clarification_demo
-                              ? '含澄清断点'
-                              : '路径 A 受审 DSL'}
-                        </span>
-                      </div>
-                      <h3>{sc.title}</h3>
-                      <p className="ar-sub" style={{ marginTop: 4 }}>
-                        {sc.description}
-                      </p>
-                      <p className="ar-caption" style={{ marginTop: 6 }}>
-                        数据：{sc.dataset_files.join(' + ')}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      className="ar-button"
-                      onClick={() => void handleLoadScenario(sc)}
-                    >
-                      载入到工作台
-                    </button>
-                  </article>
-                ))}
-              </div>
-            </div>
-          </section>
-        )}
-
-        {page === 'history' && (
-          <section className="ar-container" aria-labelledby="ar-history-title">
-            <div className="ar-lead">
-              <div>
-                <h2 id="ar-history-title">运行记录</h2>
-                <p className="ar-sub">当前会话内已完成、待澄清、行级追问与已终止的运行记录。</p>
-              </div>
-              <button type="button" className="ar-button" onClick={() => setPage('work')}>
-                返回工作台
-              </button>
-            </div>
-            <div className="ar-paper">
-              {!sessionState || sessionState.runs.length === 0 ? (
-                <p className="ar-sub">当前会话暂无运行记录。</p>
+              {orderedRuns.length === 0 && !pendingInterrupt ? (
+                <WelcomeView
+                  scenarios={scenarios}
+                  busy={isBusy}
+                  onSelectScenario={(sc) => void handleLoadScenario(sc)}
+                  onOpenUpload={() => quickUploadRef.current?.click()}
+                />
               ) : (
-                sessionState.runs.map((item) => {
-                  const badge = statusBadge(item.status, item.outcome_kind);
+                orderedRuns.map((runSummary) => {
+                  const isLive = isCurrentSessionRunning && activeRunId === runSummary.run_id;
                   return (
-                    <div key={item.run_id} className="ar-history-row">
-                      <div>
-                        <strong>{item.question || '（无问题标题）'}</strong>
-                        <span className="ar-caption">
-                          <span className="ar-identifier">{item.run_id}</span>
-                          {' · '}
-                          {item.route || 'unknown'}
-                          {item.verification_level ? ` · ${item.verification_level}` : ''}
-                          {' · '}
-                          {new Date(item.created_at_utc).toLocaleString('zh-CN')}
-                        </span>
-                      </div>
-                      <div className="ar-row">
-                        <span className="ar-status" data-kind={badge.kind}>
-                          {badge.label}
-                        </span>
-                        <button
-                          type="button"
-                          className="ar-button"
-                          onClick={() => void handleViewRun(item.run_id)}
-                        >
-                          查看运行
-                        </button>
-                      </div>
-                    </div>
+                    <ReportCard
+                      key={runSummary.run_id}
+                      sessionId={sessionId}
+                      summary={runSummary}
+                      detail={runDetails[runSummary.run_id] ?? null}
+                      liveEvents={isLive ? liveEvents : []}
+                      isLiveRunning={isLive}
+                      selectedEvidenceRunId={
+                        rightDrawer.kind === 'evidence' ? evidenceCtx?.runId ?? null : null
+                      }
+                      selectedEvidenceRowIndex={
+                        rightDrawer.kind === 'evidence' ? evidenceCtx?.rowIndex ?? null : null
+                      }
+                      selectedEvidencePage={
+                        rightDrawer.kind === 'evidence' ? evidenceCtx?.page ?? null : null
+                      }
+                      returnFocusTarget={returnFocusTarget}
+                      onClearReturnFocus={() => setReturnFocusTarget(null)}
+                      busy={isBusy}
+                      onReplay={(rid) => void handleReplay(rid)}
+                      onInspectRow={(params) => void handleInspectRow(params)}
+                      onFollowupRow={(params) => void handleFollowupRow(params)}
+                    />
                   );
                 })
               )}
+
+              {pendingInterrupt && (
+                <ClarificationCard
+                  key={`${sessionId}:${pendingInterrupt.interrupt_id}`}
+                  pending={pendingInterrupt}
+                  busy={isBusy}
+                  onResume={handleResumeClarification}
+                  onCancel={handleCancelClarification}
+                />
+              )}
+
+              <div ref={scrollBottomRef} />
             </div>
-          </section>
+          </div>
+
+          {/* Sticky Floating Composer Dock */}
+          <Composer
+            datasets={datasets}
+            selectedDatasetIds={selectedDatasetIds}
+            question={question}
+            ragEnabled={ragEnabled}
+            ragAvailable={Boolean(health?.rag_available)}
+            authorizePython={authorizePython}
+            running={isCurrentSessionRunning}
+            submitting={submitting}
+            canceling={isCurrentRunCanceling}
+            hasPendingInterrupt={Boolean(pendingInterrupt)}
+            onChangeQuestion={setQuestion}
+            onToggleRag={() => setRagEnabled((v) => !v)}
+            onToggleAuthorizePython={setAuthorizePython}
+            onRemoveDatasetSelection={(id) =>
+              setSelectedDatasetIds((prev) => prev.filter((item) => item !== id))
+            }
+            onClickDatasetChip={() => setRightDrawer({ kind: 'data', tab: 'datasets' })}
+            onClickUpload={() => quickUploadRef.current?.click()}
+            onClickScenarios={() => setRightDrawer({ kind: 'data', tab: 'scenarios' })}
+            onSubmit={() => void handleSubmitRun()}
+            onCancelRun={() => void handleCancelRun()}
+          />
+        </main>
+
+        {/* Right Floating Slide-Over Drawer (On Demand Only) */}
+        {rightDrawer.kind === 'evidence' && evidenceCtx && (
+          <EvidenceDrawer
+            context={evidenceCtx}
+            busy={isBusy}
+            onClose={() => setRightDrawer({ kind: 'none' })}
+            onReturnToRow={() => {
+              const target = evidenceCtx;
+              setRightDrawer({ kind: 'none' });
+              setReturnFocusTarget({
+                runId: target.runId,
+                page: target.page,
+                rowIndex: target.rowIndex,
+                nonce: Date.now(),
+              });
+            }}
+            onFollowupRow={() => {
+              const target = evidenceCtx;
+              setRightDrawer({ kind: 'none' });
+              void handleFollowupRow({
+                runId: target.runId,
+                artifactId: target.artifactId,
+                rowKey: target.rowKey,
+                rowKeyToken: target.rowKeyToken,
+                rowLabel: target.rowLabel,
+              });
+            }}
+          />
         )}
 
-        {page === 'settings' && (
-          <section className="ar-container" aria-labelledby="ar-settings-title">
-            <div className="ar-lead">
-              <div>
-                <h2 id="ar-settings-title">词典与接入</h2>
-                <p className="ar-sub">配置本地离线业务与金融词典检索，查看本机 MCP Streamable HTTP 接入方式。</p>
-              </div>
-              <button type="button" className="ar-button" onClick={() => setPage('work')}>
-                返回工作台
-              </button>
-            </div>
-            <div className="ar-stack">
-              <section className="ar-paper ar-stack">
-                <div>
-                  <h3>业务与金融词典 RAG（本地离线 Chroma）</h3>
-                  <p className="ar-sub" style={{ marginTop: 4 }}>
-                    启用后，PLAN 前按问句召回本地固定版本词典摘录并记录来源文档 ID，离线 24 题评测默认关闭。
-                  </p>
-                </div>
-                <div className="ar-row">
-                  <label style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
-                    <input
-                      type="checkbox"
-                      checked={ragEnabled}
-                      disabled={health ? !health.rag_available : false}
-                      onChange={(e) => setRagEnabled(e.target.checked)}
-                    />
-                    启用本地词典检索
-                  </label>
-                  <span className="ar-caption">
-                    {health?.rag_available
-                      ? ragEnabled
-                        ? '已开启，下次运行将在口径卡与证据区展示来源文档 ID'
-                        : '当前关闭，跳过向量召回'
-                      : '离线词典索引将在 Step 3 接入后自动可用'}
-                  </span>
-                </div>
-              </section>
-
-              <section className="ar-paper ar-stack">
-                <div>
-                  <h3>本机 MCP Server 接入（Streamable HTTP）</h3>
-                  <p className="ar-sub" style={{ marginTop: 4 }}>
-                    唯一回环端点：<span className="ar-identifier">{health?.mcp_endpoint ?? 'http://127.0.0.1:8000/mcp'}</span>
-                  </p>
-                </div>
-                <div className="ar-table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th scope="col">工具名</th>
-                        <th scope="col">用途</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <tr>
-                        <td className="ar-identifier">profile_dataset</td>
-                        <td>在共享执行槽内探查已授权数据集的列类型、空值与解析质量</td>
-                      </tr>
-                      <tr>
-                        <td className="ar-identifier">run_dsl_metric</td>
-                        <td>执行受审 DSL 指标计算并返回结构化结果与证据引用</td>
-                      </tr>
-                      <tr>
-                        <td className="ar-identifier">list_financial_metrics</td>
-                        <td>列出当前版本受审金融指标注册表定义与约束</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-                <p className="ar-caption">
-                  当前容器镜像：<span className="ar-identifier">{health?.image_id ?? '加载中…'}</span>
-                </p>
-              </section>
-            </div>
-          </section>
+        {rightDrawer.kind === 'data' && (
+          <DataDrawer
+            key={rightDrawer.tab}
+            initialTab={rightDrawer.tab}
+            datasets={datasets}
+            selectedDatasetIds={selectedDatasetIds}
+            scenarios={scenarios}
+            uploading={uploading}
+            profilingId={profilingId}
+            dataError={dataError}
+            busy={isBusy}
+            onClose={() => setRightDrawer({ kind: 'none' })}
+            onToggleSelectDataset={handleToggleDatasetSelection}
+            onUploadFile={handleUploadFile}
+            onProfileDataset={handleProfileDataset}
+            onDeleteDataset={handleDeleteDataset}
+            onLoadScenario={handleLoadScenario}
+          />
         )}
-
-        <footer className="ar-container ar-foot">
-          Agent Research · M4 Local MVP（仅监听回环地址 127.0.0.1，全量数据计算与图表渲染在一次性受限容器内完成）
-        </footer>
-        <p className="ar-sr" role="status" aria-live="polite">
-          {liveNotice}
-        </p>
-      </main>
+      </div>
     </div>
   );
 }
