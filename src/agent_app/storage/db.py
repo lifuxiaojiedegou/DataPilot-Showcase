@@ -3,10 +3,12 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
+import json
 import os
 from pathlib import Path
 import sqlite3
 from typing import TypedDict
+from uuid import uuid4
 
 from agent_app.schemas import Dataset
 
@@ -63,6 +65,40 @@ CREATE TABLE IF NOT EXISTS artifacts (
     created_at_utc TEXT NOT NULL,
     PRIMARY KEY (run_id, name)
 );
+
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    thread_id TEXT UNIQUE NOT NULL,
+    title TEXT,
+    created_at_utc TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS run_events (
+    run_id TEXT NOT NULL REFERENCES runs (run_id),
+    event_seq INTEGER NOT NULL CHECK (event_seq > 0),
+    event_type TEXT NOT NULL,
+    state TEXT,
+    status TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    PRIMARY KEY (run_id, event_seq)
+);
+
+CREATE TABLE IF NOT EXISTS pending_interrupts (
+    thread_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    interrupt_id TEXT UNIQUE NOT NULL,
+    checkpoint_id TEXT NOT NULL,
+    source_run_id TEXT NOT NULL REFERENCES runs (run_id),
+    status TEXT NOT NULL CHECK (status IN ('PENDING', 'RESUMING', 'RESOLVED', 'CANCELLED')),
+    resume_run_id TEXT,
+    question TEXT NOT NULL,
+    dataset_refs_json TEXT NOT NULL,
+    prompt_json TEXT NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL
+);
 """
 
 _MODEL_USAGE_TABLE = """
@@ -102,6 +138,15 @@ _DATASET_METADATA = {
     "original_name": "TEXT",
     "parser_profile_id": "TEXT NOT NULL DEFAULT 'csv_utf8_v1'",
 }
+
+_RUN_METADATA_COLUMNS = (
+    "published_dir", "thread_id", "question", "parent_run_id", "route",
+    "verification_level", "outcome_kind",
+)
+
+
+class InterruptConflictError(RuntimeError):
+    """The requested interrupt is stale or does not allow the requested transition."""
 
 
 def _utc_now() -> str:
@@ -150,8 +195,12 @@ class RunStore:
                 if name not in columns:
                     connection.execute(f"ALTER TABLE datasets ADD COLUMN {name} {declaration}")
             run_columns = {row["name"] for row in connection.execute("PRAGMA table_info(runs)")}
-            if "published_dir" not in run_columns:
-                connection.execute("ALTER TABLE runs ADD COLUMN published_dir TEXT")
+            for name in _RUN_METADATA_COLUMNS:
+                if name not in run_columns:
+                    connection.execute(f"ALTER TABLE runs ADD COLUMN {name} TEXT")
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_runs_session_id ON runs (session_id, created_at_utc, run_id)"
+            )
             usage_columns = {row["name"] for row in connection.execute("PRAGMA table_info(model_usage)")}
             if "input_tokens_observed" not in usage_columns:
                 connection.execute("ALTER TABLE model_usage RENAME TO model_usage_legacy")
@@ -179,6 +228,226 @@ class RunStore:
                 connection.execute("DROP TABLE model_usage_legacy")
             for statement in _MODEL_USAGE_INDEXES:
                 connection.execute(statement)
+
+    def create_or_get_session(
+        self, session_id: str, *, thread_id: str | None = None, title: str | None = None,
+    ) -> sqlite3.Row:
+        now = _utc_now()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (session_id,),
+            ).fetchone()
+            if existing is not None:
+                if thread_id is not None and existing["thread_id"] != thread_id:
+                    raise PermissionError("Thread does not belong to this session")
+                return existing
+            new_thread_id = thread_id if thread_id is not None else f"thread_{uuid4().hex}"
+            row = connection.execute(
+                """
+                INSERT INTO sessions (session_id, thread_id, title, created_at_utc, updated_at_utc)
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT (thread_id) DO NOTHING RETURNING *
+                """,
+                (session_id, new_thread_id, title, now, now),
+            ).fetchone()
+            if row is None:
+                raise PermissionError("Thread belongs to another session")
+            return row
+
+    def get_session(self, session_id: str) -> sqlite3.Row | None:
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (session_id,),
+            ).fetchone()
+
+    def get_session_by_thread(self, thread_id: str) -> sqlite3.Row | None:
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT * FROM sessions WHERE thread_id = ?", (thread_id,),
+            ).fetchone()
+
+    def list_sessions(self) -> list[sqlite3.Row]:
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT * FROM sessions ORDER BY updated_at_utc DESC, session_id",
+            ).fetchall()
+
+    def save_pending_interrupt(
+        self,
+        *,
+        thread_id: str,
+        session_id: str,
+        interrupt_id: str,
+        checkpoint_id: str,
+        source_run_id: str,
+        question: str,
+        dataset_refs: list[dict[str, object]],
+        prompt: dict[str, object],
+    ) -> None:
+        now = _utc_now()
+        dataset_refs_json = json.dumps(dataset_refs, ensure_ascii=False, allow_nan=False)
+        prompt_json = json.dumps(prompt, ensure_ascii=False, allow_nan=False)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            source = self._require_run(connection, source_run_id, session_id)
+            if source["thread_id"] is not None and source["thread_id"] != thread_id:
+                raise PermissionError("Source run belongs to another thread")
+            owner = connection.execute(
+                "SELECT session_id FROM sessions WHERE thread_id = ?", (thread_id,),
+            ).fetchone()
+            if owner is not None and owner["session_id"] != session_id:
+                raise PermissionError("Thread belongs to another session")
+            existing = self._read_interrupt(connection, thread_id, session_id)
+            if existing is not None and existing["status"] in {"PENDING", "RESUMING"}:
+                raise InterruptConflictError("Thread already has an active interrupt")
+            connection.execute(
+                """
+                INSERT INTO pending_interrupts (
+                    thread_id, session_id, interrupt_id, checkpoint_id, source_run_id,
+                    status, question, dataset_refs_json, prompt_json, created_at_utc, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)
+                ON CONFLICT (thread_id) DO UPDATE SET
+                    interrupt_id = excluded.interrupt_id, checkpoint_id = excluded.checkpoint_id,
+                    source_run_id = excluded.source_run_id, status = excluded.status, resume_run_id = NULL,
+                    question = excluded.question, dataset_refs_json = excluded.dataset_refs_json,
+                    prompt_json = excluded.prompt_json, created_at_utc = excluded.created_at_utc,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (
+                    thread_id, session_id, interrupt_id, checkpoint_id, source_run_id,
+                    question, dataset_refs_json, prompt_json, now, now,
+                ),
+            )
+
+    @staticmethod
+    def _read_interrupt(
+        connection: sqlite3.Connection, thread_id: str, session_id: str | None = None,
+    ) -> sqlite3.Row | None:
+        row = connection.execute(
+            "SELECT * FROM pending_interrupts WHERE thread_id = ?", (thread_id,),
+        ).fetchone()
+        if row is not None and session_id is not None and row["session_id"] != session_id:
+            raise PermissionError("Interrupt belongs to another session")
+        return row
+
+    @classmethod
+    def _require_interrupt(
+        cls,
+        connection: sqlite3.Connection,
+        thread_id: str,
+        interrupt_id: str | None,
+        *,
+        status: str,
+        session_id: str | None = None,
+    ) -> sqlite3.Row:
+        row = cls._read_interrupt(connection, thread_id, session_id)
+        if row is None:
+            raise LookupError("Thread has no interrupt")
+        if interrupt_id is not None and row["interrupt_id"] != interrupt_id:
+            raise InterruptConflictError("Interrupt ID does not match the current interrupt")
+        if row["status"] != status:
+            raise InterruptConflictError(f"Interrupt is {row['status']}, expected {status}")
+        return row
+
+    def get_pending_interrupt(self, thread_id: str, *, session_id: str | None = None) -> sqlite3.Row | None:
+        with self._connect() as connection:
+            return self._read_interrupt(connection, thread_id, session_id)
+
+    def claim_interrupt_resume(
+        self,
+        thread_id: str,
+        *,
+        session_id: str,
+        interrupt_id: str,
+        resume_run_id: str,
+    ) -> sqlite3.Row:
+        now = _utc_now()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = self._require_interrupt(
+                connection, thread_id, interrupt_id, status="PENDING", session_id=session_id,
+            )
+            if resume_run_id == row["source_run_id"]:
+                raise InterruptConflictError("Resuming requires a new run ID")
+            inserted = connection.execute(
+                """
+                INSERT INTO runs (
+                    run_id, session_id, status, attempt, thread_id, question, parent_run_id,
+                    created_at_utc, updated_at_utc
+                ) VALUES (?, ?, 'RUNNING', 1, ?, ?, ?, ?, ?)
+                ON CONFLICT (run_id) DO NOTHING
+                """,
+                (resume_run_id, session_id, thread_id, row["question"], row["source_run_id"], now, now),
+            )
+            if inserted.rowcount != 1:
+                run = self._require_run(connection, resume_run_id, session_id)
+                if (
+                    run["status"] != "RUNNING" or run["thread_id"] not in {None, thread_id}
+                    or run["parent_run_id"] not in {None, row["source_run_id"]}
+                    or run["attempt"] != 1 or run["staging_dir"] is not None or run["container_id"] is not None
+                ):
+                    raise InterruptConflictError("Resume run ID is already in use")
+                connection.execute(
+                    """UPDATE runs SET thread_id = ?, question = ?, parent_run_id = ?, updated_at_utc = ?
+                    WHERE run_id = ?""",
+                    (thread_id, row["question"], row["source_run_id"], now, resume_run_id),
+                )
+            connection.execute(
+                """UPDATE sessions SET updated_at_utc = ? WHERE session_id = ? AND thread_id = ?""",
+                (now, session_id, thread_id),
+            )
+            return connection.execute(
+                """
+                UPDATE pending_interrupts SET status = 'RESUMING', resume_run_id = ?, updated_at_utc = ?
+                WHERE thread_id = ? RETURNING *
+                """,
+                (resume_run_id, now, thread_id),
+            ).fetchone()
+
+    def resolve_interrupt(self, thread_id: str, interrupt_id: str, *, status: str = "RESOLVED") -> None:
+        if status not in {"RESOLVED", "CANCELLED"}:
+            raise ValueError("An interrupt must resolve to RESOLVED or CANCELLED")
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_interrupt(connection, thread_id, interrupt_id, status="RESUMING")
+            connection.execute(
+                "UPDATE pending_interrupts SET status = ?, updated_at_utc = ? WHERE thread_id = ?",
+                (status, _utc_now(), thread_id),
+            )
+
+    def cancel_pending_interrupt(
+        self, thread_id: str, *, session_id: str, interrupt_id: str | None = None,
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_interrupt(connection, thread_id, interrupt_id, status="PENDING", session_id=session_id)
+            connection.execute(
+                "UPDATE pending_interrupts SET status = 'CANCELLED', updated_at_utc = ? WHERE thread_id = ?",
+                (_utc_now(), thread_id),
+            )
+
+    def list_resuming_interrupts(self) -> list[sqlite3.Row]:
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT * FROM pending_interrupts WHERE status = 'RESUMING' ORDER BY thread_id",
+            ).fetchall()
+
+    def restore_pending_interrupt(self, thread_id: str, interrupt_id: str) -> None:
+        now = _utc_now()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = self._require_interrupt(connection, thread_id, interrupt_id, status="RESUMING")
+            connection.execute(
+                """UPDATE pending_interrupts SET status = 'PENDING', resume_run_id = NULL, updated_at_utc = ?
+                WHERE thread_id = ?""",
+                (now, thread_id),
+            )
+            connection.execute(
+                """UPDATE runs SET status = 'INTERRUPTED', error_code = 'INTERRUPTED',
+                    updated_at_utc = ?, finished_at_utc = ?
+                WHERE run_id = ? AND status = 'RUNNING'""",
+                (now, now, row["resume_run_id"]),
+            )
 
     def register_dataset(
         self,
@@ -307,21 +576,46 @@ class RunStore:
         dataset_version: int | None = None,
         attempt: int = 1,
         staging_dir: str | Path | None = None,
+        thread_id: str | None = None,
+        question: str | None = None,
+        parent_run_id: str | None = None,
+        route: str | None = None,
+        verification_level: str | None = None,
+        outcome_kind: str | None = None,
     ) -> None:
         now = _utc_now()
         with self._connect() as connection:
-            connection.execute(
+            update = connection.execute(
                 """
                 INSERT INTO runs (
                     run_id, session_id, dataset_id, dataset_version, status,
-                    attempt, staging_dir, created_at_utc, updated_at_utc
-                ) VALUES (?, ?, ?, ?, 'RUNNING', ?, ?, ?, ?)
+                    attempt, staging_dir, created_at_utc, updated_at_utc,
+                    thread_id, question, parent_run_id, route, verification_level, outcome_kind
+                ) VALUES (?, ?, ?, ?, 'RUNNING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (run_id) DO UPDATE SET
+                    dataset_id = excluded.dataset_id, dataset_version = excluded.dataset_version,
+                    staging_dir = excluded.staging_dir, updated_at_utc = excluded.updated_at_utc
+                WHERE runs.thread_id IS NOT NULL AND excluded.thread_id IS NULL
+                    AND runs.status = 'RUNNING' AND runs.attempt = excluded.attempt
+                    AND runs.container_id IS NULL AND runs.staging_dir IS NULL AND excluded.staging_dir IS NOT NULL
+                    AND runs.session_id = excluded.session_id
+                    AND (runs.dataset_id IS NULL OR (
+                        runs.dataset_id IS excluded.dataset_id AND runs.dataset_version IS excluded.dataset_version
+                    ))
                 """,
                 (
                     run_id, session_id, dataset_id, dataset_version, attempt,
                     str(staging_dir) if staging_dir is not None else None, now, now,
+                    thread_id, question, parent_run_id, route, verification_level, outcome_kind,
                 ),
             )
+            if update.rowcount != 1:
+                raise sqlite3.IntegrityError("UNIQUE constraint failed: runs.run_id")
+            if thread_id is not None:
+                connection.execute(
+                    "UPDATE sessions SET updated_at_utc = ? WHERE session_id = ? AND thread_id = ?",
+                    (now, session_id, thread_id),
+                )
 
     def record_failed_run(
         self, run_id: str, *, session_id: str, error_code: str, error_hint: str, attempt: int = 1,
@@ -360,13 +654,20 @@ class RunStore:
                 ) VALUES (?, ?, ?, ?, 'RUNNING', ?, ?, ?, ?)
                 ON CONFLICT (run_id) DO UPDATE SET
                     status = 'RUNNING', attempt = excluded.attempt, container_id = NULL,
+                    dataset_id = excluded.dataset_id, dataset_version = excluded.dataset_version,
                     staging_dir = excluded.staging_dir, published_dir = NULL,
                     error_code = NULL, error_hint = NULL, finished_at_utc = NULL,
                     updated_at_utc = excluded.updated_at_utc
-                WHERE runs.status = 'FAILED' AND runs.attempt < excluded.attempt
-                    AND runs.session_id = excluded.session_id
-                    AND runs.dataset_id IS excluded.dataset_id
-                    AND runs.dataset_version IS excluded.dataset_version
+                WHERE runs.session_id = excluded.session_id AND (
+                    (runs.status = 'FAILED' AND runs.attempt < excluded.attempt
+                        AND runs.dataset_id IS excluded.dataset_id
+                        AND runs.dataset_version IS excluded.dataset_version)
+                    OR (runs.thread_id IS NOT NULL AND runs.status = 'RUNNING'
+                        AND runs.attempt = excluded.attempt AND runs.container_id IS NULL AND runs.staging_dir IS NULL
+                        AND excluded.staging_dir IS NOT NULL AND (runs.dataset_id IS NULL OR (
+                            runs.dataset_id IS excluded.dataset_id AND runs.dataset_version IS excluded.dataset_version
+                        )))
+                    )
                     AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.run_id = runs.run_id)
                 """,
                 (run_id, session_id, dataset_id, dataset_version, attempt, staging, now, now),
@@ -379,15 +680,25 @@ class RunStore:
     ) -> None:
         now = _utc_now()
         with self._connect() as connection:
-            connection.execute(
+            update = connection.execute(
                 """
                 INSERT INTO runs (
                     run_id, session_id, dataset_id, dataset_version, status, attempt,
                     created_at_utc, updated_at_utc, finished_at_utc
                 ) VALUES (?, ?, ?, ?, 'SUCCEEDED', 1, ?, ?, ?)
+                ON CONFLICT (run_id) DO UPDATE SET
+                    status = excluded.status, dataset_id = excluded.dataset_id, dataset_version = excluded.dataset_version,
+                    updated_at_utc = excluded.updated_at_utc, finished_at_utc = excluded.finished_at_utc
+                WHERE runs.thread_id IS NOT NULL AND runs.status = 'RUNNING'
+                    AND runs.container_id IS NULL AND runs.staging_dir IS NULL
+                    AND runs.session_id = excluded.session_id AND (runs.dataset_id IS NULL OR (
+                        runs.dataset_id IS excluded.dataset_id AND runs.dataset_version IS excluded.dataset_version
+                    ))
                 """,
                 (run_id, session_id, dataset_id, dataset_version, now, now, now),
             )
+            if update.rowcount != 1:
+                raise sqlite3.IntegrityError("UNIQUE constraint failed: runs.run_id")
 
     def attach_container(
         self, run_id: str, container_id: str, staging_dir: str | Path
@@ -499,6 +810,82 @@ class RunStore:
             return connection.execute(
                 "SELECT * FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
+
+    @staticmethod
+    def _require_run(connection: sqlite3.Connection, run_id: str, session_id: str) -> sqlite3.Row:
+        row = connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise LookupError(f"Unknown run {run_id}")
+        if row["session_id"] != session_id:
+            raise PermissionError("Run belongs to another session")
+        return row
+
+    def get_run_for_session(self, run_id: str, session_id: str) -> sqlite3.Row:
+        with self._connect() as connection:
+            return self._require_run(connection, run_id, session_id)
+
+    def list_runs_for_session(self, session_id: str) -> list[sqlite3.Row]:
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT * FROM runs WHERE session_id = ? ORDER BY created_at_utc DESC, run_id",
+                (session_id,),
+            ).fetchall()
+
+    def update_run_metadata(
+        self,
+        run_id: str,
+        *,
+        route: str | None = None,
+        verification_level: str | None = None,
+        outcome_kind: str | None = None,
+    ) -> None:
+        with self._connect() as connection:
+            update = connection.execute(
+                """
+                UPDATE runs SET route = COALESCE(?, route), verification_level = COALESCE(?, verification_level),
+                    outcome_kind = COALESCE(?, outcome_kind), updated_at_utc = ?
+                WHERE run_id = ?
+                """,
+                (route, verification_level, outcome_kind, _utc_now(), run_id),
+            )
+            if update.rowcount != 1:
+                raise LookupError(f"Unknown run {run_id}")
+
+    def append_run_event(
+        self,
+        run_id: str,
+        *,
+        event_type: str,
+        state: str | None,
+        status: str,
+        payload: dict[str, object],
+    ) -> int:
+        payload_json = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                INSERT INTO run_events (run_id, event_seq, event_type, state, status, payload_json, created_at_utc)
+                SELECT ?, COALESCE(MAX(event_seq), 0) + 1, ?, ?, ?, ?, ? FROM run_events WHERE run_id = ?
+                RETURNING event_seq
+                """,
+                (run_id, event_type, state, status, payload_json, _utc_now(), run_id),
+            ).fetchone()
+            return row["event_seq"]
+
+    def list_run_events(self, run_id: str, *, session_id: str, after_seq: int = 0) -> list[dict]:
+        with self._connect() as connection:
+            self._require_run(connection, run_id, session_id)
+            rows = connection.execute(
+                "SELECT * FROM run_events WHERE run_id = ? AND event_seq > ? ORDER BY event_seq",
+                (run_id, after_seq),
+            )
+            events = []
+            for row in rows:
+                event = dict(row)
+                event["payload"] = json.loads(event.pop("payload_json"))
+                events.append(event)
+            return events
 
     def reserve_model_usage(
         self, *, run_id: str, stage: str, attempt: int,
@@ -708,6 +1095,20 @@ class RunStore:
         with self._connect() as connection:
             return connection.execute(
                 "SELECT * FROM artifacts WHERE run_id = ? ORDER BY name", (run_id,)
+            ).fetchall()
+
+    def get_artifact_for_session(self, run_id: str, artifact_name: str, session_id: str) -> sqlite3.Row | None:
+        with self._connect() as connection:
+            self._require_run(connection, run_id, session_id)
+            return connection.execute(
+                "SELECT * FROM artifacts WHERE run_id = ? AND name = ?", (run_id, artifact_name),
+            ).fetchone()
+
+    def list_artifacts_for_session(self, run_id: str, session_id: str) -> list[sqlite3.Row]:
+        with self._connect() as connection:
+            self._require_run(connection, run_id, session_id)
+            return connection.execute(
+                "SELECT * FROM artifacts WHERE run_id = ? ORDER BY name", (run_id,),
             ).fetchall()
 
     def list_unfinished_runs(self) -> list[sqlite3.Row]:

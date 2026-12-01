@@ -162,6 +162,69 @@ def _send_model_request(
             abandoned.set()
 
 
+def _needs_clarification(state: _State) -> bool:
+    answer = state.get("answer")
+    return (
+        isinstance(answer, BoundaryAnswer)
+        and answer.outcome.status == "clarification"
+        and answer.outcome.reason_code == "ambiguous_metric"
+    )
+
+
+def _build_core_graph(state_schema, handlers, *, core_state=lambda state: state, clarify=None):
+    """Share stage topology with the interactive graph's transient state adapter."""
+    def after_profile(state) -> Literal["PLAN", "__end__"]:
+        return END if core_state(state).get("failure") else "PLAN"
+
+    def after_plan(state) -> Literal["PLAN", "DSL_RUN", "CODEGEN", "CLARIFY", "__end__"]:
+        if core_state(state).get("failure"):
+            return END
+        if core_state(state).get("pending_retry"):
+            return "PLAN"
+        if clarify is not None and _needs_clarification(core_state(state)):
+            return "CLARIFY"
+        if core_state(state).get("route") == "python":
+            return "CODEGEN"
+        return END if core_state(state).get("route") == "decision" else "DSL_RUN"
+
+    def after_dsl(state) -> Literal["VERIFY", "__end__"]:
+        return END if core_state(state).get("failure") else "VERIFY"
+
+    def after_codegen(state) -> Literal["SANDBOX_RUN", "SELF_HEAL", "__end__"]:
+        if core_state(state).get("failure"):
+            return END
+        return "SELF_HEAL" if core_state(state).get("pending_heal") else "SANDBOX_RUN"
+
+    def after_run(state) -> Literal["VERIFY", "SELF_HEAL", "__end__"]:
+        if core_state(state).get("failure"):
+            return END
+        return "SELF_HEAL" if core_state(state).get("pending_heal") else "VERIFY"
+
+    def after_verify(state) -> Literal["SYNTHESIZE", "SELF_HEAL", "__end__"]:
+        if core_state(state).get("failure"):
+            return END
+        return "SELF_HEAL" if core_state(state).get("pending_heal") else "SYNTHESIZE"
+
+    graph = StateGraph(state_schema)
+    for name in get_args(StateName):
+        graph.add_node(name, handlers[name])
+    if clarify is not None:
+        graph.add_node("CLARIFY", clarify)
+        graph.add_edge("CLARIFY", "PROFILE")
+    graph.add_edge(START, "PROFILE")
+    graph.add_conditional_edges("PROFILE", after_profile)
+    graph.add_conditional_edges(
+        "PLAN", after_plan, ["PLAN", "CODEGEN", "DSL_RUN", END] + (["CLARIFY"] if clarify else []),
+    )
+    graph.add_conditional_edges("DSL_RUN", after_dsl)
+    graph.add_conditional_edges("CODEGEN", after_codegen)
+    graph.add_conditional_edges("SANDBOX_RUN", after_run)
+    graph.add_conditional_edges("SELF_HEAL", after_codegen)
+    graph.add_conditional_edges("VERIFY", after_verify)
+    graph.add_edge("SYNTHESIZE", END)
+    return graph
+
+
 def run_m1_graph(
     *,
     executor: SandboxExecutor,
@@ -185,6 +248,10 @@ def run_m1_graph(
     max_heals: int = 2,
     budget_config: BudgetConfig | None = None,
     budget_clock: Callable[[], datetime] | None = None,
+    _interactive_drive: Callable[[dict, _State], _State] | None = None,
+    _planner_context: dict | None = None,
+    _stage_event: Callable[[str, str, str, dict], None] | None = None,
+    _seal: Callable[[], bool] | None = None,
 ) -> GraphRunOutcome:
     started = monotonic() if started_monotonic is None else started_monotonic
     global_deadline = started + global_timeout_ms / 1000
@@ -245,7 +312,10 @@ def run_m1_graph(
         metadata = get_model_metadata(provider, stage)
         estimate = metadata.input_tokens or 0
         if (metadata.provider, metadata.model_alias) != ("offline", "fixture"):
-            estimate = max(estimate, estimate_tokens_upper_bound(request.model_dump_json() + (feedback or "")))
+            serialized = request.model_dump_json() + (feedback or "")
+            if stage == "PLAN" and _planner_context:
+                serialized += "".join(context.model_dump_json() for context in _planner_context.values())
+            estimate = max(estimate, estimate_tokens_upper_bound(serialized))
         for is_retry in (False, True):
             if remaining_ms() == 0 or guard.config.model_http_timeout_sec <= 0:
                 raise BudgetExhaustedError("Remaining model request time budget is exhausted")
@@ -390,6 +460,7 @@ def run_m1_graph(
         def prepare_send() -> Callable[[], PlanDecision]:
             return partial(
                 planner.propose_plan, plan_in.model_copy(deep=True), retry_feedback=retry_feedback, retry_index=count,
+                **(_planner_context or {}),
             )
 
         def record_retry() -> None:
@@ -455,6 +526,10 @@ def run_m1_graph(
                     )
                     if remaining_ms() == 0:
                         return {**updates, "failure": _budget_failure("PLAN")}
+                    if _interactive_drive is not None and _needs_clarification({"answer": boundary_answer}):
+                        if len(decision.detail_ids) > 16:
+                            raise PlanValidationError("SCHEMA_INVALID", "Clarification has too many fields")
+                        return {**updates, "route": "decision", "answer": boundary_answer}
                     first = records[0] if records else None
                     store.record_completed_decision_run(
                         run_id, session_id=session_id,
@@ -915,6 +990,11 @@ def run_m1_graph(
             artifacts = [] if bundle is None else [
                 {key: row[key] for key in ("name", "size_bytes", "sha256")} for row in store.list_artifacts(run_id)
             ]
+        if _stage_event is not None and event != "terminal":
+            _stage_event(node, event, status, {
+                "plan_retry_count": state["plan_retry_count"], "heal_count": state["heal_count"],
+                "route": route, "reason_code": reason_code,
+            })
         trace.write(
             state=node, event=event, status=status, plan_retry_count=state["plan_retry_count"],
             reason_code=reason_code,
@@ -957,57 +1037,29 @@ def run_m1_graph(
 
         return node
 
-    def after_profile(state: _State) -> Literal["PLAN", "__end__"]:
-        return END if state.get("failure") else "PLAN"
-
-    def after_plan(state: _State) -> Literal["PLAN", "DSL_RUN", "CODEGEN", "__end__"]:
-        if state.get("failure"):
-            return END
-        if state.get("pending_retry"):
-            return "PLAN"
-        if state.get("route") == "python":
-            return "CODEGEN"
-        return END if state.get("route") == "decision" else "DSL_RUN"
-
-    def after_dsl(state: _State) -> Literal["VERIFY", "__end__"]:
-        return END if state.get("failure") else "VERIFY"
-
-    def after_codegen(state: _State) -> Literal["SANDBOX_RUN", "SELF_HEAL", "__end__"]:
-        if state.get("failure"):
-            return END
-        return "SELF_HEAL" if state.get("pending_heal") else "SANDBOX_RUN"
-
-    def after_run(state: _State) -> Literal["VERIFY", "SELF_HEAL", "__end__"]:
-        if state.get("failure"):
-            return END
-        return "SELF_HEAL" if state.get("pending_heal") else "VERIFY"
-
-    def after_verify(state: _State) -> Literal["SYNTHESIZE", "SELF_HEAL", "__end__"]:
-        if state.get("failure"):
-            return END
-        return "SELF_HEAL" if state.get("pending_heal") else "SYNTHESIZE"
-
-    graph = StateGraph(_State)
-    graph.add_node("PROFILE", traced("PROFILE", profile))
-    graph.add_node("PLAN", traced("PLAN", plan))
-    graph.add_node("DSL_RUN", traced("DSL_RUN", dsl_run))
-    graph.add_node("CODEGEN", traced("CODEGEN", request_candidate))
-    graph.add_node("SANDBOX_RUN", traced("SANDBOX_RUN", sandbox_run))
-    graph.add_node("SELF_HEAL", traced("SELF_HEAL", lambda state: request_candidate(state, healing=True)))
-    graph.add_node("VERIFY", traced("VERIFY", verify))
-    graph.add_node("SYNTHESIZE", traced("SYNTHESIZE", synthesize))
-    graph.add_edge(START, "PROFILE")
-    graph.add_conditional_edges("PROFILE", after_profile)
-    graph.add_conditional_edges("PLAN", after_plan)
-    graph.add_conditional_edges("DSL_RUN", after_dsl)
-    graph.add_conditional_edges("CODEGEN", after_codegen)
-    graph.add_conditional_edges("SANDBOX_RUN", after_run)
-    graph.add_conditional_edges("SELF_HEAL", after_codegen)
-    graph.add_conditional_edges("VERIFY", after_verify)
-    graph.add_edge("SYNTHESIZE", END)
+    handlers = {
+        "PROFILE": traced("PROFILE", profile),
+        "PLAN": traced("PLAN", plan),
+        "DSL_RUN": traced("DSL_RUN", dsl_run),
+        "CODEGEN": traced("CODEGEN", request_candidate),
+        "SANDBOX_RUN": traced("SANDBOX_RUN", sandbox_run),
+        "SELF_HEAL": traced("SELF_HEAL", lambda state: request_candidate(state, healing=True)),
+        "VERIFY": traced("VERIFY", verify),
+        "SYNTHESIZE": traced("SYNTHESIZE", synthesize),
+    }
 
     try:
-        result = graph.compile().invoke(active_state)
+        result = (
+            _build_core_graph(_State, handlers).compile().invoke(active_state)
+            if _interactive_drive is None else _interactive_drive(handlers, active_state)
+        )
+        if _seal is not None and _seal():
+            failure = _failure(result.get("last_node", "PROFILE"), "CANCELLED", "Run cancelled")
+            if result.get("bundle") is not None:
+                result = {**result, **rollback_publication_state(result, "SYNTHESIZE", failure)}
+            else:
+                result = {**result, "failure": failure}
+            result.pop("answer", None)
         elapsed = (monotonic() - started) * 1000
         if not result.get("failure") and int(global_timeout_ms - elapsed) <= 0:
             if result.get("bundle") is not None:

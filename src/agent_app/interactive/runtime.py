@@ -1,0 +1,670 @@
+"""Single-worker orchestration for checkpointed interactive analysis."""
+
+import inspect
+import json
+import sqlite3
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Future
+from contextlib import closing
+from dataclasses import dataclass, field
+from pathlib import Path
+from queue import SimpleQueue
+from threading import Condition, Event, Lock, Thread, get_ident
+from typing import TypedDict, get_args
+from uuid import uuid4
+
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.config import get_stream_writer
+from langgraph.graph import END
+from langgraph.types import Command, interrupt
+from pydantic import TypeAdapter
+
+from agent_app.graph.m1_graph import GraphRunOutcome, _State, _build_core_graph, _failure, _needs_clarification, run_m1_graph
+from agent_app.graph.trace import StateName
+from agent_app.planner.base import PlannerProvider
+from agent_app.sandbox.executor import SandboxExecutor
+from agent_app.schemas.common import Dataset, Text
+from agent_app.storage.db import InterruptConflictError, RunStore
+from agent_app.storage.intake import DatasetRecord
+from agent_app.verify.verifier import VerificationError
+
+from .evidence import RowEvidenceResult, build_dynamic_turn_context, build_published_artifact_pointer, inspect_published_row_evidence
+from .schemas import BoundedText, ClarificationPrompt, ClarificationResponse, DatasetPointer, RowFollowupRequest, SessionSummary
+
+
+class ExecutionSlotBusyError(RuntimeError):
+    pass
+
+
+class PendingClarificationError(InterruptConflictError):
+    pass
+
+
+class SlotLease:
+    def __init__(self, slot: "ExecutionSlot", owner_id: str, kind: str):
+        self._slot = slot
+        self.owner_id = owner_id
+        self.kind = kind
+
+    def release(self) -> None:
+        self._slot._release(self)
+
+
+class ExecutionSlot:
+    """Shared admission for operations that own the execution environment."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._lease: SlotLease | None = None
+
+    def try_acquire(self, owner_id: str, kind: str) -> SlotLease:
+        with self._lock:
+            if self._lease is not None:
+                raise ExecutionSlotBusyError("Execution slot is busy")
+            self._lease = SlotLease(self, owner_id, kind)
+            return self._lease
+
+    def _release(self, lease: SlotLease) -> None:
+        with self._lock:
+            if self._lease is lease:
+                self._lease = None
+
+
+RunResult = GraphRunOutcome | RowEvidenceResult
+_QUESTION = TypeAdapter(Text)
+_SESSION_IDENTIFIER = TypeAdapter(BoundedText)
+_PENDING = {"PENDING", "RESUMING"}
+
+
+@dataclass(frozen=True)
+class RunHandle:
+    run_id: str
+    _future: Future[RunResult] = field(repr=False)
+
+    def result(self, timeout: float | None = None) -> RunResult:
+        return self._future.result(timeout)
+
+
+@dataclass
+class _Job:
+    run_id: str
+    session_id: str
+    thread_id: str
+    lease: SlotLease
+    cancel: Event = field(default_factory=Event)
+    sealed: bool = False
+    cleanup_confirmed: bool = True
+
+
+class _CheckpointState(TypedDict, total=False):
+    run_id: str
+    summary: dict
+    clarification_fields: list[str]
+
+
+@dataclass
+class _Invocation:
+    job: _Job
+    handlers: dict
+    state: _State
+    summary: SessionSummary
+    exception: Exception | None = None
+
+
+class _RunExecutor:
+    """Carry cancellation and cleanup confirmation through every core container call."""
+
+    def __init__(self, executor: SandboxExecutor, job: _Job):
+        self._executor = executor
+        self._job = job
+
+    def __getattr__(self, name):
+        return getattr(self._executor, name)
+
+    def run_container(self, ticket, **kwargs):
+        previous = self._job.cleanup_confirmed
+        self._job.cleanup_confirmed = False
+        result = self._executor.run_container(ticket, **{**kwargs, "cancel": self._job.cancel})
+        triggered = result.container_triggered or result.container_id is not None
+        self._job.cleanup_confirmed = previous and (not triggered or result.cleanup_confirmed)
+        return result
+
+
+class InteractiveRuntime:
+    def __init__(
+        self, *, executor: SandboxExecutor, store: RunStore, image_id: str, planner: PlannerProvider,
+        checkpoint_db_path: Path, published_root: Path, logs_root: Path, inputs_root: Path | None = None,
+        execution_slot: ExecutionSlot | None = None, **graph_options,
+    ) -> None:
+        self.executor = executor
+        self.store = store
+        self.image_id = image_id
+        self.planner = planner
+        self.checkpoint_db_path = Path(checkpoint_db_path)
+        self.published_root = published_root
+        self.logs_root = logs_root
+        self.inputs_root = inputs_root
+        self.execution_slot = execution_slot if execution_slot is not None else ExecutionSlot()
+        self._graph_options = graph_options
+        self._commands: SimpleQueue = SimpleQueue()
+        self._worker_thread: Thread | None = None
+        self.worker_thread_id: int | None = None
+        self._ready = False
+        self._closed = False
+        self._lifecycle = Lock()
+        self._control = Lock()
+        self._events = Condition()
+        self._active: _Job | None = None
+        self._unclean_lease: SlotLease | None = None
+        self._invocations: dict[str, _Invocation] = {}
+        parameters = inspect.signature(planner.propose_plan).parameters
+        self._context_arg = next(
+            (name for name in ("turn_context", "session_summary") if name in parameters
+             and parameters[name].kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)),
+            None,
+        )
+
+    def startup(self) -> None:
+        with self._lifecycle:
+            with self._control:
+                if self._closed:
+                    raise RuntimeError("Interactive runtime is closed")
+                if self._active is not None:
+                    raise ExecutionSlotBusyError("Execution slot is busy")
+                lease = self._unclean_lease or self.execution_slot.try_acquire("startup", "startup")
+                self._ready = False
+            try:
+                self.executor.startup_cleanup(image_id=self.image_id)
+            except BaseException:
+                with self._control:
+                    self._unclean_lease = lease
+                raise
+            try:
+                self.store.init_db()
+                if self._worker_thread is None:
+                    ready = Future()
+                    self._worker_thread = Thread(target=self._work, args=(ready,), name="interactive-graph", daemon=True)
+                    self._worker_thread.start()
+                    try:
+                        ready.result()
+                    except BaseException:
+                        self._worker_thread.join()
+                        self._worker_thread = None
+                        raise
+                self._dispatch(self._reconcile_interrupts).result()
+                with self._control:
+                    self._ready = True
+            finally:
+                with self._control:
+                    self._unclean_lease = None
+                    lease.release()
+
+    def close(self) -> None:
+        with self._lifecycle:
+            with self._control:
+                if self._closed:
+                    return
+                self._closed = True
+                self._ready = False
+                if self._active is not None and not self._active.sealed:
+                    self._active.cancel.set()
+                worker = self._worker_thread
+                if worker is not None:
+                    self._commands.put(None)
+            if worker is not None:
+                worker.join()
+
+    def _work(self, ready: Future) -> None:
+        self.worker_thread_id = get_ident()
+        try:
+            self.checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
+            # LangGraph can persist pending writes from its internal executor.
+            with closing(sqlite3.connect(self.checkpoint_db_path, check_same_thread=False)) as connection:
+                saver = SqliteSaver(connection)
+                saver.setup()
+                builder = _build_core_graph(
+                    _CheckpointState, {name: self._stage(name) for name in get_args(StateName)},
+                    core_state=self._core_state, clarify=self._clarify,
+                )
+                builder.add_node("SAVE_SUMMARY", lambda state: {})
+                builder.add_edge("SAVE_SUMMARY", END)
+                self._graph = builder.compile(checkpointer=saver)
+                ready.set_result(None)
+                while (command := self._commands.get()) is not None:
+                    function, future = command
+                    try:
+                        result = function()
+                    except BaseException as exc:
+                        future.set_exception(exc)
+                    else:
+                        future.set_result(result)
+        except BaseException as exc:
+            if not ready.done():
+                ready.set_exception(exc)
+            else:
+                raise
+
+    def _dispatch(self, function: Callable) -> Future:
+        future = Future()
+        self._commands.put((function, future))
+        return future
+
+    @staticmethod
+    def _config(thread_id: str) -> dict:
+        return {"configurable": {"thread_id": thread_id}}
+
+    def _snapshot(self, thread_id: str):
+        return self._graph.get_state(self._config(thread_id))
+
+    @staticmethod
+    def _matches(snapshot, pending) -> bool:
+        return (
+            snapshot.config["configurable"].get("checkpoint_id") == pending["checkpoint_id"]
+            and any(item.id == pending["interrupt_id"] for item in snapshot.interrupts)
+            and "CLARIFY" in snapshot.next
+        )
+
+    def _reconcile_interrupts(self) -> None:
+        for pending in self.store.list_resuming_interrupts():
+            thread_id, interrupt_id = pending["thread_id"], pending["interrupt_id"]
+            snapshot = self._snapshot(thread_id)
+            if self._matches(snapshot, pending):
+                self.store.restore_pending_interrupt(thread_id, interrupt_id)
+            else:
+                self.store.resolve_interrupt(thread_id, interrupt_id)
+            run_id = pending["resume_run_id"]
+            if run_id:
+                self.store.mark_runs_interrupted([run_id])
+        for session in self.store.list_sessions():
+            for run in self.store.list_runs_for_session(session["session_id"]):
+                if run["status"] == "INTERRUPTED" and run["thread_id"] is not None:
+                    events = self.store.list_run_events(run["run_id"], session_id=session["session_id"])
+                    if not events or events[-1]["event_type"] != "terminal":
+                        self._emit(run["run_id"], "terminal", None, "INTERRUPTED", {})
+
+    def _require_ready(self) -> None:
+        if not self._ready:
+            raise RuntimeError("Interactive runtime has not started")
+
+    def _session(self, session_id: str, thread_id: str | None = None) -> str:
+        _SESSION_IDENTIFIER.validate_python(session_id)
+        if thread_id is not None:
+            _SESSION_IDENTIFIER.validate_python(thread_id)
+        return self.store.create_or_get_session(session_id, thread_id=thread_id)["thread_id"]
+
+    def _guard_pending(self, session_id: str, thread_id: str) -> None:
+        row = self.store.get_pending_interrupt(thread_id, session_id=session_id)
+        if row is not None and row["status"] in _PENDING:
+            raise PendingClarificationError("The thread has a pending clarification")
+
+    def _admit(self, session_id: str, thread_id: str, kind: str) -> _Job:
+        run_id = f"run_{uuid4().hex}"
+        return _Job(run_id, session_id, thread_id, self.execution_slot.try_acquire(run_id, kind))
+
+    def _launch(self, job: _Job, perform: Callable[[], RunResult]) -> RunHandle:
+        self._active = job
+        return RunHandle(job.run_id, self._dispatch(lambda: self._execute(job, perform)))
+
+    def submit_run(
+        self, session_id: str, thread_id: str | None = None, *, question: str,
+        dataset_records: Sequence[DatasetRecord | DatasetPointer] | None = None,
+    ) -> RunHandle:
+        question = _QUESTION.validate_python(question)
+        refs = None if dataset_records is None else tuple(
+            self._pointer(item) if isinstance(item, DatasetRecord) else DatasetPointer.model_validate(item)
+            for item in dataset_records
+        )
+        with self._control:
+            self._require_ready()
+            thread_id = self._session(session_id, thread_id)
+            self._guard_pending(session_id, thread_id)
+            job = self._admit(session_id, thread_id, "run")
+            try:
+                self.store.create_run(job.run_id, session_id=session_id, thread_id=thread_id, question=question)
+                return self._launch(job, lambda: self._run_graph(job, question, refs))
+            except BaseException:
+                job.lease.release()
+                raise
+
+    def resume_clarification(
+        self, thread_id: str, *, session_id: str, interrupt_id: str, response: ClarificationResponse,
+    ) -> RunHandle:
+        response = ClarificationResponse.model_validate(response)
+        with self._control:
+            self._require_ready()
+            pending = self.store.get_pending_interrupt(thread_id, session_id=session_id)
+            if pending is None:
+                raise LookupError("No pending clarification for thread")
+            if pending["interrupt_id"] != interrupt_id or pending["status"] != "PENDING":
+                raise InterruptConflictError("Clarification is no longer pending")
+            prompt = ClarificationPrompt.model_validate_json(pending["prompt_json"])
+            values = self._clarification_values(prompt, response)
+            refs = tuple(DatasetPointer.model_validate(d) for d in json.loads(pending["dataset_refs_json"]))
+            job = self._admit(session_id, thread_id, "resume")
+            try:
+                self.store.claim_interrupt_resume(
+                    thread_id, session_id=session_id, interrupt_id=interrupt_id, resume_run_id=job.run_id,
+                )
+                return self._launch(job, lambda: self._run_graph(job, pending["question"], refs, pending, values))
+            except BaseException:
+                job.lease.release()
+                raise
+
+    @staticmethod
+    def _clarification_values(prompt: ClarificationPrompt, response: ClarificationResponse) -> dict[str, str]:
+        values = dict(response.clarifications)
+        if response.selected_option is not None:
+            if len(prompt.clarification_fields) != 1 or response.selected_option not in {o.id for o in prompt.options}:
+                raise ValueError("Selected option is unavailable for this clarification")
+            key = prompt.clarification_fields[0]
+            if key in values and values[key] != response.selected_option:
+                raise ValueError("Clarification value conflicts with the selected option")
+            values[key] = response.selected_option
+        if set(values) != set(prompt.clarification_fields):
+            raise ValueError("Clarifications must answer exactly the requested fields")
+        return values
+
+    def cancel_clarification(self, thread_id: str, *, session_id: str, interrupt_id: str | None = None):
+        with self._control:
+            self._require_ready()
+            return self.store.cancel_pending_interrupt(thread_id, session_id=session_id, interrupt_id=interrupt_id)
+
+    def submit_row_followup(self, session_id: str, thread_id: str, request: RowFollowupRequest) -> RunHandle:
+        request = RowFollowupRequest.model_validate(request)
+        with self._control:
+            self._require_ready()
+            self._session(session_id, thread_id)
+            self._guard_pending(session_id, thread_id)
+            self.store.get_run_for_session(request.run_id, session_id)
+            job = self._admit(session_id, thread_id, "row_followup")
+            try:
+                self.store.create_run(
+                    job.run_id, session_id=session_id, thread_id=thread_id, question=request.question,
+                    parent_run_id=request.run_id, route="row_followup",
+                )
+                return self._launch(job, lambda: self._followup(job, request))
+            except BaseException:
+                job.lease.release()
+                raise
+
+    def cancel_run(self, run_id: str, *, session_id: str) -> bool:
+        with self._control:
+            self.store.get_run_for_session(run_id, session_id)
+            job = self._active
+            if job is None or job.run_id != run_id or job.sealed:
+                return False
+            job.cancel.set()
+            return True
+
+    def _seal(self, job: _Job) -> bool:
+        with self._control:
+            job.sealed = True
+            return job.cancel.is_set()
+
+    def _emit(self, run_id: str, event_type: str, state: str | None, status: str, payload: dict) -> None:
+        with self._events:
+            self.store.append_run_event(run_id, event_type=event_type, state=state, status=status, payload=payload)
+            self._events.notify_all()
+
+    def subscribe_events(
+        self, run_id: str, *, session_id: str, after_seq: int = 0, stop: Event | None = None,
+    ) -> Iterator[dict]:
+        self.store.get_run_for_session(run_id, session_id)
+        while stop is None or not stop.is_set():
+            with self._events:
+                events = self.store.list_run_events(run_id, session_id=session_id, after_seq=after_seq)
+                if not events:
+                    run = self.store.get_run_for_session(run_id, session_id)
+                    with self._control:
+                        active = self._active is not None and self._active.run_id == run_id
+                    if not active and run["status"] != "RUNNING":
+                        return
+                    self._events.wait(timeout=None if stop is None else 0.25)
+                    continue
+            for event in events:
+                if stop is not None and stop.is_set():
+                    return
+                yield event
+                after_seq = event["event_seq"]
+                if event["event_type"] == "terminal":
+                    return
+
+    def _execute(self, job: _Job, perform: Callable[[], RunResult]) -> RunResult:
+        try:
+            return perform()
+        except Exception as exc:
+            cancelled = self._seal(job)
+            run = self.store.get_run_for_session(job.run_id, job.session_id)
+            status = "CANCELLED" if cancelled else "FAILED"
+            if cancelled:
+                code = "CANCELLED"
+            elif run["status"] == "INTERRUPTED":
+                status = code = "INTERRUPTED"
+            elif isinstance(exc, VerificationError):
+                code = exc.code
+            elif isinstance(exc, PermissionError):
+                code = "POLICY_DENIED"
+            elif isinstance(exc, (ValueError, LookupError)):
+                code = "INPUT_INVALID"
+            else:
+                code = "INFRA_ERROR"
+            if run["status"] == "RUNNING" or status == "CANCELLED":
+                self.store.update_run_outcome(
+                    job.run_id, status, code, "Interactive run did not complete", expected_status=run["status"],
+                )
+            self._emit(job.run_id, "terminal", None, status, {"reason_code": code})
+            raise
+        finally:
+            with self._control:
+                self._active = None
+                if job.cleanup_confirmed:
+                    job.lease.release()
+                else:
+                    self._unclean_lease = job.lease
+            with self._events:
+                self._events.notify_all()
+
+    def _followup(self, job: _Job, request: RowFollowupRequest) -> RowEvidenceResult:
+        self._emit(job.run_id, "enter", "FOLLOWUP", "running", {})
+        result = inspect_published_row_evidence(self.store, session_id=job.session_id, request=request)
+        if self._seal(job):
+            raise RuntimeError("Run cancelled")
+        self.store.update_run_metadata(
+            job.run_id, verification_level=result.verification_level, outcome_kind="row_followup",
+        )
+        self.store.finish_run(job.run_id, "SUCCEEDED")
+        self._emit(job.run_id, "terminal", "FOLLOWUP", "SUCCEEDED", {
+            "source_run_id": request.run_id, "result_id": result.answer.published.result_id,
+            "container_triggered": False, "model_call_count": 0, "outcome_kind": "row_followup",
+        })
+        return result
+
+    @staticmethod
+    def _pointer(record: DatasetRecord) -> DatasetPointer:
+        return DatasetPointer(
+            dataset_id=record.dataset_id, version=record.version, sha256=record.sha256, sheet=record.sheet,
+            parser_profile_id=record.parser_profile_id,
+        )
+
+    def _records(
+        self, session_id: str, refs: Sequence[DatasetPointer], *, latest: bool,
+    ) -> list[DatasetRecord]:
+        if not 1 <= len(refs) <= 2 or len({r.dataset_id for r in refs}) != len(refs):
+            raise ValueError("Select one or two distinct datasets")
+        records = []
+        for ref in refs:
+            row = self.store.get_dataset(session_id, ref.dataset_id, None if latest else ref.version)
+            if row is None:
+                raise PermissionError("Dataset version is not authorized for this session")
+            record = DatasetRecord(
+                dataset=Dataset(
+                    id=row["dataset_id"], sha256=row["sha256"], sheet=row["sheet"],
+                    parser_profile_id=row["parser_profile_id"],
+                ),
+                version=row["version"],
+                stored_path=Path(row["stored_path"]), byte_size=row["byte_size"],
+            )
+            if (not latest or row["version"] == ref.version) and self._pointer(record) != ref:
+                raise PermissionError("Registered dataset identity changed")
+            records.append(record)
+        return records
+
+    def _core_state(self, state: _CheckpointState) -> _State:
+        return self._invocations[state["run_id"]].state
+
+    def _stage(self, name: StateName) -> Callable[[_CheckpointState], _CheckpointState]:
+        def stage(state: _CheckpointState) -> _CheckpointState:
+            turn = self._invocations[state["run_id"]]
+            try:
+                if turn.job.cancel.is_set():
+                    turn.state.update(failure=_failure(name, "CANCELLED", "Run cancelled"), last_node=name)
+                    return {}
+                turn.state = {**turn.state, **turn.handlers[name](turn.state)}
+                if name == "PLAN" and _needs_clarification(turn.state):
+                    return {"clarification_fields": list(turn.state["answer"].details.clarification_fields)}
+            except Exception as exc:
+                # Keep exceptions and their traceback out of LangGraph pending writes.
+                turn.exception = exc
+                turn.state.update(failure=_failure(name, "INFRA_ERROR", "Stage failed"), last_node=name)
+            return {}
+
+        return stage
+
+    def _clarify(self, state: _CheckpointState) -> _CheckpointState:
+        fields = state["clarification_fields"]
+        payload = {
+            "source_run_id": state["run_id"], "clarification_fields": fields,
+            "prompt_text": "Confirm the metric basis for these fields: " + ", ".join(fields), "options": [],
+        }
+        resumed_run_id = interrupt(payload)
+        summary = self._invocations[resumed_run_id].summary
+        return {"run_id": resumed_run_id, "summary": summary.model_dump(mode="json"), "clarification_fields": []}
+
+    @staticmethod
+    def _stage_event(state: str, event: str, status: str, payload: dict) -> None:
+        get_stream_writer()({"state": state, "event_type": event, "status": status, "payload": payload})
+
+    def _run_graph(
+        self, job: _Job, question: str, refs: Sequence[DatasetPointer] | None,
+        pending=None, values: dict[str, str] | None = None,
+    ) -> GraphRunOutcome:
+        config = self._config(job.thread_id)
+        paused = None
+        route = None
+        resume_finalized = False
+
+        def drive(handlers: dict, initial: _State) -> _State:
+            nonlocal paused, route, resume_finalized
+            turn = _Invocation(job, handlers, initial, summary)
+            self._invocations[job.run_id] = turn
+            try:
+                graph_input = {
+                    "run_id": job.run_id, "summary": summary.model_dump(mode="json"), "clarification_fields": [],
+                }
+                if pending is not None:
+                    graph_input = Command(resume={pending["interrupt_id"]: job.run_id})
+                for chunk in self._graph.stream(
+                    graph_input, config=config, stream_mode=["updates", "custom"], version="v2", durability="sync",
+                ):
+                    mode, namespace, data = chunk["type"], chunk["ns"], chunk["data"]
+                    if namespace:
+                        continue
+                    if mode == "custom":
+                        if pending is not None and not resume_finalized and not self._matches(
+                            self._snapshot(job.thread_id), pending,
+                        ):
+                            self.store.resolve_interrupt(job.thread_id, pending["interrupt_id"])
+                            resume_finalized = True
+                        self._emit(job.run_id, **data)
+                    elif mode == "updates" and "CLARIFY" in data:
+                        self._emit(job.run_id, "exit", "CLARIFY", "completed", {"source_run_id": pending["source_run_id"]})
+                    elif mode == "updates" and "__interrupt__" in data:
+                        paused, = data["__interrupt__"]
+                route = turn.state.get("route")
+                if turn.exception is not None:
+                    raise turn.exception
+                return turn.state
+            finally:
+                del self._invocations[job.run_id]
+
+        try:
+            snapshot = self._snapshot(job.thread_id)
+            if pending is not None and not self._matches(snapshot, pending):
+                raise InterruptConflictError("Clarification checkpoint no longer matches")
+            summary = SessionSummary.model_validate(snapshot.values.get("summary") or {
+                "session_id": job.session_id, "thread_id": job.thread_id,
+            })
+            records = self._records(job.session_id, summary.active_datasets if refs is None else refs, latest=refs is None)
+            pointers = [self._pointer(record) for record in records]
+            updates = {"active_datasets": [item.model_dump() for item in pointers]}
+            if pointers != summary.active_datasets:
+                updates.update(last_basis_card=None, last_basis_run_id=None, confirmed_clarifications={})
+            if values:
+                confirmations = {**updates.get("confirmed_clarifications", summary.confirmed_clarifications), **values}
+                updates["confirmed_clarifications"] = dict(list(confirmations.items())[-16:])
+            summary = SessionSummary.model_validate({**summary.model_dump(), **updates})
+            context = None
+            if self._context_arg is not None:
+                context = {self._context_arg: (
+                    build_dynamic_turn_context(summary) if self._context_arg == "turn_context" else summary.model_copy(deep=True)
+                )}
+            outcome = run_m1_graph(
+                executor=_RunExecutor(self.executor, job), store=self.store, image_id=self.image_id, planner=self.planner,
+                session_id=job.session_id, question=question, dataset_records=records, published_root=self.published_root,
+                logs_root=self.logs_root, inputs_root=self.inputs_root, run_id=job.run_id,
+                _interactive_drive=drive, _planner_context=context, _stage_event=self._stage_event,
+                _seal=lambda: self._seal(job), **self._graph_options,
+            )
+        finally:
+            if pending is not None and not resume_finalized:
+                if self._matches(self._snapshot(job.thread_id), pending):
+                    self.store.restore_pending_interrupt(job.thread_id, pending["interrupt_id"])
+                else:
+                    self.store.resolve_interrupt(job.thread_id, pending["interrupt_id"])
+
+        status = "SUCCEEDED"
+        payload = {
+            "container_triggered": outcome.container_triggered, "model_call_count": outcome.model_call_count,
+            "plan_retry_count": outcome.plan_retry_count, "heal_count": outcome.heal_count,
+        }
+        verification_level = None
+        if outcome.failure is not None:
+            status = "CANCELLED" if job.cancel.is_set() else "FAILED"
+            kind = "failure"
+            payload["reason_code"] = outcome.failure.code
+            run = self.store.get_run(job.run_id)
+            if run["status"] != status:
+                self.store.update_run_outcome(
+                    job.run_id, status, outcome.failure.code, outcome.failure.hint, expected_status=run["status"],
+                )
+        elif paused is not None:
+            kind, status = "clarification", "PAUSED"
+            prompt = ClarificationPrompt.model_validate({
+                **paused.value, "interrupt_id": paused.id, "thread_id": job.thread_id, "question": question,
+            })
+            checkpoint_id = self._snapshot(job.thread_id).config["configurable"]["checkpoint_id"]
+            self.store.save_pending_interrupt(
+                thread_id=job.thread_id, session_id=job.session_id, interrupt_id=paused.id,
+                checkpoint_id=checkpoint_id, source_run_id=job.run_id, question=question,
+                dataset_refs=[p.model_dump(mode="json") for p in pointers], prompt=prompt.model_dump(mode="json"),
+            )
+            self.store.finish_run(job.run_id, "SUCCEEDED")
+            self._emit(job.run_id, "clarification", "CLARIFY", "PAUSED", prompt.model_dump(mode="json"))
+        else:
+            kind = outcome.answer.outcome.status if hasattr(outcome.answer, "outcome") else outcome.answer.status
+            if outcome.bundle is not None:
+                pointer = build_published_artifact_pointer(outcome.bundle)
+                verification_level = pointer.verification_level
+                payload.update(result_id=pointer.result_id, verification_level=verification_level)
+                summary = summary.model_copy(update={
+                    "last_basis_card": pointer.basis_card, "last_basis_run_id": job.run_id,
+                    "published_artifacts": [pointer, *summary.published_artifacts[:9]],
+                })
+                self._graph.update_state(
+                    config, {"summary": summary.model_dump(mode="json")}, as_node="SAVE_SUMMARY",
+                )
+        self.store.update_run_metadata(job.run_id, route=route, verification_level=verification_level, outcome_kind=kind)
+        self._emit(job.run_id, "terminal", "CLARIFY" if status == "PAUSED" else None, status, {
+            **payload, "outcome_kind": kind, "route": route,
+        })
+        return outcome

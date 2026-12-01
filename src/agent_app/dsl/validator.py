@@ -150,6 +150,8 @@ def validate_python_intent(
     ) and "published_at_alignment" not in intent.invariants:
         raise PlanValidationError("POLICY_DENIED", "Financial alignment requires the published_at_alignment invariant")
     override = alignment.period_end_override_id if alignment is not None else None
+    if override is not None and (alignment.mode != "asof_backward" or alignment.right_time != "period_end"):
+        raise PlanValidationError("POLICY_DENIED", "period_end_override_id applies only to period_end asof_backward alignment")
     if override is not None and override not in authorized_period_end_overrides:
         raise PlanValidationError("POLICY_DENIED", "period_end_override_id is not authorized for this run")
     if (override is not None) != ("look_ahead_override" in basis.warning_codes):

@@ -308,6 +308,21 @@ def test_intent_requires_matching_authorized_profiles(scenario):
                                authorized_python_approvals=APPROVALS)
 
 
+def test_python_period_end_override_rejects_published_at_alignment(scenario):
+    override = "approved_period_end"
+    policy = alignment().model_copy(update={"period_end_override_id": override})
+    plan = intent("published_at_alignment", alignment=policy)
+    plan = plan.model_copy(update={
+        "basis_card": plan.basis_card.model_copy(update={"warning_codes": ["look_ahead_override"]}),
+    })
+
+    outcome, provider = scenario.run(plan, authorized_period_end_overrides=frozenset({override}))
+
+    assert outcome.failure.code == "POLICY_DENIED"
+    assert outcome.failure.hint == "period_end_override_id applies only to period_end asof_backward alignment"
+    assert not provider.generate_calls and not scenario.executor.attempts
+
+
 def assert_published(scenario, outcome, plan, candidate, *, attempt, extra_records=()):
     assert outcome.status == "completed", outcome.failure
     assert outcome.dsl_run_count == 0

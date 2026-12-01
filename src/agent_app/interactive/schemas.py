@@ -1,0 +1,113 @@
+"""Bounded contracts for interactive turns and checkpoint memory."""
+
+from typing import Annotated, Literal, Self
+
+from pydantic import AfterValidator, Field, StringConstraints, field_validator, model_validator
+
+from agent_app.schemas.common import (
+    Contract, Count, FiniteNumber, FourIds, Ids, IdStr, Sha256Str, ShortStr, Text, VerificationLevel,
+)
+from agent_app.schemas.plan import BasisCard
+
+
+def _nonblank(value: str) -> str:
+    if not value.strip():
+        raise ValueError("Value must contain non-whitespace characters")
+    return value
+
+
+BoundedText = Annotated[str, StringConstraints(min_length=1, max_length=128), AfterValidator(_nonblank)]
+Clarifications = Annotated[dict[BoundedText, BoundedText], Field(max_length=16)]
+OutputKind = Literal["scalar", "table", "chart", "decision"]
+
+
+class DatasetPointer(Contract):
+    dataset_id: IdStr
+    version: Annotated[int, Field(gt=0)]
+    sha256: Sha256Str
+    sheet: ShortStr | None
+    parser_profile_id: IdStr
+
+
+class PublishedArtifactPointer(Contract):
+    run_id: IdStr
+    result_id: IdStr
+    result_sha256: Sha256Str
+    output_kind: OutputKind
+    verification_level: VerificationLevel
+    metric_ids: Annotated[Ids, Field(max_length=32)]
+    table_ids: Annotated[Ids, Field(max_length=2)]
+    chart_ids: Annotated[Ids, Field(max_length=1)]
+    key_columns: FourIds
+    field_names: Annotated[Ids, Field(max_length=16)]
+    row_count: Count
+    basis_card: BasisCard
+
+
+class SessionSummary(Contract):
+    session_id: BoundedText
+    thread_id: BoundedText
+    active_datasets: Annotated[list[DatasetPointer], Field(max_length=2)] = Field(default_factory=list)
+    last_basis_card: BasisCard | None = None
+    last_basis_run_id: IdStr | None = None
+    published_artifacts: Annotated[list[PublishedArtifactPointer], Field(max_length=10)] = Field(default_factory=list)
+    confirmed_clarifications: Clarifications = Field(default_factory=dict)
+
+
+class ClarificationOption(Contract):
+    id: IdStr
+    label: BoundedText
+    impact: BoundedText
+
+
+class ClarificationPrompt(Contract):
+    interrupt_id: BoundedText
+    thread_id: BoundedText
+    source_run_id: IdStr
+    clarification_fields: Annotated[Ids, Field(min_length=1, max_length=16)]
+    prompt_text: Text
+    options: Annotated[list[ClarificationOption], Field(max_length=16)] = Field(default_factory=list)
+    question: Text
+
+
+class ClarificationResponse(Contract):
+    selected_option: BoundedText | None = None
+    clarifications: Clarifications = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _require_response(self) -> Self:
+        if self.selected_option is None and not self.clarifications:
+            raise ValueError("Provide a selected option or clarification values")
+        return self
+
+
+RowKeyText = Annotated[str, StringConstraints(max_length=1024)]
+RowKeyScalar = RowKeyText | int | FiniteNumber | bool | None
+RowKeyPart = RowKeyScalar | Annotated[list[RowKeyScalar], Field(max_length=100)]
+RowKey = Annotated[RowKeyText, StringConstraints(min_length=1)] | Annotated[
+    tuple[RowKeyPart, ...], Field(min_length=1, max_length=4)
+]
+
+
+class RowFollowupRequest(Contract):
+    run_id: IdStr
+    artifact_id: IdStr
+    row_key: RowKey
+    column_id: IdStr | None = None
+    question: Text | None = None
+
+    @field_validator("row_key", mode="before")
+    @classmethod
+    def _normalize_composite_key(cls, value: object) -> object:
+        return tuple(value) if isinstance(value, list) else value
+
+
+class RagExcerpt(Contract):
+    document_id: BoundedText
+    text: Annotated[str, StringConstraints(min_length=1, max_length=512), AfterValidator(_nonblank)]
+
+
+class DynamicTurnContext(SessionSummary):
+    """Planner input kept separate from the static prompt and tool schema."""
+
+    rag_excerpts: Annotated[list[RagExcerpt], Field(max_length=8)] = Field(default_factory=list)

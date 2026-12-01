@@ -1439,7 +1439,10 @@ def _audit_disclosures(
     if not entries:
         raise VerificationError("INVARIANT_VIOLATION", "Published alignment requires a disclosure audit")
     alignment = validated.basis_card.alignment
-    overridden = alignment is not None and alignment.period_end_override_id is not None
+    overridden = (
+        alignment is not None and alignment.mode == "asof_backward" and alignment.right_time == "period_end"
+        and alignment.period_end_override_id is not None
+    )
     tolerance = alignment.tolerance_calendar_days if alignment is not None else None
     required = {*_DISCLOSURE_COLUMNS, "as_of_date", "source_row_index"}
     for entry in entries:
