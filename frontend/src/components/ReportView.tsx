@@ -98,17 +98,21 @@ function renderBasisLines(basis: BasisCard): [string, string][] {
 }
 
 function extractRowKey(row: Record<string, unknown>, keyColumns: string[]): string | unknown[] {
+  if (keyColumns.length === 1) {
+    const value = row[keyColumns[0]];
+    if (typeof value === 'string' && value.length > 0) {
+      return value;
+    }
+    return [value];
+  }
+  if (keyColumns.length > 1) {
+    return keyColumns.map((col) => row[col]);
+  }
   if (typeof row.row_key === 'string' && row.row_key.length > 0) {
     return row.row_key;
   }
   if (Array.isArray(row.row_key) && row.row_key.length > 0) {
     return row.row_key;
-  }
-  if (keyColumns.length === 1) {
-    return String(row[keyColumns[0]] ?? '');
-  }
-  if (keyColumns.length > 1) {
-    return keyColumns.map((col) => row[col]);
   }
   const firstKey = Object.keys(row)[0];
   return firstKey ? String(row[firstKey] ?? '') : '';

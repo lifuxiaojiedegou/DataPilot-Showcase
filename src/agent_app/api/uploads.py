@@ -140,7 +140,8 @@ async def receive_dataset(
             if not upload.finished or upload.path is None:
                 raise ValueError("Missing file or incomplete multipart request")
             return await run_in_threadpool(
-                ingest_dataset, upload.path, store, inputs_root, session_id=session_id, **upload.values,
+                ingest_dataset, upload.path, store, inputs_root, session_id=session_id,
+                require_session=True, **upload.values,
             )
         except (MultipartParseError, ClientDisconnect) as exc:
             raise ValueError("Invalid or incomplete multipart request") from exc

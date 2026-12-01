@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -411,3 +412,245 @@ def test_event_replay_cancellation_and_shared_slot(setup):
     lease.release()
     executor.block = False
     assert _resume(runtime, pending).result(10).failure is None
+
+
+def test_implicit_submit_does_not_block_sse_while_waiting_for_checkpoint(setup, monkeypatch):
+    runtime, record, _, _, _ = setup
+    first = _submit(runtime, record)
+    assert first.result(10).failure is None
+    terminal = list(runtime.subscribe_events(first.run_id, session_id=SESSION))[-1]
+    loading, release = Event(), Event()
+    load_summary = runtime._load_summary
+
+    def wait_for_checkpoint(*args):
+        loading.set()
+        assert release.wait(10)
+        return load_summary(*args)
+
+    monkeypatch.setattr(runtime, "_load_summary", wait_for_checkpoint)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        submit = pool.submit(_submit, runtime)
+        try:
+            assert loading.wait(10)
+            with pytest.raises(ExecutionSlotBusyError):
+                _submit(runtime, record)
+            replay = pool.submit(lambda: list(runtime.subscribe_events(
+                first.run_id, session_id=SESSION, after_seq=terminal["event_seq"],
+            )))
+            assert replay.result(3) == []
+        finally:
+            release.set()
+        assert submit.result(10).result(10).failure is None
+
+
+def test_delete_session_drains_checkpoint_command_when_close_races(setup, monkeypatch):
+    runtime, record, _, _, _ = setup
+    assert _submit(runtime, record).result(10).failure is None
+    deleting, release, shutdown = Event(), Event(), Event()
+    delete_thread = runtime._saver.delete_thread
+    commands = runtime._commands
+
+    def wait_for_close(thread_id):
+        deleting.set()
+        assert release.wait(10)
+        delete_thread(thread_id)
+
+    class ObservedQueue:
+        def put(self, command):
+            commands.put(command)
+            if command is None:
+                shutdown.set()
+
+        def get(self):
+            return commands.get()
+
+    monkeypatch.setattr(runtime._saver, "delete_thread", wait_for_close)
+    monkeypatch.setattr(runtime, "_commands", ObservedQueue())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        delete = pool.submit(runtime.delete_session, SESSION)
+        try:
+            assert deleting.wait(10)
+            close = pool.submit(runtime.close)
+            assert shutdown.wait(10)
+            with pytest.raises(RuntimeError, match="Interactive runtime is closed"):
+                runtime._dispatch(lambda: None)
+        finally:
+            release.set()
+        assert delete.result(10) == [(record.stored_path, record.sha256)]
+        close.result(10)
+    assert runtime.store.get_session(SESSION) is None
+    assert runtime.slot_status() == (False, None)
+
+
+@pytest.mark.parametrize("via_runtime", [True, False])
+def test_dataset_deletion_filters_checkpoint_and_planner_context(setup, via_runtime):
+    runtime, record, planner, _, _ = setup
+    deleted = ingest_csv(
+        runtime.inputs_root.parent / "retail.csv", runtime.store, runtime.inputs_root,
+        session_id=SESSION, dataset_id="deleted",
+    )
+    first = _submit(runtime, record).result(10)
+    _, pending = _pause(runtime, deleted)
+    last = _resume(runtime, pending).result(10)
+    assert last.failure is None
+    summary = runtime.get_session_summary(SESSION, THREAD)
+    assert summary.active_datasets == [runtime._pointer(deleted)]
+    assert summary.confirmed_clarifications
+    assert summary.last_basis_run_id == last.run_id
+    # Seed a checkpoint for a turn that selected both datasets.
+    summary.active_datasets.append(runtime._pointer(record))
+    runtime._dispatch(lambda: runtime._graph.update_state(
+        runtime._config(THREAD), {"summary": summary.model_dump(mode="json")}, as_node="SAVE_SUMMARY",
+    )).result(10)
+
+    delete = runtime.delete_dataset_for_session if via_runtime else runtime.store.delete_dataset_for_session
+    delete(SESSION, deleted.dataset_id)
+    summary = runtime.get_session_summary(SESSION, THREAD)
+    assert summary.active_datasets == [runtime._pointer(record)]
+    assert not summary.confirmed_clarifications
+    assert summary.last_basis_card is None and summary.last_basis_run_id is None
+    assert [pointer.run_id for pointer in summary.published_artifacts] == [first.run_id]
+    if via_runtime:
+        saved = runtime._dispatch(lambda: runtime._snapshot(THREAD).values["summary"]).result(10)
+        assert saved == summary.model_dump(mode="json")
+
+    assert _submit(runtime).result(10).failure is None
+    context = planner.calls[-1][2]
+    assert context.active_datasets == [runtime._pointer(record)]
+    assert [pointer.run_id for pointer in context.published_artifacts] == [first.run_id]
+    assert context.last_basis_card is None and not context.confirmed_clarifications
+
+
+def test_failed_submit_preparation_does_not_create_running_row(setup, monkeypatch):
+    runtime, record, _, _, _ = setup
+    with pytest.raises(RuntimeError, match="Offline dictionary RAG is not loaded"):
+        runtime.submit_run(SESSION, THREAD, question=QUESTION, dataset_records=[record], rag_enabled=True)
+    assert runtime.store.list_runs_for_session(SESSION) == []
+    assert runtime.slot_status() == (False, None)
+
+    def fail_launch(*args):
+        raise RuntimeError("Injected launch failure")
+
+    monkeypatch.setattr(runtime, "_launch", fail_launch)
+    with pytest.raises(RuntimeError, match="Injected launch failure"):
+        _submit(runtime, record)
+    run, = runtime.store.list_runs_for_session(SESSION)
+    assert run["status"] == "FAILED"
+    assert runtime.slot_status() == (False, None)
+
+
+def test_post_commit_checkpoint_failure_keeps_success_event(setup, monkeypatch):
+    runtime, record, _, _, _ = setup
+
+    def fail_checkpoint(*args, **kwargs):
+        raise sqlite3.OperationalError("Injected checkpoint failure")
+
+    monkeypatch.setattr(runtime._graph, "update_state", fail_checkpoint)
+    handle = _submit(runtime, record)
+    with pytest.raises(sqlite3.OperationalError, match="Injected checkpoint failure"):
+        handle.result(10)
+    run = runtime.store.get_run(handle.run_id)
+    terminal = list(runtime.subscribe_events(handle.run_id, session_id=SESSION))[-1]
+    assert terminal["event_type"] == "terminal"
+    assert terminal["status"] == run["status"] == "SUCCEEDED"
+    assert run["answer_json"] and runtime.store.list_artifacts(handle.run_id)
+    assert terminal["payload"]["result_id"] == json.loads(run["answer_json"])["published"]["result_id"]
+
+
+def test_cancel_before_publication_seal_discards_staged_artifacts(setup, monkeypatch):
+    runtime, record, _, _, _ = setup
+    sealing, continue_seal = Event(), Event()
+    seal = runtime._seal
+
+    def pause_at_seal(job):
+        sealing.set()
+        assert continue_seal.wait(10)
+        return seal(job)
+
+    monkeypatch.setattr(runtime, "_seal", pause_at_seal)
+    handle = _submit(runtime, record)
+    publication = runtime.published_root / handle.run_id
+    try:
+        assert sealing.wait(10)
+        assert publication.is_dir()
+        assert runtime.store.get_run(handle.run_id)["status"] == "RUNNING"
+        assert runtime.store.list_artifacts(handle.run_id) == []
+        assert runtime.cancel_run(handle.run_id, session_id=SESSION)
+    finally:
+        continue_seal.set()
+    assert handle.result(10).failure.code == "CANCELLED"
+    assert runtime.store.get_run(handle.run_id)["status"] == "CANCELLED"
+    assert runtime.store.list_artifacts(handle.run_id) == []
+    assert not publication.exists()
+
+
+@pytest.mark.parametrize("route", ["dsl", "decision"])
+def test_success_commit_seals_cancellation_and_includes_metadata(setup, monkeypatch, route):
+    runtime, record, planner, _, _ = setup
+    committed, continue_graph = Event(), Event()
+    question = "Summarize by category"
+    commit_name = "publish_run_artifacts"
+    if route == "decision":
+        question = "Forecast next month's revenue"
+        commit_name = "record_completed_decision_run"
+        monkeypatch.setattr(planner, "propose_plan", lambda *args, **kwargs: TerminalDecision(
+            route="decision", decision=BoundaryPair(status="refused", reason_code="unsupported_forecast"), detail_ids=[],
+        ))
+    commit = getattr(runtime.store, commit_name)
+
+    def pause_after_commit(*args, **kwargs):
+        commit(*args, **kwargs)
+        committed.set()
+        assert continue_graph.wait(10)
+
+    def reject_separate_metadata_write(*args, **kwargs):
+        raise sqlite3.OperationalError("Success metadata must be written inside the commit")
+
+    monkeypatch.setattr(runtime.store, commit_name, pause_after_commit)
+    monkeypatch.setattr(runtime.store, "update_run_metadata", reject_separate_metadata_write)
+    handle = runtime.submit_run(
+        SESSION, THREAD, question=question, dataset_records=[record],
+        rag_excerpts=[{"document_id": "sample_doc", "text": "Example context"}],
+    )
+    try:
+        assert committed.wait(10)
+        run = runtime.store.get_run(handle.run_id)
+        assert run["status"] == "SUCCEEDED"
+        assert run["route"] == route
+        assert json.loads(run["rag_sources_json"]) == ["sample_doc"]
+        assert bool(runtime.store.list_artifacts(handle.run_id)) == (route == "dsl")
+        assert not runtime.cancel_run(handle.run_id, session_id=SESSION)
+    finally:
+        continue_graph.set()
+    outcome = handle.result(10)
+    assert run["verification_level"] == (outcome.bundle.published.verification_level if outcome.bundle else None)
+    assert run["outcome_kind"] == ("completed" if route == "dsl" else "refused")
+    assert run["answer_json"] == outcome.answer.model_dump_json()
+    assert Path(run["trace_path"]) == outcome.trace_path
+    events = list(runtime.subscribe_events(handle.run_id, session_id=SESSION))
+    assert events[-1]["status"] == "SUCCEEDED"
+
+
+def test_publication_rolls_back_if_success_metadata_cannot_be_written(setup):
+    runtime, record, _, _, _ = setup
+    with sqlite3.connect(runtime.store.path) as connection:
+        connection.execute(
+            """
+            CREATE TRIGGER reject_answer_metadata
+            BEFORE UPDATE OF answer_json ON runs
+            WHEN NEW.answer_json IS NOT NULL
+            BEGIN SELECT RAISE(ABORT, 'Injected metadata failure'); END
+            """
+        )
+
+    handle = _submit(runtime, record)
+    failure = handle.result(10).failure
+    assert failure.code == "INFRA_ERROR"
+    assert failure.hint == "Could not commit the verified publication"
+    run = runtime.store.get_run(handle.run_id)
+    events = list(runtime.subscribe_events(handle.run_id, session_id=SESSION))
+    assert run["status"] == events[-1]["status"] == "FAILED"
+    assert run["answer_json"] is None
+    assert run["published_dir"] is None
+    assert runtime.store.list_artifacts(handle.run_id) == []
+    assert not (runtime.published_root / handle.run_id).exists()

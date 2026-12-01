@@ -224,7 +224,7 @@ def load_scenario(session_id: str, scenario_id: str, session: OwnedSession, runt
     for filename in scenario.dataset_files:
         record = ingest_dataset(
             DEMO_DATA_ROOT / filename, store, request.app.state.inputs_root,
-            session_id=session_id, dataset_id=Path(filename).stem,
+            session_id=session_id, dataset_id=Path(filename).stem, require_session=True,
         )
         row = store.get_dataset_for_session(session_id, record.dataset_id, record.version)
         datasets.append(_dataset_view(store, row))
@@ -282,9 +282,8 @@ def profile_dataset(session_id: str, dataset_id: str, session: OwnedSession, run
 
 @router.delete("/sessions/{session_id}/datasets/{dataset_id}")
 def delete_dataset(session_id: str, dataset_id: str, session: OwnedSession, runtime: Runtime):
-    store = runtime.store
-    for path, sha256 in store.delete_dataset_for_session(session_id, dataset_id):
-        store.cleanup_unreferenced_snapshot(Path(path), sha256=sha256)
+    for path, sha256 in runtime.delete_dataset_for_session(session_id, dataset_id):
+        runtime.store.cleanup_unreferenced_snapshot(path, sha256=sha256)
     return {"deleted": True, "dataset_id": dataset_id}
 
 

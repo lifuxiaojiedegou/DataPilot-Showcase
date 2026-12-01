@@ -44,7 +44,7 @@ from agent_app.schemas import (
     Answer, BoundaryAnswer, Candidate, CodegenIn, Context, Failure, FailureCode, HealIn, PlanDecision, PlanIn, PlanOut,
     ProfileOut, PythonIntent, TerminalDecision,
 )
-from agent_app.storage.db import RunStore
+from agent_app.storage.db import RunMetadata, RunStore
 from agent_app.storage.intake import DatasetRecord, IntakeError
 from agent_app.synthesize.templates import synthesize_answer
 from agent_app.verify.verifier import VerificationError, VerifiedBundle, verify_and_publish, verify_and_publish_python
@@ -252,6 +252,7 @@ def run_m1_graph(
     _planner_context: dict | None = None,
     _stage_event: Callable[[str, str, str, dict], None] | None = None,
     _seal: Callable[[], bool] | None = None,
+    _rag_sources_json: str | None = None,
 ) -> GraphRunOutcome:
     started = monotonic() if started_monotonic is None else started_monotonic
     global_deadline = started + global_timeout_ms / 1000
@@ -444,6 +445,18 @@ def run_m1_graph(
             updates["failure"] = _failure("PROFILE", "INFRA_ERROR", "Could not access the dataset registration")
         return updates
 
+    def success_metadata(answer: Answer, route: RouteName) -> RunMetadata:
+        if _interactive_drive is None:
+            return {}
+        return {
+            "route": route,
+            "verification_level": answer.published.verification_level if answer.published is not None else None,
+            "outcome_kind": answer.outcome.status if isinstance(answer, BoundaryAnswer) else answer.status,
+            "answer_json": answer.model_dump_json(),
+            "trace_path": trace.path,
+            "rag_sources_json": _rag_sources_json,
+        }
+
     def plan(state: _State) -> _State:
         nonlocal decision_recorded, python_route
         budget = remaining_ms()
@@ -531,10 +544,14 @@ def run_m1_graph(
                             raise PlanValidationError("SCHEMA_INVALID", "Clarification has too many fields")
                         return {**updates, "route": "decision", "answer": boundary_answer}
                     first = records[0] if records else None
+                    metadata = success_metadata(boundary_answer, "decision")
+                    if _seal is not None and _seal():
+                        return {**updates, "route": "decision", "failure": _failure("PLAN", "CANCELLED", "Run cancelled")}
                     store.record_completed_decision_run(
                         run_id, session_id=session_id,
                         dataset_id=first.dataset_id if first is not None else None,
                         dataset_version=first.version if first is not None else None,
+                        **metadata,
                     )
                     decision_recorded = True
                     return {
@@ -812,9 +829,10 @@ def run_m1_graph(
             removed = True
         except OSError:
             failure = _failure(node, "INFRA_ERROR", "Could not roll back the staged publication")
+        status = "CANCELLED" if failure.code == "CANCELLED" else "FAILED"
         try:
             store.update_run_outcome(
-                bundle.run_id, "FAILED", failure.code, failure.hint,
+                bundle.run_id, status, failure.code, failure.hint,
                 expected_status="RUNNING", expected_attempt=bundle.publication_attempt,
             )
             if removed:
@@ -923,9 +941,14 @@ def run_m1_graph(
         if failure := updates.get("failure"):
             return rollback_publication_state(state, "SYNTHESIZE", failure)
         try:
+            metadata = success_metadata(updates["answer"], state["route"])
+            if _seal is not None and _seal():
+                return rollback_publication_state(
+                    state, "SYNTHESIZE", _failure("SYNTHESIZE", "CANCELLED", "Run cancelled"),
+                )
             publication_commit_started = True
             store.publish_run_artifacts(
-                bundle.run_id, bundle.pending_artifacts, expected_attempt=bundle.publication_attempt,
+                bundle.run_id, bundle.pending_artifacts, expected_attempt=bundle.publication_attempt, **metadata,
             )
         except (sqlite3.Error, ValueError):
             return rollback_publication_state(
@@ -1074,7 +1097,7 @@ def run_m1_graph(
                 result.pop("answer", None)
             elif decision_recorded:
                 failure = _budget_failure("PLAN")
-                store.update_run_outcome(run_id, "FAILED", failure.code, failure.hint, expected_status="SUCCEEDED")
+                store.revoke_run_artifacts(run_id, failure.code, failure.hint)
                 decision_recorded = False
                 result["failure"] = failure
                 result.pop("answer", None)
@@ -1116,12 +1139,7 @@ def run_m1_graph(
                     if not dir_gone:
                         failure = _failure(active_node, "INFRA_ERROR", "Could not roll back the failed publication")
                 if existing["status"] == "SUCCEEDED":
-                    if store.list_artifacts(run_id):
-                        store.revoke_run_artifacts(run_id, failure.code, failure.hint)
-                    else:
-                        store.update_run_outcome(
-                            run_id, "FAILED", failure.code, failure.hint, expected_status="SUCCEEDED",
-                        )
+                    store.revoke_run_artifacts(run_id, failure.code, failure.hint)
                 elif existing["status"] == "RUNNING":
                     if dir_gone:
                         store.update_run_outcome(

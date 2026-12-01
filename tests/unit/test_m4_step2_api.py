@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 from agent_app.api.app import create_app
 from agent_app.sandbox.collector import collect_outputs
 from agent_app.sandbox.executor import RunResult
+from agent_app.schemas import Candidate, OutputSpec, ResultField
 from agent_app.storage.db import RunStore
 
 
@@ -327,6 +328,46 @@ def test_upload_rejects_oversize_stream_before_reading_remainder(api):
     assert _ok(client.get(path, headers=headers)) == {"datasets": []}
 
 
+@pytest.mark.parametrize("source", ["upload", "scenario"])
+def test_dataset_intake_rejects_concurrently_deleted_session(api, monkeypatch, source):
+    client, app, store, _ = api
+    session, headers = _session(client)
+    session_id = session["session_id"]
+    session_path = f"/api/sessions/{session_id}"
+    registering = Event()
+    proceed = Event()
+    snapshot_prepared = Event()
+    register_dataset = store.register_dataset
+
+    def delayed_registration(*args, prepare_snapshot, **kwargs):
+        def track_snapshot():
+            snapshot_prepared.set()
+            prepare_snapshot()
+
+        registering.set()
+        assert proceed.wait(timeout=5)
+        return register_dataset(*args, prepare_snapshot=track_snapshot, **kwargs)
+
+    monkeypatch.setattr(store, "register_dataset", delayed_registration)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        if source == "upload":
+            pending = pool.submit(_upload, client, headers)
+        else:
+            pending = pool.submit(client.post, f"{session_path}/scenarios/nav_financial_asof/load", headers=headers)
+        try:
+            assert registering.wait(timeout=5)
+            _ok(client.delete(session_path, headers=headers))
+        finally:
+            proceed.set()
+        response = pending.result(timeout=5)
+
+    _error(response, 404, "NOT_FOUND")
+    assert response.json()["message"] == "Session was not found"
+    assert not snapshot_prepared.is_set()
+    assert store.list_latest_datasets_for_session(session_id) == []
+    assert list(app.state.inputs_root.iterdir()) == []
+
+
 def test_scenario_catalog_and_multidataset_load(api):
     client, _, _, _ = api
     session, headers = _session(client)
@@ -487,6 +528,27 @@ def test_registered_artifact_downloads_are_hash_verified(api):
     Path(table["path"]).write_bytes(b"{}")
     for target in (f"{url}/artifacts/table.json", f"{url}/table", f"{url}/row-evidence?artifact_id=table&row_key=食品"):
         _error(client.get(target, headers=headers), 400, "SCHEMA_INVALID")
+
+
+def test_row_evidence_rejects_exact_copy_outside_publication(api, tmp_path):
+    client, _, store, _ = api
+    session, headers = _session(client)
+    run_id = _retail_run(client, headers)
+    assert _events(client, run_id, headers)[-1]["status"] == "SUCCEEDED"
+    table = store.get_artifact_for_session(run_id, "table.json", session["session_id"])
+    outside = tmp_path / "table.json"
+    outside.write_bytes(Path(table["path"]).read_bytes())
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            "UPDATE artifacts SET path = ? WHERE run_id = ? AND name = ?",
+            (str(outside), run_id, "table.json"),
+        )
+
+    url = f"/api/runs/{run_id}"
+    for target in (f"{url}/artifacts/table.json", f"{url}/row-evidence?artifact_id=table&row_key=食品"):
+        response = client.get(target, headers=headers)
+        _error(response, 400, "SCHEMA_INVALID")
+        assert response.json()["message"] == "Artifact is outside its publication directory"
 
 
 def test_replay_pins_inputs_and_persisted_results_survive_restart(setup):
@@ -666,6 +728,65 @@ def test_python_requires_explicit_approval_bound_to_each_run(api):
         assert ticket["intent"]["approval_id"]
         approvals.add(ticket["intent"]["approval_id"])
     assert len(approvals) == 2
+
+
+def test_python_row_followup_uses_declared_key_and_reports_audit_limit(api, monkeypatch):
+    client, app, _, executor = api
+    _, headers = _session(client)
+    scenario = _scenario(client, headers, "python_audited_demo")
+    runtime = app.state.runtime
+    python_intent = runtime.planner._python_intent
+    fields = [
+        ResultField(field=name, source_field=name, type=kind, unit=None, nullable=False)
+        for name, kind in (("category", "string"), ("row_key", "string"), ("amount", "integer"))
+    ]
+    rows = [
+        {"category": "first", "row_key": "second", "amount": 10},
+        {"category": "second", "row_key": "other", "amount": 20},
+    ]
+
+    def table_intent(plan_in, approvals):
+        intent = python_intent(plan_in, approvals)
+        intent.result = OutputSpec(
+            kind="table", source=intent.result.source, fields=fields, key_columns=["category"], order_by=[], chart=None,
+        )
+        return intent
+
+    table = {
+        "columns": {field.field: {"type": field.type} for field in fields},
+        "key_columns": ["category"], "units": {}, "total_rows": len(rows), "truncated": False, "rows": rows,
+    }
+    summary = {"output": {"kind": "table", "status": "ok", "total_rows": len(rows), "truncated": False}}
+    candidate = Candidate(python=(
+        "def run(in_dir, out_dir, context):\n"
+        f"    (out_dir / 'result.json').write_text({json.dumps(summary)!r}, encoding='utf-8')\n"
+        f"    (out_dir / 'table.json').write_text({json.dumps(table)!r}, encoding='utf-8')\n"
+    ))
+    monkeypatch.setattr(runtime.planner, "_python_intent", table_intent)
+    monkeypatch.setattr(runtime._graph_options["codegen"], "generate_code", lambda _: candidate)
+    run_id = _ok(_submit(
+        client, headers, scenario["question"], [d["dataset_id"] for d in scenario["datasets"]], authorize_python=True,
+    ), 202)["run_id"]
+    terminal = _events(client, run_id, headers)[-1]
+    assert terminal["status"] == "SUCCEEDED", terminal
+    page = _ok(client.get(f"/api/runs/{run_id}/table", headers=headers))
+    assert page["rows"] == rows
+    assert page["key_columns"] == ["category"]
+
+    ticket_count = len(executor.tickets)
+    followup = _ok(client.post("/api/runs/row-followup", headers=headers, json={
+        "run_id": run_id, "artifact_id": "table", "row_key": "second",
+    }), 202)
+    followup_id = followup["run_id"]
+    assert _events(client, followup_id, headers)[-1]["status"] == "SUCCEEDED"
+    evidence = _ok(client.get(f"/api/runs/{followup_id}", headers=headers))["row_evidence"]
+    assert evidence["values"] == rows[1]
+    assert {ref["entry_id"] for ref in evidence["evidence"]} == {"second"}
+    basis = next(block for block in evidence["answer"]["blocks"] if block["claim_id"] == "basis")
+    assert "结果通过沙箱隔离、结构、类型、单位和已声明不变量检查，公式与数值未经独立复算。" in basis["text"]
+    assert evidence["container_triggered"] is False
+    assert evidence["model_call_count"] == 0
+    assert len(executor.tickets) == ticket_count
 
 
 def test_delete_session_cleans_data_runs_and_checkpoints(api):

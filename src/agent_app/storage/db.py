@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
-from typing import TypedDict
+from typing import TypedDict, Unpack
 from uuid import uuid4
 
 from agent_app.schemas import Dataset
@@ -187,6 +187,15 @@ class ModelUsageSummary(TypedDict):
     heal_round_calls: dict[int, int]
     billed_calls: int
     usage_sources: list[str]
+
+
+class RunMetadata(TypedDict, total=False):
+    route: str | None
+    verification_level: str | None
+    outcome_kind: str | None
+    answer_json: str | None
+    trace_path: str | Path | None
+    rag_sources_json: str | None
 
 
 class RunStore:
@@ -553,10 +562,16 @@ class RunStore:
         sheet: str | None = None,
         media_type: str = "text/csv",
         prepare_snapshot: Callable[[], None] | None = None,
+        require_session: bool = False,
     ) -> int:
         with self._connect() as connection:
-            if prepare_snapshot is not None:
+            if require_session or prepare_snapshot is not None:
                 connection.execute("BEGIN IMMEDIATE")
+            if require_session and connection.execute(
+                "SELECT 1 FROM sessions WHERE session_id = ?", (session_id,),
+            ).fetchone() is None:
+                raise LookupError("Session was not found")
+            if prepare_snapshot is not None:
                 prepare_snapshot()
             row = connection.execute(
                 """
@@ -641,40 +656,50 @@ class RunStore:
                 (session_id, session_id),
             ).fetchall()
 
+    _DATASET_RUNS = """
+        WITH direct AS (
+            SELECT run_id FROM runs r WHERE session_id = ? AND (
+                dataset_id = ? OR EXISTS (
+                    SELECT 1 FROM run_dataset_refs ref WHERE ref.run_id = r.run_id AND ref.dataset_id = ?
+                )
+            )
+        ), affected AS (
+            SELECT run_id FROM direct UNION
+            SELECT run_id FROM runs WHERE session_id = ? AND route = 'row_followup'
+                AND parent_run_id IN (SELECT run_id FROM direct)
+        )
+    """
+
+    def _require_dataset_deletable(
+        self, connection: sqlite3.Connection, session_id: str, dataset_id: str, active_run_id: str | None,
+    ) -> None:
+        self._require_dataset(connection, session_id, dataset_id)
+        if connection.execute(
+            self._DATASET_RUNS + """
+            SELECT 1 FROM runs JOIN affected USING (run_id)
+            WHERE status = 'RUNNING' OR run_id = ? LIMIT 1
+            """,
+            (session_id, dataset_id, dataset_id, session_id, active_run_id),
+        ).fetchone() is not None:
+            raise DatasetInUseError("A running analysis references this dataset")
+
+    def require_dataset_deletable(self, session_id: str, dataset_id: str, *, active_run_id: str) -> None:
+        with self._connect() as connection:
+            self._require_dataset_deletable(connection, session_id, dataset_id, active_run_id)
+
     def delete_dataset_for_session(
         self, session_id: str, dataset_id: str, *, active_run_id: str | None = None,
     ) -> list[tuple[Path, str]]:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            self._require_dataset(connection, session_id, dataset_id)
-            affected = """
-                WITH direct AS (
-                    SELECT run_id FROM runs r WHERE session_id = ? AND (
-                        dataset_id = ? OR EXISTS (
-                            SELECT 1 FROM run_dataset_refs ref WHERE ref.run_id = r.run_id AND ref.dataset_id = ?
-                        )
-                    )
-                ), affected AS (
-                    SELECT run_id FROM direct UNION
-                    SELECT run_id FROM runs WHERE session_id = ? AND route = 'row_followup'
-                        AND parent_run_id IN (SELECT run_id FROM direct)
-                )
-            """
+            self._require_dataset_deletable(connection, session_id, dataset_id, active_run_id)
             params = (session_id, dataset_id, dataset_id, session_id)
-            if connection.execute(
-                affected + """
-                SELECT 1 FROM runs JOIN affected USING (run_id)
-                WHERE status = 'RUNNING' OR run_id = ? LIMIT 1
-                """,
-                (*params, active_run_id),
-            ).fetchone() is not None:
-                raise DatasetInUseError("A running analysis references this dataset")
             artifacts = connection.execute(
-                affected + "DELETE FROM artifacts WHERE run_id IN (SELECT run_id FROM affected) RETURNING path",
+                self._DATASET_RUNS + "DELETE FROM artifacts WHERE run_id IN (SELECT run_id FROM affected) RETURNING path",
                 params,
             ).fetchall()
             connection.execute(
-                affected + """
+                self._DATASET_RUNS + """
                 UPDATE runs SET answer_json = NULL, published_dir = NULL
                 WHERE run_id IN (SELECT run_id FROM affected)
                 """,
@@ -868,6 +893,7 @@ class RunStore:
 
     def record_completed_decision_run(
         self, run_id: str, *, session_id: str, dataset_id: str | None = None, dataset_version: int | None = None,
+        **metadata: Unpack[RunMetadata],
     ) -> None:
         now = _utc_now()
         with self._connect() as connection:
@@ -890,6 +916,8 @@ class RunStore:
             )
             if update.rowcount != 1:
                 raise sqlite3.IntegrityError("UNIQUE constraint failed: runs.run_id")
+            if metadata:
+                self._write_run_metadata(connection, run_id, **metadata)
 
     def attach_container(
         self, run_id: str, container_id: str, staging_dir: str | Path
@@ -1023,7 +1051,14 @@ class RunStore:
             ).fetchall()
 
     def update_run_metadata(
-        self,
+        self, run_id: str, **metadata: Unpack[RunMetadata],
+    ) -> None:
+        with self._connect() as connection:
+            self._write_run_metadata(connection, run_id, **metadata)
+
+    @staticmethod
+    def _write_run_metadata(
+        connection: sqlite3.Connection,
         run_id: str,
         *,
         route: str | None = None,
@@ -1033,20 +1068,19 @@ class RunStore:
         trace_path: str | Path | None = None,
         rag_sources_json: str | None = None,
     ) -> None:
-        with self._connect() as connection:
-            update = connection.execute(
-                """
-                UPDATE runs SET route = COALESCE(?, route), verification_level = COALESCE(?, verification_level),
-                    outcome_kind = COALESCE(?, outcome_kind), answer_json = COALESCE(?, answer_json),
-                    trace_path = COALESCE(?, trace_path), rag_sources_json = COALESCE(?, rag_sources_json),
-                    updated_at_utc = ?
-                WHERE run_id = ?
-                """,
-                (route, verification_level, outcome_kind, answer_json,
-                 str(trace_path) if trace_path is not None else None, rag_sources_json, _utc_now(), run_id),
-            )
-            if update.rowcount != 1:
-                raise LookupError(f"Unknown run {run_id}")
+        update = connection.execute(
+            """
+            UPDATE runs SET route = COALESCE(?, route), verification_level = COALESCE(?, verification_level),
+                outcome_kind = COALESCE(?, outcome_kind), answer_json = COALESCE(?, answer_json),
+                trace_path = COALESCE(?, trace_path), rag_sources_json = COALESCE(?, rag_sources_json),
+                updated_at_utc = ?
+            WHERE run_id = ?
+            """,
+            (route, verification_level, outcome_kind, answer_json,
+             str(trace_path) if trace_path is not None else None, rag_sources_json, _utc_now(), run_id),
+        )
+        if update.rowcount != 1:
+            raise LookupError(f"Unknown run {run_id}")
 
     def append_run_event(
         self,
@@ -1250,7 +1284,7 @@ class RunStore:
 
     def publish_run_artifacts(
         self, run_id: str, artifacts: Iterable[tuple[str, str, int, Path | str]],
-        *, expected_attempt: int | None = None,
+        *, expected_attempt: int | None = None, **metadata: Unpack[RunMetadata],
     ) -> None:
         now = _utc_now()
         with self._connect() as connection:
@@ -1271,6 +1305,8 @@ class RunStore:
                 """,
                 ((run_id, name, sha256, size, str(path), now) for name, sha256, size, path in artifacts),
             )
+            if metadata:
+                self._write_run_metadata(connection, run_id, **metadata)
 
     def revoke_run_artifacts(
         self, run_id: str, error_code: str, error_hint: str, *, expected_attempt: int | None = None,
@@ -1279,7 +1315,8 @@ class RunStore:
         with self._connect() as connection:
             update = connection.execute(
                 """
-                UPDATE runs SET status = 'FAILED', error_code = ?, error_hint = ?, updated_at_utc = ?
+                UPDATE runs SET status = 'FAILED', error_code = ?, error_hint = ?, updated_at_utc = ?,
+                    answer_json = NULL, verification_level = NULL, outcome_kind = NULL
                 WHERE run_id = ? AND status = 'SUCCEEDED' AND (? IS NULL OR attempt = ?)
                 """,
                 (error_code, error_hint, now, run_id, expected_attempt, expected_attempt),

@@ -116,6 +116,7 @@ def ingest_dataset(
     dataset_id: str | None = None,
     parser_profile_id: str | None = None,
     sheet: str | None = None,
+    require_session: bool = False,
 ) -> DatasetRecord:
     source_path = Path(source_path)
     extension = source_path.suffix.lower()
@@ -138,7 +139,7 @@ def ingest_dataset(
         raise IntakeError("INPUT_INVALID", "Unsupported parser profile ID for input format")
     return _ingest_snapshot(
         source_path, store, inputs_root, session_id=session_id, dataset_id=dataset_id,
-        parser_profile_id=parser_profile_id, sheet=sheet,
+        parser_profile_id=parser_profile_id, sheet=sheet, require_session=require_session,
     )
 
 
@@ -178,6 +179,7 @@ def _ingest_snapshot(
     dataset_id: str | None,
     parser_profile_id: str,
     sheet: str | None,
+    require_session: bool = False,
 ) -> DatasetRecord:
     is_xlsx = parser_profile_id in XLSX_PARSER_PROFILES
     extension = ".xlsx" if is_xlsx else ".csv"
@@ -244,7 +246,7 @@ def _ingest_snapshot(
             version = store.register_dataset(
                 session_id, dataset.id, checksum, stored_path, byte_size, source_path.name,
                 parser_profile_id=parser_profile_id, sheet=sheet, media_type=media_type,
-                prepare_snapshot=prepare_snapshot,
+                prepare_snapshot=prepare_snapshot, require_session=require_session,
             )
         except BaseException:
             if created_snapshot:

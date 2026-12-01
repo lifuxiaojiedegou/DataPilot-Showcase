@@ -91,10 +91,18 @@ def build_published_artifact_pointer(bundle: VerifiedBundle) -> PublishedArtifac
     )
 
 
-def _read_verified(artifact: sqlite3.Row) -> bytes:
+def _read_verified(run: sqlite3.Row, artifact: sqlite3.Row) -> bytes:
     expected_size = artifact["size_bytes"]
+    path = Path(artifact["path"])
+    name = artifact["name"]
+    published_dir = run["published_dir"]
     try:
-        with Path(artifact["path"]).open("rb") as stream:
+        resolved = path.resolve()
+        if not published_dir or path.name != name or resolved != Path(published_dir).absolute() / name:
+            raise VerificationError("INVARIANT_VIOLATION", "Artifact is outside its publication directory")
+        if not resolved.is_file():
+            raise VerificationError("INVARIANT_VIOLATION", "A registered publication file is unavailable")
+        with resolved.open("rb") as stream:
             data = stream.read(expected_size + 1)
     except OSError as exc:
         raise VerificationError("INVARIANT_VIOLATION", "A registered publication file is unavailable") from exc
@@ -129,29 +137,20 @@ def _evidence_entry_id(raw_key: RowKey) -> str:
 
 
 def _select_row(rows: list[dict], key_columns: list[str], key: RowKey) -> tuple[dict, str]:
-    if isinstance(key, str):
-        exact = [row for row in rows if row.get("row_key") == key]
-        if exact:
-            if len(exact) != 1:
-                raise LookupError("The published row key is ambiguous")
-            return exact[0], _evidence_entry_id(key)
-        key_tuple = (key,)
-    else:
-        key_tuple = key
-
-    matches: list[dict] = []
-    if key_columns and len(key_columns) == len(key_tuple):
-        encoded_key = _canonical_key(key_tuple)
+    if key_columns:
+        encoded_key = _canonical_key((key,) if isinstance(key, str) else key)
         matches = [
             row for row in rows
             if all(column in row for column in key_columns)
             and _canonical_key(tuple(row[column] for column in key_columns)) == encoded_key
         ]
+    else:
+        matches = [row for row in rows if isinstance(key, str) and row.get("row_key") == key]
     if len(matches) != 1:
         raise LookupError("The published row key is ambiguous" if matches else "The published row key was not found")
     row = matches[0]
-    explicit_key = row.get("row_key")
-    return row, _evidence_entry_id(explicit_key if isinstance(explicit_key, str) else key_tuple)
+    matched_key = tuple(row[column] for column in key_columns) if key_columns else row["row_key"]
+    return row, _evidence_entry_id(matched_key)
 
 
 def _bounded_fragments(fragments: Sequence[str], limit: int) -> str:
@@ -195,10 +194,15 @@ def _render_answer(
     replay_sha256: str,
 ) -> CompletedAnswer:
     run_id = evidence[0].run_id
+    basis_text = (
+        f"来源运行 {run_id}，验证级别 {published.verification_level}。"
+        f"已确认口径。{_render_basis(published.basis_card)}"
+    )
+    if published.verification_level == "sandbox_audited":
+        basis_text += "结果通过沙箱隔离、结构、类型、单位和已声明不变量检查，公式与数值未经独立复算。"
     basis_block = AnswerBlock(
         claim_id="basis",
-        text=f"来源运行 {run_id}，验证级别 {published.verification_level}。"
-             f"已确认口径。{_render_basis(published.basis_card)}",
+        text=basis_text,
         evidence=[
             EvidenceRef(
                 run_id=run_id, artifact_id=published.result_id,
@@ -242,14 +246,14 @@ def inspect_published_row_evidence(
     if result_record is None or replay_record is None:
         raise LookupError("The source run has no registered result and replay manifest")
 
-    result_bytes = _read_verified(result_record)
-    replay = _json_object(_read_verified(replay_record))
+    result_bytes = _read_verified(run, result_record)
+    replay = _json_object(_read_verified(run, replay_record))
     artifact_ids = replay.get("artifact_ids", {})
     table_name = artifact_ids.get(request.artifact_id, f"{request.artifact_id}.json")
     table_artifact = artifacts.get(table_name)
     if table_artifact is None:
         raise LookupError("The requested table file is not registered")
-    table_bytes = _read_verified(table_artifact)
+    table_bytes = _read_verified(run, table_artifact)
 
     try:
         manifest = ResultManifest.model_validate_json(result_bytes)

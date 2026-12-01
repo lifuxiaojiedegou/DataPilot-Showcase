@@ -188,6 +188,7 @@ class InteractiveRuntime:
         self._closed = False
         self._lifecycle = Lock()
         self._control = Lock()
+        self._command_lock = Lock()
         self._events = Condition()
         self._active: _Job | None = None
         self._unclean_lease: SlotLease | None = None
@@ -220,8 +221,21 @@ class InteractiveRuntime:
 
     def delete_dataset_for_session(self, session_id: str, dataset_id: str) -> list[tuple[Path, str]]:
         with self._control:
-            active_run_id = self._active.run_id if self._active is not None else None
-            return self.store.delete_dataset_for_session(session_id, dataset_id, active_run_id=active_run_id)
+            if self._active is not None:
+                self.store.require_dataset_deletable(session_id, dataset_id, active_run_id=self._active.run_id)
+            if self._worker_thread is None:
+                return self.store.delete_dataset_for_session(session_id, dataset_id)
+            # Serialize deletion with planning so an in-flight turn keeps its publication context.
+            future = self._dispatch(partial(self._delete_dataset_and_prune, session_id, dataset_id))
+        return future.result()
+
+    def _delete_dataset_and_prune(self, session_id: str, dataset_id: str) -> list[tuple[Path, str]]:
+        with self._control:
+            snapshots = self.store.delete_dataset_for_session(session_id, dataset_id)
+            session = self.store.get_session(session_id)
+        if session is not None:
+            self._prune_checkpoint_summary(session_id, session["thread_id"])
+        return snapshots
 
     def delete_session(self, session_id: str) -> list[tuple[Path, str]]:
         lease = self.execution_slot.try_acquire(f"delete_session_{uuid4().hex}", "delete_session")
@@ -232,7 +246,8 @@ class InteractiveRuntime:
                     raise SessionInUseError("A running analysis belongs to this session")
                 active_run_id = self._active.run_id if self._active is not None else None
                 thread_id, snapshots = self.store.delete_session(session_id, active_run_id=active_run_id)
-            self._dispatch(lambda: self._saver.delete_thread(thread_id) if self._saver is not None else None).result()
+                future = self._dispatch(lambda: self._saver.delete_thread(thread_id) if self._saver is not None else None)
+            future.result()
             return snapshots
         finally:
             lease.release()
@@ -277,13 +292,14 @@ class InteractiveRuntime:
             with self._control:
                 if self._closed:
                     return
-                self._closed = True
                 self._ready = False
                 if self._active is not None and not self._active.sealed:
                     self._active.cancel.set()
                 worker = self._worker_thread
-                if worker is not None:
-                    self._commands.put(None)
+                with self._command_lock:
+                    self._closed = True
+                    if worker is not None:
+                        self._commands.put(None)
             if worker is not None:
                 worker.join()
 
@@ -320,7 +336,10 @@ class InteractiveRuntime:
 
     def _dispatch(self, function: Callable) -> Future:
         future = Future()
-        self._commands.put((function, future))
+        with self._command_lock:
+            if self._closed:
+                raise RuntimeError("Interactive runtime is closed")
+            self._commands.put((function, future))
         return future
 
     @staticmethod
@@ -361,10 +380,64 @@ class InteractiveRuntime:
             raise RuntimeNotReadyError("Interactive runtime is unavailable")
 
     def _load_summary(self, session_id: str, thread_id: str) -> SessionSummary:
-        snapshot = self._snapshot(thread_id)
+        return self._filter_summary(self._summary_from_snapshot(session_id, thread_id, self._snapshot(thread_id)))
+
+    @staticmethod
+    def _summary_from_snapshot(session_id: str, thread_id: str, snapshot) -> SessionSummary:
         return SessionSummary.model_validate(snapshot.values.get("summary") or {
             "session_id": session_id, "thread_id": thread_id,
         })
+
+    def _available_dataset_refs(self, session_id: str, refs: Sequence[DatasetPointer]) -> list[DatasetPointer]:
+        if not refs:
+            return []
+        latest = {row["dataset_id"]: row for row in self.store.list_latest_datasets_for_session(session_id)}
+        available = []
+        for ref in refs:
+            row = latest.get(ref.dataset_id)
+            if row is not None and row["version"] != ref.version:
+                row = self.store.get_dataset(session_id, ref.dataset_id, ref.version)
+            if row is not None and (row["sha256"], row["sheet"], row["parser_profile_id"]) == (
+                ref.sha256, ref.sheet, ref.parser_profile_id,
+            ):
+                available.append(ref)
+        return available
+
+    def _filter_summary(self, summary: SessionSummary) -> SessionSummary:
+        refs = self._available_dataset_refs(summary.session_id, summary.active_datasets)
+        pointers = []
+        for pointer in summary.published_artifacts:
+            run = self.store.get_run(pointer.run_id)
+            if (run is None or run["session_id"] != summary.session_id or run["status"] != "SUCCEEDED"
+                    or not run["published_dir"]):
+                continue
+            artifacts = {row["name"]: row["sha256"] for row in self.store.list_artifacts(pointer.run_id)}
+            required = {"manifest.json", "replay.json"}
+            if pointer.chart_ids:
+                required.update({"plot-data.json", "chart.png"})
+            elif pointer.table_ids:
+                required.add("table.json")
+            if required <= artifacts.keys() and artifacts["manifest.json"] == pointer.result_sha256:
+                pointers.append(pointer)
+        updates = {"active_datasets": refs, "published_artifacts": pointers}
+        if refs != summary.active_datasets or (
+            summary.last_basis_run_id is not None
+            and all(pointer.run_id != summary.last_basis_run_id for pointer in pointers)
+        ):
+            updates.update(last_basis_card=None, last_basis_run_id=None, confirmed_clarifications={})
+        return summary.model_copy(update=updates)
+
+    def _prune_checkpoint_summary(self, session_id: str, thread_id: str) -> None:
+        snapshot = self._snapshot(thread_id)
+        # The pending interrupt registry references this exact checkpoint ID.
+        if snapshot.next or not snapshot.values.get("summary"):
+            return
+        summary = self._summary_from_snapshot(session_id, thread_id, snapshot)
+        filtered = self._filter_summary(summary)
+        if filtered != summary:
+            self._graph.update_state(
+                self._config(thread_id), {"summary": filtered.model_dump(mode="json")}, as_node="SAVE_SUMMARY",
+            )
 
     def get_session_summary(self, session_id: str, thread_id: str) -> SessionSummary:
         with self._control:
@@ -393,8 +466,11 @@ class InteractiveRuntime:
         return _Job(run_id, session_id, thread_id, self.execution_slot.try_acquire(run_id, kind))
 
     def _launch(self, job: _Job, perform: Callable[[], RunResult]) -> RunHandle:
-        self._active = job
-        return RunHandle(job.run_id, self._dispatch(lambda: self._execute(job, perform)))
+        # Active-job changes hold both locks so event subscribers can read under the condition alone.
+        with self._events:
+            future = self._dispatch(lambda: self._execute(job, perform))
+            self._active = job
+        return RunHandle(job.run_id, future)
 
     def submit_run(
         self, session_id: str, thread_id: str | None = None, *, question: str,
@@ -419,33 +495,42 @@ class InteractiveRuntime:
             if parent_run_id is not None:
                 self.store.get_run_for_session(parent_run_id, session_id)
             job = self._admit(session_id, thread_id, "run")
-            try:
-                registered_refs = refs
-                if registered_refs is None:
-                    summary = self._dispatch(lambda: self._load_summary(session_id, thread_id)).result()
-                    registered_refs = summary.active_datasets
+        try:
+            registered_refs = refs
+            if registered_refs is None:
+                summary = self._dispatch(lambda: self._load_summary(session_id, thread_id)).result()
+                registered_refs = summary.active_datasets
+            if authorize_python:
+                authorized_python_approvals = frozenset({f"approval_{job.run_id}"})
+            effective_excerpts = tuple(dict(excerpt) for excerpt in rag_excerpts)
+            if rag_enabled and not effective_excerpts:
+                if self.rag_retriever is None:
+                    raise RuntimeError("Offline dictionary RAG is not loaded")
+                hits = self.rag_retriever.retrieve(question, top_k=3)
+                effective_excerpts = tuple(hit.to_excerpt() for hit in hits)
+            options = _RunOptions(
+                authorized_python_approvals=frozenset(authorized_python_approvals),
+                authorized_period_end_overrides=frozenset(authorized_period_end_overrides),
+                rag_excerpts=effective_excerpts,
+                replay_plan=replay_plan.model_copy(deep=True) if replay_plan is not None else None,
+            )
+            with self._control:
+                self._require_ready()
+                self._guard_pending(session_id, thread_id)
+                if refs is None:
+                    registered_refs = self._available_dataset_refs(session_id, registered_refs)
                 self.store.create_run(
                     job.run_id, session_id=session_id, thread_id=thread_id, question=question,
                     parent_run_id=parent_run_id, dataset_ids=(ref.dataset_id for ref in registered_refs),
                 )
-                if authorize_python:
-                    authorized_python_approvals = frozenset({f"approval_{job.run_id}"})
-                effective_excerpts = tuple(dict(excerpt) for excerpt in rag_excerpts)
-                if rag_enabled and not effective_excerpts:
-                    if self.rag_retriever is None:
-                        raise RuntimeError("Offline dictionary RAG is not loaded")
-                    hits = self.rag_retriever.retrieve(question, top_k=3)
-                    effective_excerpts = tuple(hit.to_excerpt() for hit in hits)
-                options = _RunOptions(
-                    authorized_python_approvals=frozenset(authorized_python_approvals),
-                    authorized_period_end_overrides=frozenset(authorized_period_end_overrides),
-                    rag_excerpts=effective_excerpts,
-                    replay_plan=replay_plan.model_copy(deep=True) if replay_plan is not None else None,
-                )
-                return self._launch(job, lambda: self._run_graph(job, question, refs, options=options))
-            except BaseException:
-                job.lease.release()
-                raise
+                try:
+                    return self._launch(job, lambda: self._run_graph(job, question, refs, options=options))
+                except BaseException:
+                    self.store.finish_run(job.run_id, "FAILED", "INFRA_ERROR", "Interactive run did not launch")
+                    raise
+        except BaseException:
+            job.lease.release()
+            raise
 
     def resume_clarification(
         self, thread_id: str, *, session_id: str, interrupt_id: str, response: ClarificationResponse,
@@ -539,8 +624,7 @@ class InteractiveRuntime:
                 events = self.store.list_run_events(run_id, session_id=session_id, after_seq=after_seq)
                 if not events:
                     run = self.store.get_run_for_session(run_id, session_id)
-                    with self._control:
-                        active = self._active is not None and self._active.run_id == run_id
+                    active = self._active is not None and self._active.run_id == run_id
                     if not active and run["status"] != "RUNNING":
                         return
                     self._events.wait(timeout=None if stop is None else 0.25)
@@ -559,6 +643,17 @@ class InteractiveRuntime:
         except Exception as exc:
             cancelled = self._seal(job)
             run = self.store.get_run_for_session(job.run_id, job.session_id)
+            if run["status"] == "SUCCEEDED":
+                kind = run["outcome_kind"]
+                payload = {"outcome_kind": kind, "route": run["route"]}
+                if run["published_dir"] and run["answer_json"]:
+                    payload.update(
+                        result_id=json.loads(run["answer_json"])["published"]["result_id"],
+                        verification_level=run["verification_level"],
+                    )
+                status = "PAUSED" if kind == "clarification" else "SUCCEEDED"
+                self._emit(job.run_id, "terminal", None, status, payload)
+                raise
             status = "CANCELLED" if cancelled else "FAILED"
             if cancelled:
                 code = "CANCELLED"
@@ -580,14 +675,14 @@ class InteractiveRuntime:
             raise
         finally:
             with self._control:
-                self._active = None
-                if job.cleanup_confirmed:
-                    job.lease.release()
-                else:
-                    self._ready = False
-                    self._unclean_lease = job.lease
-            with self._events:
-                self._events.notify_all()
+                with self._events:
+                    self._active = None
+                    if job.cleanup_confirmed:
+                        job.lease.release()
+                    else:
+                        self._ready = False
+                        self._unclean_lease = job.lease
+                    self._events.notify_all()
 
     def _followup(self, job: _Job, request: RowFollowupRequest) -> RowEvidenceResult:
         now = datetime.now(UTC).isoformat()
@@ -702,6 +797,8 @@ class InteractiveRuntime:
         paused = None
         route = None
         resume_finalized = False
+        rag_sources = [str(item["document_id"]) for item in options.rag_excerpts]
+        rag_sources_json = json.dumps(rag_sources, ensure_ascii=False) if rag_sources else None
 
         def drive(handlers: dict, initial: _State) -> _State:
             nonlocal paused, route, resume_finalized
@@ -742,9 +839,7 @@ class InteractiveRuntime:
             snapshot = self._snapshot(job.thread_id)
             if pending is not None and not self._matches(snapshot, pending):
                 raise InterruptConflictError("Clarification checkpoint no longer matches")
-            summary = SessionSummary.model_validate(snapshot.values.get("summary") or {
-                "session_id": job.session_id, "thread_id": job.thread_id,
-            })
+            summary = self._filter_summary(self._summary_from_snapshot(job.session_id, job.thread_id, snapshot))
             records = self._records(job.session_id, summary.active_datasets if refs is None else refs, latest=refs is None)
             pointers = [self._pointer(record) for record in records]
             updates = {"active_datasets": [item.model_dump() for item in pointers]}
@@ -780,7 +875,7 @@ class InteractiveRuntime:
                 session_id=job.session_id, question=question, dataset_records=records, published_root=self.published_root,
                 logs_root=self.logs_root, inputs_root=self.inputs_root, run_id=job.run_id,
                 _interactive_drive=drive, _planner_context=context, _stage_event=self._stage_event,
-                _seal=lambda: self._seal(job), **graph_options,
+                _seal=lambda: self._seal(job), _rag_sources_json=rag_sources_json, **graph_options,
             )
         finally:
             if pending is not None and not resume_finalized:
@@ -828,13 +923,12 @@ class InteractiveRuntime:
                 self._graph.update_state(
                     config, {"summary": summary.model_dump(mode="json")}, as_node="SAVE_SUMMARY",
                 )
-        rag_sources = [str(item["document_id"]) for item in options.rag_excerpts] if options.rag_excerpts else []
-        self.store.update_run_metadata(
-            job.run_id, route=route, verification_level=verification_level, outcome_kind=kind,
-            answer_json=outcome.answer.model_dump_json() if outcome.answer is not None else None,
-            trace_path=outcome.trace_path,
-            rag_sources_json=json.dumps(rag_sources, ensure_ascii=False) if rag_sources else None,
-        )
+        if status != "SUCCEEDED":
+            self.store.update_run_metadata(
+                job.run_id, route=route, verification_level=verification_level, outcome_kind=kind,
+                answer_json=outcome.answer.model_dump_json() if outcome.answer is not None else None,
+                trace_path=outcome.trace_path, rag_sources_json=rag_sources_json,
+            )
         if status == "PAUSED":
             self.store.finish_run(job.run_id, "SUCCEEDED")
             self._emit(job.run_id, "clarification", "CLARIFY", "PAUSED", prompt.model_dump(mode="json"))

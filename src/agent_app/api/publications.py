@@ -1,7 +1,6 @@
 """Read verified publications and build client-facing result views."""
 
 import json
-from pathlib import Path
 from sqlite3 import Row
 
 from agent_app.interactive.evidence import _json_object, _read_verified
@@ -33,13 +32,9 @@ def run_summary(run: Row) -> dict:
 
 
 def artifact_bytes(run: Row, artifact: Row) -> bytes:
-    path = Path(artifact["path"])
     if artifact["name"] not in ARTIFACT_MEDIA_TYPES or not run["published_dir"]:
         raise LookupError("Artifact is not a published result")
-    published = Path(run["published_dir"]).absolute()
-    if path.name != artifact["name"] or path.resolve() != published / artifact["name"]:
-        raise VerificationError("INVARIANT_VIOLATION", "Artifact is outside its publication directory")
-    return _read_verified(artifact)
+    return _read_verified(run, artifact)
 
 
 class Publication:
@@ -106,10 +101,11 @@ class Publication:
         }
 
 
-def _with_row_key(row: dict, columns: list[str]) -> dict:
-    if "row_key" in row or not columns:
+def _with_row_key(row: dict, key_columns: list[str]) -> dict:
+    # Declared key columns identify the row even when row_key is a business field.
+    if "row_key" in row or not key_columns:
         return row
-    values = [row[column] for column in columns]
+    values = [row[column] for column in key_columns]
     key = values[0] if len(values) == 1 and isinstance(values[0], str) and values[0] else values
     return {**row, "row_key": key}
 
