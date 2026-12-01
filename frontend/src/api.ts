@@ -84,6 +84,13 @@ export function createSession(title?: string): Promise<SessionInfo> {
   });
 }
 
+export function deleteSession(sessionId: string): Promise<{ deleted: boolean; session_id: string }> {
+  return requestJson<{ deleted: boolean; session_id: string }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}`,
+    { method: 'DELETE', sessionId },
+  );
+}
+
 export function getSessionState(sessionId: string): Promise<SessionStateResponse> {
   return requestJson<SessionStateResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/state`, {
     sessionId,

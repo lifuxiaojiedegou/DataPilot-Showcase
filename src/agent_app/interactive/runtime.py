@@ -28,7 +28,7 @@ from agent_app.planner.base import PlannerProvider
 from agent_app.sandbox.executor import SandboxExecutor
 from agent_app.schemas import PlanOut, PythonIntent
 from agent_app.schemas.common import Dataset, Text
-from agent_app.storage.db import InterruptConflictError, RunStore
+from agent_app.storage.db import InterruptConflictError, RunStore, SessionInUseError
 from agent_app.storage.intake import DatasetRecord
 from agent_app.verify.verifier import VerificationError
 
@@ -183,6 +183,7 @@ class InteractiveRuntime:
         self._commands: SimpleQueue = SimpleQueue()
         self._worker_thread: Thread | None = None
         self.worker_thread_id: int | None = None
+        self._saver: SqliteSaver | None = None
         self._ready = False
         self._closed = False
         self._lifecycle = Lock()
@@ -221,6 +222,20 @@ class InteractiveRuntime:
         with self._control:
             active_run_id = self._active.run_id if self._active is not None else None
             return self.store.delete_dataset_for_session(session_id, dataset_id, active_run_id=active_run_id)
+
+    def delete_session(self, session_id: str) -> list[tuple[Path, str]]:
+        lease = self.execution_slot.try_acquire(f"delete_session_{uuid4().hex}", "delete_session")
+        try:
+            with self._control:
+                self._require_ready()
+                if self._active is not None and self._active.session_id == session_id:
+                    raise SessionInUseError("A running analysis belongs to this session")
+                active_run_id = self._active.run_id if self._active is not None else None
+                thread_id, snapshots = self.store.delete_session(session_id, active_run_id=active_run_id)
+            self._dispatch(lambda: self._saver.delete_thread(thread_id) if self._saver is not None else None).result()
+            return snapshots
+        finally:
+            lease.release()
 
     def startup(self) -> None:
         with self._lifecycle:
@@ -280,6 +295,7 @@ class InteractiveRuntime:
             with closing(sqlite3.connect(self.checkpoint_db_path, check_same_thread=False)) as connection:
                 saver = SqliteSaver(connection)
                 saver.setup()
+                self._saver = saver
                 builder = _build_core_graph(
                     _CheckpointState, {name: self._stage(name) for name in get_args(StateName)},
                     core_state=self._core_state, clarify=self._clarify,

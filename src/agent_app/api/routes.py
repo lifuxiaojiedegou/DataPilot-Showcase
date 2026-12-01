@@ -190,6 +190,13 @@ def list_sessions(runtime: Runtime):
     return {"sessions": [dict(row) for row in runtime.store.list_sessions()]}
 
 
+@router.delete("/sessions/{session_id}")
+def delete_session(session_id: str, session: OwnedSession, runtime: Runtime):
+    for path, sha256 in runtime.delete_session(session_id):
+        runtime.store.cleanup_unreferenced_snapshot(path, sha256=sha256)
+    return {"deleted": True, "session_id": session_id}
+
+
 @router.get("/sessions/{session_id}/state")
 def session_state(session_id: str, session: OwnedSession, runtime: Runtime):
     store = runtime.store

@@ -6,6 +6,7 @@ from decimal import Decimal
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 from typing import TypedDict
 from uuid import uuid4
@@ -159,6 +160,10 @@ class DatasetInUseError(RuntimeError):
     """An unfinished run still references the dataset."""
 
 
+class SessionInUseError(RuntimeError):
+    """An unfinished run still belongs to the session."""
+
+
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -279,8 +284,81 @@ class RunStore:
     def list_sessions(self) -> list[sqlite3.Row]:
         with self._connect() as connection:
             return connection.execute(
-                "SELECT * FROM sessions ORDER BY updated_at_utc DESC, session_id",
+                "SELECT * FROM sessions ORDER BY created_at_utc ASC, rowid ASC",
             ).fetchall()
+
+    def delete_session(
+        self, session_id: str, *, active_run_id: str | None = None,
+    ) -> tuple[str, list[tuple[Path, str]]]:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            session = connection.execute(
+                "SELECT session_id, thread_id FROM sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if session is None:
+                raise LookupError("Session was not found")
+            if connection.execute(
+                """
+                SELECT 1 FROM runs
+                WHERE session_id = ? AND (status = 'RUNNING' OR run_id = ?)
+                LIMIT 1
+                """,
+                (session_id, active_run_id),
+            ).fetchone() is not None:
+                raise SessionInUseError("A running analysis belongs to this session")
+            if connection.execute(
+                "SELECT 1 FROM pending_interrupts WHERE session_id = ? AND status = 'RESUMING' LIMIT 1",
+                (session_id,),
+            ).fetchone() is not None:
+                raise SessionInUseError("A clarification resume is in progress for this session")
+            run_rows = connection.execute(
+                "SELECT run_id, published_dir, trace_path FROM runs WHERE session_id = ?",
+                (session_id,),
+            ).fetchall()
+            connection.execute(
+                """
+                DELETE FROM pending_interrupts
+                WHERE session_id = ? OR source_run_id IN (SELECT run_id FROM runs WHERE session_id = ?)
+                """,
+                (session_id, session_id),
+            )
+            connection.execute(
+                "DELETE FROM run_events WHERE run_id IN (SELECT run_id FROM runs WHERE session_id = ?)",
+                (session_id,),
+            )
+            connection.execute(
+                "DELETE FROM run_dataset_refs WHERE run_id IN (SELECT run_id FROM runs WHERE session_id = ?)",
+                (session_id,),
+            )
+            artifacts = connection.execute(
+                "DELETE FROM artifacts WHERE run_id IN (SELECT run_id FROM runs WHERE session_id = ?) RETURNING path",
+                (session_id,),
+            ).fetchall()
+            connection.execute("DELETE FROM runs WHERE session_id = ?", (session_id,))
+            dataset_rows = connection.execute(
+                "DELETE FROM datasets WHERE session_id = ? RETURNING stored_path, sha256",
+                (session_id,),
+            ).fetchall()
+            connection.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+            thread_id = str(session["thread_id"])
+        for artifact in artifacts:
+            Path(artifact["path"]).unlink(missing_ok=True)
+        for run_row in run_rows:
+            if run_row["trace_path"]:
+                Path(run_row["trace_path"]).unlink(missing_ok=True)
+            if run_row["published_dir"]:
+                pub_dir = Path(run_row["published_dir"])
+                if pub_dir.name == run_row["run_id"]:
+                    shutil.rmtree(pub_dir, ignore_errors=True)
+        snapshots = list(
+            dict.fromkeys(
+                (Path(row["stored_path"]), row["sha256"])
+                for row in dataset_rows
+                if row["stored_path"]
+            )
+        )
+        return thread_id, snapshots
 
     def save_pending_interrupt(
         self,

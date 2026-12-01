@@ -4,6 +4,7 @@ import asyncio
 import csv
 import json
 import runpy
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
 from hashlib import sha256
@@ -236,9 +237,9 @@ def test_health_sessions_and_cors(api):
     assert automatic["thread_id"]
     assert set(session) == {"session_id", "thread_id", "title", "created_at_utc", "updated_at_utc"}
     assert session["title"] == "Q4 订单分析"
-    assert {s["session_id"] for s in _ok(client.get("/api/sessions"))["sessions"]} == {
+    assert [s["session_id"] for s in _ok(client.get("/api/sessions"))["sessions"]] == [
         session["session_id"], automatic["session_id"],
-    }
+    ]
     state = _ok(client.get(f'/api/sessions/{session["session_id"]}/state', headers=headers))
     assert state["session"] == session
     assert state["summary"]["thread_id"] == session["thread_id"]
@@ -609,6 +610,7 @@ def test_cross_session_access_is_denied(api):
     thread_url = f'/api/threads/{owner["thread_id"]}'
     targets = [
         ("GET", f"{session_url}/state", {}),
+        ("DELETE", session_url, {}),
         ("GET", f"{session_url}/datasets", {}),
         ("POST", f"{session_url}/datasets/retail_orders/profile", {}),
         ("DELETE", f"{session_url}/datasets/retail_orders", {}),
@@ -664,3 +666,47 @@ def test_python_requires_explicit_approval_bound_to_each_run(api):
         assert ticket["intent"]["approval_id"]
         approvals.add(ticket["intent"]["approval_id"])
     assert len(approvals) == 2
+
+
+def test_delete_session_cleans_data_runs_and_checkpoints(api):
+    client, app, store, _ = api
+    owner, headers = _session(client, "sess_delete_me", title="待删除会话")
+    keeper, keeper_headers = _session(client, "sess_keep_me", title="保留会话")
+    run_id = _retail_run(client, headers)
+    assert _events(client, run_id, headers)[-1]["status"] == "SUCCEEDED"
+    _ok(_upload(client, keeper_headers), 201)
+
+    owner_dataset = store.get_dataset_for_session(owner["session_id"], "retail_orders")
+    keeper_dataset = store.get_dataset_for_session(keeper["session_id"], "retail_orders")
+    assert owner_dataset["stored_path"] == keeper_dataset["stored_path"]
+    shared_snapshot = Path(owner_dataset["stored_path"])
+    assert shared_snapshot.exists()
+
+    # Upload an exclusive dataset only in owner session so its snapshot is also removed.
+    exclusive = _ok(
+        _upload(client, headers, b"region,amount\nEast,10\n", dataset_id="only_owner", filename="only_owner.csv"),
+        201,
+    )
+    exclusive_row = store.get_dataset_for_session(owner["session_id"], exclusive["dataset_id"])
+    exclusive_snapshot = Path(exclusive_row["stored_path"])
+    assert exclusive_snapshot.exists()
+
+    published_dir = Path(store.get_run_for_session(run_id, owner["session_id"])["published_dir"])
+    assert published_dir.exists()
+
+    deleted = _ok(client.delete(f'/api/sessions/{owner["session_id"]}', headers=headers))
+    assert deleted == {"deleted": True, "session_id": owner["session_id"]}
+
+    remaining_ids = [s["session_id"] for s in _ok(client.get("/api/sessions"))["sessions"]]
+    assert owner["session_id"] not in remaining_ids
+    assert keeper["session_id"] in remaining_ids
+    _error(client.get(f'/api/sessions/{owner["session_id"]}/state', headers=headers), 404, "NOT_FOUND")
+    assert not published_dir.exists()
+    assert not exclusive_snapshot.exists()
+    assert shared_snapshot.exists()
+    with sqlite3.connect(app.state.runtime.checkpoint_db_path) as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM checkpoints WHERE thread_id = ?",
+            (owner["thread_id"],),
+        ).fetchone()[0]
+    assert count == 0

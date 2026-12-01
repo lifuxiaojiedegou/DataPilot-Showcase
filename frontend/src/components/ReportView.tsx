@@ -456,77 +456,87 @@ export default function ReportView({
             </div>
 
             <div className="ar-table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    {(Array.isArray(tableData.columns)
-                      ? tableData.columns
-                      : Object.keys(tableData.columns as Record<string, unknown>)
-                    ).map((col) => {
-                      const sample = tableData.rows.find((r) => r[col] !== null && r[col] !== undefined)?.[col];
-                      const numeric = isNumericValue(sample);
-                      const unit = tableData.units?.[col];
-                      return (
-                        <th key={col} scope="col" className={numeric ? 'ar-numeric' : undefined}>
-                          {col}
-                          {unit ? ` (${unit})` : ''}
-                        </th>
-                      );
-                    })}
-                    <th scope="col">查证与追问</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {tableData.rows.map((row, rowIdx) => {
-                    const rowKey = extractRowKey(row, tableData.key_columns);
-                    const rowLabel = Array.isArray(rowKey) ? rowKey.join(' / ') : String(rowKey);
-                    const cols = Array.isArray(tableData.columns)
-                      ? tableData.columns
-                      : Object.keys(tableData.columns as Record<string, unknown>);
-                    return (
-                      <tr key={`${rowLabel}-${rowIdx}`}>
+              {(() => {
+                const cols = Array.isArray(tableData.columns)
+                  ? tableData.columns
+                  : Object.keys(tableData.columns as Record<string, unknown>);
+                const numericCols = new Set(
+                  cols.filter((col) => {
+                    const nonNull = tableData.rows
+                      .map((r) => r[col])
+                      .filter((v) => v !== null && v !== undefined);
+                    return nonNull.length > 0 && nonNull.every(isNumericValue);
+                  }),
+                );
+                return (
+                  <table className="ar-result-table">
+                    <thead>
+                      <tr>
                         {cols.map((col) => {
-                          const val = row[col];
+                          const numeric = numericCols.has(col);
+                          const unit = tableData.units?.[col];
                           return (
-                            <td key={col} className={isNumericValue(val) ? 'ar-numeric' : undefined}>
-                              {formatCellValue(val)}
-                            </td>
+                            <th key={col} scope="col" className={numeric ? 'ar-numeric' : undefined}>
+                              {col}
+                              {unit ? ` (${unit})` : ''}
+                            </th>
                           );
                         })}
-                        <td>
-                          <div className="ar-row" style={{ gap: 4 }}>
-                            <button
-                              ref={(node) => {
-                                rowButtonRefs.current[rowIdx] = node;
-                              }}
-                              type="button"
-                              className="ar-link"
-                              onClick={() => handleInspectRow(row, rowIdx)}
-                            >
-                              查看证据
-                            </button>
-                            <button
-                              type="button"
-                              className="ar-link"
-                              disabled={busy}
-                              onClick={() =>
-                                onRowFollowup({
-                                  runId: run.run_id,
-                                  artifactId: tableData.artifact_id,
-                                  rowKey,
-                                  label: rowLabel,
-                                })
-                              }
-                            >
-                              追问此行
-                            </button>
-                          </div>
-                        </td>
+                        <th scope="col" className="ar-table-actions">
+                          查证与追问
+                        </th>
                       </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                    </thead>
+                    <tbody>
+                      {tableData.rows.map((row, rowIdx) => {
+                        const rowKey = extractRowKey(row, tableData.key_columns);
+                        const rowLabel = Array.isArray(rowKey) ? rowKey.join(' / ') : String(rowKey);
+                        return (
+                          <tr key={`${rowLabel}-${rowIdx}`}>
+                            {cols.map((col) => {
+                              const val = row[col];
+                              return (
+                                <td key={col} className={numericCols.has(col) ? 'ar-numeric' : undefined}>
+                                  {formatCellValue(val)}
+                                </td>
+                              );
+                            })}
+                            <td className="ar-table-actions">
+                              <div className="ar-table-action-group">
+                                <button
+                                  ref={(node) => {
+                                    rowButtonRefs.current[rowIdx] = node;
+                                  }}
+                                  type="button"
+                                  className="ar-link"
+                                  onClick={() => handleInspectRow(row, rowIdx)}
+                                >
+                                  查看证据
+                                </button>
+                                <button
+                                  type="button"
+                                  className="ar-link"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    onRowFollowup({
+                                      runId: run.run_id,
+                                      artifactId: tableData.artifact_id,
+                                      rowKey,
+                                      label: rowLabel,
+                                    })
+                                  }
+                                >
+                                  追问此行
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                );
+              })()}
             </div>
           </>
         ) : null}

@@ -15,6 +15,7 @@ import {
   cancelRun,
   createSession,
   deleteDataset,
+  deleteSession,
   fetchHealth,
   getRunDetail,
   getSessionState,
@@ -71,6 +72,18 @@ function computeStageState(
   return 'active';
 }
 
+function nextSessionTitle(list: SessionInfo[]): string {
+  let maxNum = 0;
+  for (const s of list) {
+    const match = /^会话\s+(\d+)$/.exec((s.title ?? '').trim());
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  }
+  return `会话 ${Math.max(maxNum, list.length) + 1}`;
+}
+
 function statusBadge(status: string, outcomeKind: string | null): { label: string; kind: string } {
   if (outcomeKind === 'clarification') return { label: '等待澄清', kind: 'warn' };
   if (status === 'SUCCEEDED') return { label: '已完成', kind: 'good' };
@@ -107,6 +120,7 @@ export default function App() {
   const [streamError, setStreamError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [canceling, setCanceling] = useState<boolean>(false);
+  const [deletingSession, setDeletingSession] = useState<boolean>(false);
   const [viewingRun, setViewingRun] = useState<RunDetailResponse | null>(null);
 
   const [selectedClarifyOption, setSelectedClarifyOption] = useState<string>('');
@@ -208,8 +222,8 @@ export default function App() {
 
   const handleSwitchSession = async (nextId: string) => {
     if (nextId === '__new__') {
-      const created = await createSession(`会话 ${sessions.length + 1}`);
-      setSessions((prev) => [created, ...prev]);
+      const created = await createSession(nextSessionTitle(sessions));
+      setSessions((prev) => [...prev, created]);
       setSessionId(created.session_id);
       setViewingRun(null);
       setViewingProfile(null);
@@ -226,6 +240,44 @@ export default function App() {
     setActiveRunId(null);
     unsubscribeRef.current?.();
     await refreshSession(nextId);
+  };
+
+  const handleDeleteSession = async () => {
+    if (!sessionId || isBusy || deletingSession) return;
+    const currentIndex = sessions.findIndex((s) => s.session_id === sessionId);
+    const currentTitle = sessions[currentIndex]?.title || sessionId;
+    if (!window.confirm(`确定删除「${currentTitle}」及其全部数据集与运行记录吗？此操作不可撤销。`)) {
+      return;
+    }
+    setDeletingSession(true);
+    setFormError(null);
+    setDataError(null);
+    try {
+      await deleteSession(sessionId);
+      unsubscribeRef.current?.();
+      setViewingRun(null);
+      setViewingProfile(null);
+      setLiveEvents([]);
+      setActiveRunId(null);
+      const remaining = sessions.filter((s) => s.session_id !== sessionId);
+      if (remaining.length === 0) {
+        const created = await createSession('会话 1');
+        setSessions([created]);
+        setSessionId(created.session_id);
+        await refreshSession(created.session_id);
+      } else {
+        const nextIndex = Math.min(Math.max(currentIndex, 0), remaining.length - 1);
+        const nextId = remaining[nextIndex].session_id;
+        setSessions(remaining);
+        setSessionId(nextId);
+        await refreshSession(nextId);
+      }
+      setLiveNotice(`已删除「${currentTitle}」。`);
+    } catch (err: unknown) {
+      setFormError(err instanceof Error ? err.message : '删除会话失败');
+    } finally {
+      setDeletingSession(false);
+    }
   };
 
   const handleLoadScenario = async (scenario: ScenarioView) => {
@@ -524,27 +576,39 @@ export default function App() {
                   <label htmlFor="ar-session" className="ar-session-prefix">
                     当前会话：
                   </label>
-                  <select
-                    id="ar-session"
-                    className="ar-select"
-                    value={sessionId}
-                    onChange={(e) => void handleSwitchSession(e.target.value)}
-                  >
-                    {sessions.map((s) => (
-                      <option key={s.session_id} value={s.session_id}>
-                        {s.title || s.session_id}
-                      </option>
-                    ))}
-                    <option value="__new__">+ 新建独立会话</option>
-                  </select>
+                  <div className="ar-session-select-wrap">
+                    <select
+                      id="ar-session"
+                      className="ar-select"
+                      value={sessionId}
+                      onChange={(e) => void handleSwitchSession(e.target.value)}
+                    >
+                      {sessions.map((s) => (
+                        <option key={s.session_id} value={s.session_id}>
+                          {s.title || s.session_id}
+                        </option>
+                      ))}
+                      <option value="__new__">+ 新建会话</option>
+                    </select>
+                  </div>
                 </div>
                 <button
                   type="button"
                   className="ar-button"
+                  disabled={deletingSession}
                   onClick={() => void handleSwitchSession('__new__')}
                 >
                   <Plus size={14} aria-hidden="true" />
                   新建会话
+                </button>
+                <button
+                  type="button"
+                  className="ar-button ar-danger"
+                  disabled={isBusy || deletingSession || !sessionId}
+                  onClick={() => void handleDeleteSession()}
+                >
+                  <Trash2 size={14} aria-hidden="true" />
+                  {deletingSession ? '删除中…' : '删除会话'}
                 </button>
               </div>
             </div>
@@ -599,7 +663,10 @@ export default function App() {
                                 aria-label={`选中数据集 ${ds.original_name}`}
                                 onChange={() => handleToggleDataset(ds.dataset_id)}
                               />
-                              <span className="ar-identifier">
+                              <span
+                                className="ar-identifier"
+                                title={`${ds.original_name} (v${ds.version})`}
+                              >
                                 {ds.original_name} (v{ds.version})
                               </span>
                               <button

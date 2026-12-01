@@ -19,7 +19,7 @@ from agent_app.interactive.runtime import ExecutionSlotBusyError, InteractiveRun
 from agent_app.rag.dictionary import DEFAULT_ASSETS_DIR, DEFAULT_INDEX_DIR, DictionaryRetriever, RagStartupError
 from agent_app.sandbox.executor import SandboxExecutor, SandboxInfraError, SandboxRunnerError
 from agent_app.sandbox.smoke import docker_client, resolve_trusted_image
-from agent_app.storage.db import DatasetInUseError, InterruptConflictError, RunStore
+from agent_app.storage.db import DatasetInUseError, InterruptConflictError, RunStore, SessionInUseError
 from agent_app.storage.intake import IntakeError
 from agent_app.verify.verifier import VerificationError
 
@@ -41,7 +41,7 @@ async def _request_error(request: Request, exc: Exception) -> JSONResponse:
         return _response(403, "POLICY_DENIED", str(exc))
     if isinstance(exc, LookupError) or (isinstance(exc, HTTPException) and exc.status_code == 404):
         return _response(404, "NOT_FOUND", str(exc))
-    if isinstance(exc, (ExecutionSlotBusyError, DatasetInUseError)):
+    if isinstance(exc, (ExecutionSlotBusyError, DatasetInUseError, SessionInUseError)):
         return _response(409, "EXECUTION_SLOT_BUSY", "Another run is currently executing")
     if isinstance(exc, PendingClarificationError):
         return _response(409, "PENDING_CLARIFICATION", str(exc))
