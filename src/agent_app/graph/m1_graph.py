@@ -1,5 +1,6 @@
 """Run the offline analysis pipeline through explicit LangGraph nodes."""
 
+import json
 import re
 import shutil
 import sqlite3
@@ -75,6 +76,7 @@ class GraphRunOutcome:
     cost_usd: float | None = 0.0
     model_call_count: int = 0
     usage_source: str | None = "offline_fixture"
+    rag_sources: tuple[str, ...] = ()
 
 
 class _State(TypedDict, total=False):
@@ -252,7 +254,6 @@ def run_m1_graph(
     _planner_context: dict | None = None,
     _stage_event: Callable[[str, str, str, dict], None] | None = None,
     _seal: Callable[[], bool] | None = None,
-    _rag_sources_json: str | None = None,
 ) -> GraphRunOutcome:
     started = monotonic() if started_monotonic is None else started_monotonic
     global_deadline = started + global_timeout_ms / 1000
@@ -272,6 +273,7 @@ def run_m1_graph(
     decision_recorded = False
     python_route = False
     python_outcome: PythonRunOutcome | None = None
+    delivered_rag_sources: tuple[str, ...] = ()
     stage_model_calls: list[dict] = []
     stage_model_ms: float | None = None
     total_model_ms: float | None = None
@@ -454,7 +456,7 @@ def run_m1_graph(
             "outcome_kind": answer.outcome.status if isinstance(answer, BoundaryAnswer) else answer.status,
             "answer_json": answer.model_dump_json(),
             "trace_path": trace.path,
-            "rag_sources_json": _rag_sources_json,
+            "rag_sources_json": json.dumps(delivered_rag_sources, ensure_ascii=False) if delivered_rag_sources else None,
         }
 
     def plan(state: _State) -> _State:
@@ -471,10 +473,19 @@ def run_m1_graph(
         retry_feedback = state.get("retry_feedback")
 
         def prepare_send() -> Callable[[], PlanDecision]:
-            return partial(
-                planner.propose_plan, plan_in.model_copy(deep=True), retry_feedback=retry_feedback, retry_index=count,
-                **(_planner_context or {}),
-            )
+            plan_copy = plan_in.model_copy(deep=True)
+            planner_context = {key: value.model_copy(deep=True) for key, value in (_planner_context or {}).items()}
+            excerpts = getattr(planner_context.get("turn_context"), "rag_excerpts", ())
+            plan_sources = tuple(dict.fromkeys(item.document_id for item in excerpts))
+
+            def send() -> PlanDecision:
+                nonlocal delivered_rag_sources
+                delivered_rag_sources = plan_sources
+                return planner.propose_plan(
+                    plan_copy, retry_feedback=retry_feedback, retry_index=count, **planner_context,
+                )
+
+            return send
 
         def record_retry() -> None:
             write_event(
@@ -890,13 +901,13 @@ def run_m1_graph(
                     attempt_logs=state["attempts"], check_budget=check_budget,
                     executor=executor, image_id=image_id, deadline_monotonic=global_deadline,
                     profiles=state["profiles"],
-                    on_audit_container=capture_container, commit_publication=False,
+                    on_audit_container=capture_container, commit_publication=False, rag_sources=delivered_rag_sources,
                 )
             else:
                 bundle = verify_and_publish(
                     outcome, validated=state["validated_plan"], dataset_records=records,
                     published_root=published_root, store=store, check_budget=check_budget,
-                    commit_publication=False,
+                    commit_publication=False, rag_sources=delivered_rag_sources,
                 )
             publication_bundle = bundle
         except VerificationError as exc:
@@ -1013,17 +1024,17 @@ def run_m1_graph(
             artifacts = [] if bundle is None else [
                 {key: row[key] for key in ("name", "size_bytes", "sha256")} for row in store.list_artifacts(run_id)
             ]
+        rag_sources = (
+            list(delivered_rag_sources)
+            if delivered_rag_sources and (event == "terminal" or (node == "PLAN" and event == "exit"))
+            else None
+        )
         if _stage_event is not None and event != "terminal":
             _stage_event(node, event, status, {
                 "plan_retry_count": state["plan_retry_count"], "heal_count": state["heal_count"],
                 "route": route, "reason_code": reason_code,
+                **({"rag_sources": rag_sources} if rag_sources else {}),
             })
-        rag_sources = None
-        if _planner_context and (event == "terminal" or (node == "PLAN" and event == "exit")):
-            turn_ctx = _planner_context.get("turn_context")
-            excerpts = getattr(turn_ctx, "rag_excerpts", None)
-            if excerpts:
-                rag_sources = [str(item.document_id) for item in excerpts]
         trace.write(
             state=node, event=event, status=status, plan_retry_count=state["plan_retry_count"],
             reason_code=reason_code,
@@ -1153,6 +1164,11 @@ def run_m1_graph(
                     )
                 if publication is not None and dir_gone:
                     store.clear_publication_dir(run_id)
+        if _interactive_drive is not None and delivered_rag_sources:
+            with suppress(BaseException):
+                store.update_run_metadata(
+                    run_id, trace_path=trace.path, rag_sources_json=json.dumps(delivered_rag_sources, ensure_ascii=False),
+                )
         with suppress(BaseException):
             write_event(
                 {**active_state, "bundle": None, "failure": failure}, active_node, "terminal", "failed",
@@ -1167,5 +1183,5 @@ def run_m1_graph(
         failure=result.get("failure"), attempts=result["attempts"],
         input_tokens=usage["observed_input_tokens"], output_tokens=usage["observed_output_tokens"],
         cost_usd=finite_cost(usage["cost_usd"]), model_call_count=usage["call_count"],
-        usage_source=usage_source(usage["usage_sources"]),
+        usage_source=usage_source(usage["usage_sources"]), rag_sources=delivered_rag_sources,
     )

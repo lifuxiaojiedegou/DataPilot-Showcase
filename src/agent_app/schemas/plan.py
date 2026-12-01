@@ -297,6 +297,7 @@ class BasisCard(OmittableFieldsContract):
     warning_codes: Ids
     step_id: IdStr = None
     per_item_filters: Annotated[list[PerItemFilter], Field(max_length=12)] = None
+    rag_sources: Annotated[list[ShortStr], Field(max_length=12)] = None
 
 
 class PlanIn(Contract):

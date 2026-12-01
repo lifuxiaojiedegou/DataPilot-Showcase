@@ -103,6 +103,7 @@ CREATE TABLE IF NOT EXISTS pending_interrupts (
     question TEXT NOT NULL,
     dataset_refs_json TEXT NOT NULL,
     prompt_json TEXT NOT NULL,
+    rag_enabled INTEGER NOT NULL DEFAULT 0 CHECK (rag_enabled IN (0, 1)),
     created_at_utc TEXT NOT NULL,
     updated_at_utc TEXT NOT NULL
 );
@@ -222,6 +223,12 @@ class RunStore:
             for name in _RUN_METADATA_COLUMNS:
                 if name not in run_columns:
                     connection.execute(f"ALTER TABLE runs ADD COLUMN {name} TEXT")
+            interrupt_columns = {row["name"] for row in connection.execute("PRAGMA table_info(pending_interrupts)")}
+            if "rag_enabled" not in interrupt_columns:
+                connection.execute(
+                    "ALTER TABLE pending_interrupts ADD COLUMN rag_enabled INTEGER NOT NULL DEFAULT 0 "
+                    "CHECK (rag_enabled IN (0, 1))"
+                )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_runs_session_id ON runs (session_id, created_at_utc, run_id)"
             )
@@ -380,6 +387,7 @@ class RunStore:
         question: str,
         dataset_refs: list[dict[str, object]],
         prompt: dict[str, object],
+        rag_enabled: bool = False,
     ) -> None:
         now = _utc_now()
         dataset_refs_json = json.dumps(dataset_refs, ensure_ascii=False, allow_nan=False)
@@ -401,18 +409,19 @@ class RunStore:
                 """
                 INSERT INTO pending_interrupts (
                     thread_id, session_id, interrupt_id, checkpoint_id, source_run_id,
-                    status, question, dataset_refs_json, prompt_json, created_at_utc, updated_at_utc
-                ) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)
+                    status, question, dataset_refs_json, prompt_json, rag_enabled, created_at_utc, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (thread_id) DO UPDATE SET
                     interrupt_id = excluded.interrupt_id, checkpoint_id = excluded.checkpoint_id,
                     source_run_id = excluded.source_run_id, status = excluded.status, resume_run_id = NULL,
                     question = excluded.question, dataset_refs_json = excluded.dataset_refs_json,
-                    prompt_json = excluded.prompt_json, created_at_utc = excluded.created_at_utc,
+                    prompt_json = excluded.prompt_json, rag_enabled = excluded.rag_enabled,
+                    created_at_utc = excluded.created_at_utc,
                     updated_at_utc = excluded.updated_at_utc
                 """,
                 (
                     thread_id, session_id, interrupt_id, checkpoint_id, source_run_id,
-                    question, dataset_refs_json, prompt_json, now, now,
+                    question, dataset_refs_json, prompt_json, int(rag_enabled), now, now,
                 ),
             )
 

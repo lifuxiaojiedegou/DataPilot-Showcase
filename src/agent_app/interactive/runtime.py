@@ -25,6 +25,7 @@ from agent_app.budget import offline_model_metadata
 from agent_app.graph.m1_graph import GraphRunOutcome, _State, _build_core_graph, _failure, _needs_clarification, run_m1_graph
 from agent_app.graph.trace import StateName, TraceWriter
 from agent_app.planner.base import PlannerProvider
+from agent_app.rag.dictionary import RagQueryError
 from agent_app.sandbox.executor import SandboxExecutor
 from agent_app.schemas import PlanOut, PythonIntent
 from agent_app.schemas.common import Dataset, Text
@@ -94,6 +95,11 @@ _SESSION_IDENTIFIER = TypeAdapter(BoundedText)
 _PENDING = {"PENDING", "RESUMING"}
 
 
+def _rag_event_fields(run: sqlite3.Row) -> dict:
+    sources = json.loads(run["rag_sources_json"]) if run["rag_sources_json"] else []
+    return {"rag_sources": sources} if sources else {}
+
+
 @dataclass(frozen=True)
 class RunHandle:
     run_id: str
@@ -126,6 +132,7 @@ class _RunOptions:
     authorized_python_approvals: frozenset[str] = frozenset()
     authorized_period_end_overrides: frozenset[str] = frozenset()
     rag_excerpts: tuple[dict[str, str], ...] = ()
+    rag_enabled: bool = False
     replay_plan: PlanOut | PythonIntent | None = None
 
 
@@ -386,7 +393,7 @@ class InteractiveRuntime:
                     payload["reason_code"] = run["error_code"]
                 if run["verification_level"] is not None:
                     payload["verification_level"] = run["verification_level"]
-                self._emit(run["run_id"], "terminal", state, status, payload)
+                self._emit(run["run_id"], "terminal", state, status, {**payload, **_rag_event_fields(run)})
 
     def _require_ready(self) -> None:
         if not self._ready:
@@ -485,6 +492,11 @@ class InteractiveRuntime:
             self._active = job
         return RunHandle(job.run_id, future)
 
+    def _retrieve_rag_excerpts(self, question: str) -> tuple[dict[str, str], ...]:
+        if self.rag_retriever is None:
+            raise RagQueryError("Offline dictionary RAG is not loaded")
+        return tuple(hit.to_excerpt() for hit in self.rag_retriever.retrieve(question, top_k=3))
+
     def submit_run(
         self, session_id: str, thread_id: str | None = None, *, question: str,
         dataset_records: Sequence[DatasetRecord | DatasetPointer] | None = None,
@@ -515,16 +527,16 @@ class InteractiveRuntime:
                 registered_refs = summary.active_datasets
             if authorize_python:
                 authorized_python_approvals = frozenset({f"approval_{job.run_id}"})
-            effective_excerpts = tuple(dict(excerpt) for excerpt in rag_excerpts)
-            if rag_enabled and not effective_excerpts:
-                if self.rag_retriever is None:
-                    raise RuntimeError("Offline dictionary RAG is not loaded")
-                hits = self.rag_retriever.retrieve(question, top_k=3)
-                effective_excerpts = tuple(hit.to_excerpt() for hit in hits)
+            effective_excerpts = ()
+            if replay_plan is None and self._context_arg == "turn_context":
+                effective_excerpts = tuple(dict(excerpt) for excerpt in rag_excerpts)
+                if rag_enabled and not effective_excerpts:
+                    effective_excerpts = self._retrieve_rag_excerpts(question)
             options = _RunOptions(
                 authorized_python_approvals=frozenset(authorized_python_approvals),
                 authorized_period_end_overrides=frozenset(authorized_period_end_overrides),
                 rag_excerpts=effective_excerpts,
+                rag_enabled=rag_enabled,
                 replay_plan=replay_plan.model_copy(deep=True) if replay_plan is not None else None,
             )
             with self._control:
@@ -547,6 +559,7 @@ class InteractiveRuntime:
 
     def resume_clarification(
         self, thread_id: str, *, session_id: str, interrupt_id: str, response: ClarificationResponse,
+        rag_enabled: bool | None = None,
     ) -> RunHandle:
         response = ClarificationResponse.model_validate(response)
         with self._control:
@@ -561,10 +574,23 @@ class InteractiveRuntime:
             refs = tuple(DatasetPointer.model_validate(d) for d in json.loads(pending["dataset_refs_json"]))
             job = self._admit(session_id, thread_id, "resume")
             try:
+                use_rag = bool(pending["rag_enabled"]) if rag_enabled is None else rag_enabled
+                excerpts = (
+                    self._retrieve_rag_excerpts(pending["question"])
+                    if use_rag and self._context_arg == "turn_context" else ()
+                )
+                options = _RunOptions(rag_enabled=use_rag, rag_excerpts=excerpts)
                 self.store.claim_interrupt_resume(
                     thread_id, session_id=session_id, interrupt_id=interrupt_id, resume_run_id=job.run_id,
                 )
-                return self._launch(job, lambda: self._run_graph(job, pending["question"], refs, pending, values))
+                try:
+                    return self._launch(
+                        job, lambda: self._run_graph(job, pending["question"], refs, pending, values, options=options),
+                    )
+                except BaseException:
+                    self.store.restore_pending_interrupt(thread_id, interrupt_id)
+                    self.store.finish_run(job.run_id, "FAILED", "INFRA_ERROR", "Interactive resume did not launch")
+                    raise
             except BaseException:
                 job.lease.release()
                 raise
@@ -658,7 +684,7 @@ class InteractiveRuntime:
             run = self.store.get_run_for_session(job.run_id, job.session_id)
             if run["status"] == "SUCCEEDED":
                 kind = run["outcome_kind"]
-                payload = {"outcome_kind": kind, "route": run["route"]}
+                payload = {"outcome_kind": kind, "route": run["route"], **_rag_event_fields(run)}
                 if run["published_dir"] and run["answer_json"]:
                     payload.update(
                         result_id=json.loads(run["answer_json"])["published"]["result_id"],
@@ -684,7 +710,7 @@ class InteractiveRuntime:
                 self.store.update_run_outcome(
                     job.run_id, status, code, "Interactive run did not complete", expected_status=run["status"],
                 )
-            self._emit(job.run_id, "terminal", None, status, {"reason_code": code})
+            self._emit(job.run_id, "terminal", None, status, {"reason_code": code, **_rag_event_fields(run)})
             raise
         finally:
             with self._control:
@@ -810,8 +836,6 @@ class InteractiveRuntime:
         paused = None
         route = None
         resume_finalized = False
-        rag_sources = [str(item["document_id"]) for item in options.rag_excerpts]
-        rag_sources_json = json.dumps(rag_sources, ensure_ascii=False) if rag_sources else None
 
         def drive(handlers: dict, initial: _State) -> _State:
             nonlocal paused, route, resume_finalized
@@ -888,7 +912,7 @@ class InteractiveRuntime:
                 session_id=job.session_id, question=question, dataset_records=records, published_root=self.published_root,
                 logs_root=self.logs_root, inputs_root=self.inputs_root, run_id=job.run_id,
                 _interactive_drive=drive, _planner_context=context, _stage_event=self._stage_event,
-                _seal=lambda: self._seal(job), _rag_sources_json=rag_sources_json, **graph_options,
+                _seal=lambda: self._seal(job), **graph_options,
             )
         finally:
             if pending is not None and not resume_finalized:
@@ -897,6 +921,8 @@ class InteractiveRuntime:
                 else:
                     self.store.resolve_interrupt(job.thread_id, pending["interrupt_id"])
 
+        rag_sources = list(outcome.rag_sources)
+        rag_sources_json = json.dumps(rag_sources, ensure_ascii=False) if rag_sources else None
         status = "SUCCEEDED"
         payload = {
             "container_triggered": outcome.container_triggered, "model_call_count": outcome.model_call_count,
@@ -922,6 +948,7 @@ class InteractiveRuntime:
                 thread_id=job.thread_id, session_id=job.session_id, interrupt_id=paused.id,
                 checkpoint_id=checkpoint_id, source_run_id=job.run_id, question=question,
                 dataset_refs=[p.model_dump(mode="json") for p in pointers], prompt=prompt.model_dump(mode="json"),
+                rag_enabled=options.rag_enabled,
             )
         else:
             kind = outcome.answer.outcome.status if hasattr(outcome.answer, "outcome") else outcome.answer.status

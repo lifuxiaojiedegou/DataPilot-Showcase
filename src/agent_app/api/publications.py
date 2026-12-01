@@ -163,8 +163,6 @@ def run_detail(store: RunStore, run: Row, pending_interrupt: dict | None) -> dic
             dict(evidence["basis_card"]) if evidence is not None else None
         )
     )
-    if basis_card is not None and rag_sources:
-        basis_card = {**basis_card, "rag_sources": rag_sources}
     return {
         **run_summary(run), "answer": evidence["answer"] if evidence is not None else answer,
         "row_evidence": evidence, "pending_interrupt": pending_interrupt,

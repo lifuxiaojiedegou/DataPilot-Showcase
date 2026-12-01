@@ -4,6 +4,13 @@
   "corpus_version": "dict_corpus_v1",
   "document_count": 14,
   "embedding_dim": 128,
+  "index_files": {
+    "533c899e-503c-4b32-b3be-c2c7951d0d94/data_level0.bin": "a1a0ad54f8fe4c30dcf82bd7e3d9078d5013ef82883fdd6e2c7a3b85c905dad0",
+    "533c899e-503c-4b32-b3be-c2c7951d0d94/header.bin": "ab297a292bb3847e161f957ffe5c46f9cd8548295eb759a3c3bb26afc0e01dfa",
+    "533c899e-503c-4b32-b3be-c2c7951d0d94/length.bin": "c4fea7569a8498158cc55a37fe020f3fb13ac4e6b85c7a5d84bc94fea599dce1",
+    "533c899e-503c-4b32-b3be-c2c7951d0d94/link_lists.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "chroma.sqlite3": "22c825aa6411dbe7fc75a89a4c1446922c49d148e14decc337d49d8460b69a3d"
+  },
   "index_fingerprint": "5ecd78e9a112ef8114ef26cd6de156e9d7ca38bb430d5cb6456a7e6f957b543e",
   "index_version": "chroma_idx_v1",
   "manifest_version": "rag_manifest_v1",

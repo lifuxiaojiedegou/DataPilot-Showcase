@@ -16,7 +16,7 @@ from starlette.responses import JSONResponse
 
 from agent_app import config
 from agent_app.interactive.runtime import ExecutionSlotBusyError, InteractiveRuntime, PendingClarificationError
-from agent_app.rag.dictionary import DEFAULT_ASSETS_DIR, DEFAULT_INDEX_DIR, DictionaryRetriever, RagStartupError
+from agent_app.rag.dictionary import DEFAULT_ASSETS_DIR, DEFAULT_INDEX_DIR, DictionaryRetriever, RagQueryError, RagStartupError
 from agent_app.sandbox.executor import SandboxExecutor, SandboxInfraError, SandboxRunnerError
 from agent_app.sandbox.smoke import docker_client, resolve_trusted_image
 from agent_app.storage.db import DatasetInUseError, InterruptConflictError, RunStore, SessionInUseError
@@ -37,6 +37,8 @@ def _response(status: int, code: str, message: str) -> JSONResponse:
 async def _request_error(request: Request, exc: Exception) -> JSONResponse:
     if isinstance(exc, APIError):
         return _response(exc.status, exc.code, str(exc))
+    if isinstance(exc, RagQueryError):
+        return _response(503, "INFRA_ERROR", str(exc))
     if isinstance(exc, PermissionError):
         return _response(403, "POLICY_DENIED", str(exc))
     if isinstance(exc, LookupError) or (isinstance(exc, HTTPException) and exc.status_code == 404):
@@ -114,7 +116,9 @@ def create_app(
                             DictionaryRetriever.load,
                             rag_assets_dir or DEFAULT_ASSETS_DIR,
                             rag_index_dir or DEFAULT_INDEX_DIR,
+                            runtime_index_dir=root / "rag_runtime_index",
                         )
+                        stack.push_async_callback(run_in_threadpool, retriever.close)
                     active = InteractiveRuntime(
                         executor=sandbox, store=store, image_id=digest, planner=InteractiveDemoPlanner(),
                         codegen=InteractiveDemoCodegen(), checkpoint_db_path=root / "checkpoints.sqlite",
@@ -160,7 +164,7 @@ def create_app(
         APIError, PermissionError, LookupError, ExecutionSlotBusyError, DatasetInUseError,
         PendingClarificationError, InterruptConflictError, IntakeError, SandboxRunnerError,
         SandboxInfraError, VerificationError, RequestValidationError, ValidationError, HTTPException,
-        ValueError, OSError, sqlite3.Error,
+        RagQueryError, ValueError, OSError, sqlite3.Error,
     ):
         app.add_exception_handler(error, _request_error)
     app.include_router(router, prefix="/api")

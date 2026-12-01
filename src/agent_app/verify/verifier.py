@@ -36,8 +36,8 @@ from agent_app.sandbox.collector import CollectedOutput, OutputRejected, _parse_
 from agent_app.sandbox.dsl_runner import DslRunOutcome
 from agent_app.sandbox.executor import SandboxInfraError
 from agent_app.schemas import (
-    Alignment, ArtifactRecord, BoundaryPair, Dataset, Kind, MetricFact, OutputSpec, ProfileOut, Published, ResultField,
-    ResultManifest, Step,
+    Alignment, ArtifactRecord, BasisCard, BoundaryPair, Dataset, Kind, MetricFact, OutputSpec, ProfileOut, Published,
+    ResultField, ResultManifest, Step,
 )
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import DatasetRecord, IntakeError, load_authorized_dataset_bytes
@@ -97,6 +97,15 @@ def _canonical_json(value: object) -> bytes:
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _verified_basis_card(basis: BasisCard, rag_sources: Sequence[str] | None) -> BasisCard:
+    if not rag_sources and basis.rag_sources is None:
+        return basis
+    data = basis.model_dump(exclude={"rag_sources"})
+    if rag_sources:
+        data["rag_sources"] = list(dict.fromkeys(rag_sources))
+    return BasisCard.model_validate(data)
 
 
 def _read_json(collected: CollectedOutput, name: str) -> dict:
@@ -497,6 +506,7 @@ def _frozen_datasets(
 
 def _audit_manifest(
     outcome: DslRunOutcome, validated: ValidatedPlan, frozen: tuple[tuple[Dataset, int], ...],
+    *, rag_sources: Sequence[str] | None,
 ) -> tuple[ResultManifest, dict, list[dict]]:
     spec, outputs = validated.plan.result, outcome.outputs
     expected = _ARTIFACT_FILES[spec.kind] | {"result.json"}
@@ -522,7 +532,7 @@ def _audit_manifest(
         "plan_sha256": validated.plan_sha256,
         "engine_digest": digest[1],
         "verification_level": "verified_dsl",
-        "basis_card": validated.basis_card,
+        "basis_card": _verified_basis_card(validated.basis_card, rag_sources),
         "schema_version": "rfc_0_2",
     })
     if not isinstance(summary, dict):
@@ -985,6 +995,7 @@ def verify_and_publish(
     store: RunStore,
     check_budget: Callable[[], None] | None = None,
     commit_publication: bool = True,
+    rag_sources: Sequence[str] | None = None,
 ) -> VerifiedBundle:
     run_id = run_outcome.run_id
     with _publication(
@@ -995,7 +1006,7 @@ def verify_and_publish(
         outputs = run_outcome.outputs
         spec = validated.plan.result
         frozen = _frozen_datasets(run_outcome, validated, dataset_records)
-        manifest, summary, step_audit = _audit_manifest(run_outcome, validated, frozen)
+        manifest, summary, step_audit = _audit_manifest(run_outcome, validated, frozen, rag_sources=rag_sources)
         scalar = table = chart = None
         effective_kind: Literal["scalar", "table", "chart", "decision"] = (
             "decision" if manifest.boundary is not None else spec.kind
@@ -1695,6 +1706,7 @@ def verify_and_publish_python(
     profiles: Mapping[str, ProfileOut] | None = None,
     render_chart: Callable[[dict], bytes] | None = None,
     commit_publication: bool = True,
+    rag_sources: Sequence[str] | None = None,
 ) -> VerifiedBundle:
     run_id = run_outcome.run_id
     try:
@@ -1815,7 +1827,7 @@ def verify_and_publish_python(
             plan_sha256=validated.plan_sha256, engine_digest=engine_digest,
             metrics=facts, tables=tables, charts=charts,
             warnings=validated.basis_card.warning_codes, verification_level="sandbox_audited",
-            basis_card=validated.basis_card, boundary=None,
+            basis_card=_verified_basis_card(validated.basis_card, rag_sources), boundary=None,
         )
         files = {name: item.data for name, item in outputs.items() if name != "result.json"}
         files["manifest.json"] = _canonical_json(manifest.model_dump(mode="json"))

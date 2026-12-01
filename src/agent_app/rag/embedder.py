@@ -80,7 +80,6 @@ class LocalLexicalEmbedder:
 
         norm_sq = sum(v * v for v in vec)
         if norm_sq <= 0.0:
-            vec[0] = 1.0
             return vec
         inv = 1.0 / math.sqrt(norm_sq)
         return [round(v * inv, 8) for v in vec]

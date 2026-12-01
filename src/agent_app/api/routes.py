@@ -72,6 +72,7 @@ def _parse_row_key_json(value: str) -> str | list[Any]:
 
 class Resume(ClarificationResponse):
     interrupt_id: BoundedText
+    rag_enabled: bool | None = None
 
 
 class CancelClarification(Contract):
@@ -401,7 +402,10 @@ def resume(thread_id: str, body: Resume, request: Request, runtime: Runtime):
     session_id = _caller(request)
     _owned_thread(runtime.store, thread_id, session_id)
     response = ClarificationResponse(selected_option=body.selected_option, clarifications=body.clarifications)
-    handle = runtime.resume_clarification(thread_id, session_id=session_id, interrupt_id=body.interrupt_id, response=response)
+    handle = runtime.resume_clarification(
+        thread_id, session_id=session_id, interrupt_id=body.interrupt_id, response=response,
+        rag_enabled=body.rag_enabled,
+    )
     return _run_response(handle.run_id, session_id, thread_id, interrupt_id=body.interrupt_id)
 
 
