@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from sqlite3 import Row
 from threading import Event
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import uuid4
 
 from anyio import create_task_group, to_thread
@@ -50,8 +50,24 @@ class NewRun(Contract):
     rag_enabled: bool = False
 
 
-class NewRowFollowup(RowFollowupRequest):
+class NewRowFollowup(Contract):
+    run_id: IdStr
+    artifact_id: IdStr
+    row_key: str | list[Any] | None = None
+    row_key_json: str | None = None
+    column_id: IdStr | None = None
+    question: Text | None = None
     thread_id: BoundedText | None = None
+
+
+def _parse_row_key_json(value: str) -> str | list[Any]:
+    try:
+        key = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise ValueError("Invalid row_key_json") from exc
+    if not isinstance(key, (str, list)):
+        raise ValueError("Invalid row_key_json")
+    return key
 
 
 class Resume(ClarificationResponse):
@@ -312,11 +328,16 @@ def submit_run(body: NewRun, request: Request, runtime: Runtime):
 
 @router.post("/runs/row-followup", status_code=202)
 def row_followup(body: NewRowFollowup, request: Request, runtime: Runtime):
+    key = _parse_row_key_json(body.row_key_json) if body.row_key_json is not None else body.row_key
+    if key is None:
+        raise ValueError("Either row_key or row_key_json is required")
+    followup = RowFollowupRequest.model_validate({
+        **body.model_dump(exclude={"thread_id", "row_key_json"}), "row_key": key,
+    })
     session_id = _caller(request)
     store = runtime.store
     store.get_run_for_session(body.run_id, session_id)
     thread_id = _thread_id(_session(store, session_id), body.thread_id, store)
-    followup = RowFollowupRequest.model_validate(body.model_dump(exclude={"thread_id"}))
     handle = runtime.submit_row_followup(session_id, thread_id, followup)
     return _run_response(handle.run_id, session_id, thread_id, route="row_followup")
 
@@ -417,16 +438,22 @@ def table(
 
 @router.get("/runs/{run_id}/row-evidence")
 def row_evidence(
-    run_id: str, request: Request, runtime: Runtime, artifact_id: str, row_key: str, column_id: str | None = None,
+    run_id: str, request: Request, runtime: Runtime, artifact_id: str, row_key: str | None = None,
+    column_id: str | None = None, row_key_json: str | None = None,
 ):
     session_id = _caller(request)
     runtime.store.get_run_for_session(run_id, session_id)
-    key = row_key
-    if row_key.lstrip().startswith("["):
-        try:
-            key = json.loads(row_key)
-        except json.JSONDecodeError:
-            pass
+    if row_key_json is not None:
+        key = _parse_row_key_json(row_key_json)
+    elif row_key is not None:
+        key = row_key
+        if row_key.lstrip().startswith("["):
+            try:
+                key = json.loads(row_key)
+            except json.JSONDecodeError:
+                pass
+    else:
+        raise ValueError("Either row_key or row_key_json is required")
     result = inspect_published_row_evidence(
         runtime.store, session_id=session_id,
         request=RowFollowupRequest(run_id=run_id, artifact_id=artifact_id, row_key=key, column_id=column_id),
@@ -453,11 +480,11 @@ def _trace_records(run: Row, root: Path) -> list[dict]:
     if path.parent != root.resolve() or path.suffix != ".jsonl" or not path.is_file():
         return []
     records = []
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
+    with path.open("rb") as stream:
+        for raw_line in stream:
             try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
+                record = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
                 continue
             if isinstance(record, dict) and record.get("run_id") == run["run_id"]:
                 records.append(record)

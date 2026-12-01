@@ -283,6 +283,7 @@ export interface PaginatedTableResponse {
   page: number;
   page_size: number;
   rows: Record<string, unknown>[];
+  row_key_tokens?: string[];
 }
 
 export interface RunEventRecord {

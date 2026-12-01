@@ -204,6 +204,19 @@ export default function App() {
         },
         onError: (msg) => {
           setStreamError(msg);
+          void getRunDetail(sid, runId)
+            .then((detail) => {
+              if (detail.status !== 'RUNNING') {
+                setActiveRunId(null);
+                setCanceling(false);
+                setViewingRun(detail);
+                void Promise.all([refreshSession(sid), refreshHealth()]);
+              }
+            })
+            .catch(() => {
+              setActiveRunId(null);
+              setCanceling(false);
+            });
         },
         onDone: () => {
           setActiveRunId(null);
@@ -221,6 +234,7 @@ export default function App() {
   );
 
   const handleSwitchSession = async (nextId: string) => {
+    setAuthorizePython(false);
     if (nextId === '__new__') {
       const created = await createSession(nextSessionTitle(sessions));
       setSessions((prev) => [...prev, created]);
@@ -255,6 +269,7 @@ export default function App() {
     try {
       await deleteSession(sessionId);
       unsubscribeRef.current?.();
+      setAuthorizePython(false);
       setViewingRun(null);
       setViewingProfile(null);
       setLiveEvents([]);
@@ -289,9 +304,13 @@ export default function App() {
       await refreshSession(sessionId);
       setSelectedDatasetIds(loaded.datasets.map((d) => d.dataset_id).slice(0, 2));
       setQuestion(loaded.question);
-      setAuthorizePython(scenario.requires_python_approval);
+      setAuthorizePython(false);
       setPage('work');
-      setLiveNotice(`已载入场景「${scenario.title}」。`);
+      setLiveNotice(
+        scenario.requires_python_approval
+          ? `已载入场景「${scenario.title}」，运行前请手动勾选单次 Python 沙箱授权。`
+          : `已载入场景「${scenario.title}」。`,
+      );
     } catch (err: unknown) {
       setDataError(err instanceof Error ? err.message : '载入场景失败');
     }
@@ -381,14 +400,18 @@ export default function App() {
       return;
     }
     setSubmitting(true);
+    const usePythonApproval = authorizePython;
     try {
       const res = await submitRun(sessionId, {
         question: question.trim(),
         dataset_ids: selectedDatasetIds,
         thread_id: sessionState?.session.thread_id,
-        authorize_python: authorizePython,
+        authorize_python: usePythonApproval,
         rag_enabled: ragEnabled,
       });
+      if (usePythonApproval) {
+        setAuthorizePython(false);
+      }
       attachRunStream(sessionId, res.run_id, 0);
     } catch (err: unknown) {
       if (err instanceof ApiError && err.code === 'EXECUTION_SLOT_BUSY') {
@@ -479,6 +502,7 @@ export default function App() {
     runId: string;
     artifactId: string;
     rowKey: string | unknown[];
+    rowKeyToken?: string;
     label: string;
   }) => {
     if (!sessionId) return;
@@ -488,7 +512,7 @@ export default function App() {
         thread_id: sessionState?.session.thread_id,
         run_id: params.runId,
         artifact_id: params.artifactId,
-        row_key: params.rowKey,
+        ...(params.rowKeyToken ? { row_key_json: params.rowKeyToken } : { row_key: params.rowKey }),
         question: `「${params.label}」这一行是如何计算出来的？请给出已核验证据。`,
       });
       attachRunStream(sessionId, res.run_id, 0);

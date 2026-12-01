@@ -328,6 +328,16 @@ def test_upload_rejects_oversize_stream_before_reading_remainder(api):
     assert _ok(client.get(path, headers=headers)) == {"datasets": []}
 
 
+def test_upload_rejects_overlong_filename(api):
+    client, app, _, executor = api
+    _, headers = _session(client)
+    response = _upload(client, headers, filename="a" * 256 + ".csv")
+    _error(response, 400, "INPUT_INVALID")
+    assert response.json()["message"] == "File name is too long"
+    assert not executor.tickets
+    assert not list(app.state.upload_root.iterdir())
+
+
 @pytest.mark.parametrize("source", ["upload", "scenario"])
 def test_dataset_intake_rejects_concurrently_deleted_session(api, monkeypatch, source):
     client, app, store, _ = api
@@ -582,6 +592,58 @@ def test_replay_pins_inputs_and_persisted_results_survive_restart(setup):
     assert executor.startups == 2
 
 
+def test_startup_backfills_missing_terminal_events(setup):
+    app_factory, store, _ = setup
+    with TestClient(app_factory()) as client:
+        session, headers = _session(client)
+
+    cases = [
+        ("SUCCEEDED", "row_followup", "row_followup", None, "verified_dsl", "SUCCEEDED", "FOLLOWUP"),
+        ("SUCCEEDED", "clarification", None, None, None, "PAUSED", "CLARIFY"),
+        ("FAILED", "failure", "dsl", "EXEC_ERROR", None, "FAILED", None),
+        ("CANCELLED", "failure", "dsl", "CANCELLED", None, "CANCELLED", None),
+        ("INTERRUPTED", None, "dsl", None, None, "INTERRUPTED", None),
+    ]
+    for index, (status, kind, route, reason, level, _, _) in enumerate(cases):
+        run_id = f"run_missing_terminal_{index}"
+        store.create_run(
+            run_id, session_id=session["session_id"], thread_id=session["thread_id"],
+            outcome_kind=kind, route=route, verification_level=level,
+        )
+        store.append_run_event(run_id, event_type="enter", state=None, status="running", payload={})
+        store.finish_run(run_id, status, error_code=reason, error_hint="private detail" if reason else None)
+
+    with TestClient(app_factory()) as client:
+        for index, (_, kind, route, reason, level, status, state) in enumerate(cases):
+            event, = _events(client, f"run_missing_terminal_{index}", headers, after_seq=1)
+            assert (event["event_seq"], event["event_type"], event["status"], event["state"]) == (
+                2, "terminal", status, state,
+            )
+            payload = {"outcome_kind": kind, "route": route}
+            if reason is not None:
+                payload["reason_code"] = reason
+            if level is not None:
+                payload["verification_level"] = level
+            assert event["payload"] == payload
+
+
+def test_trace_preserves_records_and_events_with_truncated_utf8(api):
+    client, _, store, _ = api
+    session, headers = _session(client)
+    run_id = _retail_run(client, headers)
+    events = _events(client, run_id, headers)
+    assert events[-1]["status"] == "SUCCEEDED"
+    url = f"/api/runs/{run_id}/trace"
+    original = _ok(client.get(url, headers=headers))
+    assert original["trace_records"]
+    assert original["events"] == events
+    run = store.get_run_for_session(run_id, session["session_id"])
+    with Path(run["trace_path"]).open("ab") as stream:
+        stream.write(b'{"truncated":"\xe4\xb8')
+
+    assert _ok(client.get(url, headers=headers)) == original
+
+
 @pytest.mark.parametrize("option", ["cumulative_return", "max_drawdown"])
 def test_resume_clarification_is_single_use_and_executes_selected_metric(api, option):
     client, _, _, executor = api
@@ -730,31 +792,22 @@ def test_python_requires_explicit_approval_bound_to_each_run(api):
     assert len(approvals) == 2
 
 
-def test_python_row_followup_uses_declared_key_and_reports_audit_limit(api, monkeypatch):
-    client, app, _, executor = api
-    _, headers = _session(client)
+def _publish_python_table(api, monkeypatch, headers, fields, key_columns, rows):
+    client, app, _, _ = api
     scenario = _scenario(client, headers, "python_audited_demo")
     runtime = app.state.runtime
     python_intent = runtime.planner._python_intent
-    fields = [
-        ResultField(field=name, source_field=name, type=kind, unit=None, nullable=False)
-        for name, kind in (("category", "string"), ("row_key", "string"), ("amount", "integer"))
-    ]
-    rows = [
-        {"category": "first", "row_key": "second", "amount": 10},
-        {"category": "second", "row_key": "other", "amount": 20},
-    ]
 
     def table_intent(plan_in, approvals):
         intent = python_intent(plan_in, approvals)
         intent.result = OutputSpec(
-            kind="table", source=intent.result.source, fields=fields, key_columns=["category"], order_by=[], chart=None,
+            kind="table", source=intent.result.source, fields=fields, key_columns=key_columns, order_by=[], chart=None,
         )
         return intent
 
     table = {
         "columns": {field.field: {"type": field.type} for field in fields},
-        "key_columns": ["category"], "units": {}, "total_rows": len(rows), "truncated": False, "rows": rows,
+        "key_columns": key_columns, "units": {}, "total_rows": len(rows), "truncated": False, "rows": rows,
     }
     summary = {"output": {"kind": "table", "status": "ok", "total_rows": len(rows), "truncated": False}}
     candidate = Candidate(python=(
@@ -769,9 +822,54 @@ def test_python_row_followup_uses_declared_key_and_reports_audit_limit(api, monk
     ), 202)["run_id"]
     terminal = _events(client, run_id, headers)[-1]
     assert terminal["status"] == "SUCCEEDED", terminal
+    return run_id
+
+
+@pytest.mark.parametrize(("kind", "keys", "tokens", "selected"), [
+    ("string", ('["ordinary"]', "ordinary"), ('"[\\"ordinary\\"]"', '"ordinary"'), 0),
+    ("integer", (9007199254740992, 9007199254740993), ("[9007199254740992]", "[9007199254740993]"), 1),
+])
+def test_table_row_key_tokens_round_trip_losslessly(api, monkeypatch, kind, keys, tokens, selected):
+    client, _, _, _ = api
+    _, headers = _session(client)
+    fields = [
+        ResultField(field="item", source_field="item", type=kind, unit=None, nullable=False),
+        ResultField(field="amount", source_field="amount", type="integer", unit=None, nullable=False),
+    ]
+    rows = [{"item": keys[0], "amount": 31}, {"item": keys[1], "amount": 53}]
+    run_id = _publish_python_table(api, monkeypatch, headers, fields, ["item"], rows)
+    url = f"/api/runs/{run_id}"
+    table = _ok(client.get(f"{url}/table", headers=headers))
+    assert table["row_key_tokens"] == list(tokens)
+
+    row_lookup = {"artifact_id": "table", "row_key_json": table["row_key_tokens"][selected]}
+    evidence = _ok(client.get(f"{url}/row-evidence", headers=headers, params=row_lookup))
+    assert evidence["values"] == rows[selected]
+    followup = _ok(client.post("/api/runs/row-followup", headers=headers, json={
+        "run_id": run_id, **row_lookup,
+    }), 202)
+    followup_id = followup["run_id"]
+    assert _events(client, followup_id, headers)[-1]["status"] == "SUCCEEDED"
+    detail = _ok(client.get(f"/api/runs/{followup_id}", headers=headers))
+    assert detail["row_evidence"]["values"] == rows[selected]
+
+
+def test_python_row_followup_uses_declared_key_and_reports_audit_limit(api, monkeypatch):
+    client, _, _, executor = api
+    _, headers = _session(client)
+    fields = [
+        ResultField(field=name, source_field=name, type=kind, unit=None, nullable=False)
+        for name, kind in (("category", "string"), ("row_key", "string"), ("amount", "integer"))
+    ]
+    rows = [
+        {"category": "first", "row_key": "second", "amount": 10},
+        {"category": "second", "row_key": "other", "amount": 20},
+    ]
+    run_id = _publish_python_table(api, monkeypatch, headers, fields, ["category"], rows)
     page = _ok(client.get(f"/api/runs/{run_id}/table", headers=headers))
     assert page["rows"] == rows
     assert page["key_columns"] == ["category"]
+    assert page["row_key_tokens"] == ['"first"', '"second"']
 
     ticket_count = len(executor.tickets)
     followup = _ok(client.post("/api/runs/row-followup", headers=headers, json={

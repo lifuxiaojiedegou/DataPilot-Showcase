@@ -167,7 +167,8 @@ export function submitRowFollowup(
     thread_id?: string;
     run_id: string;
     artifact_id: string;
-    row_key: string | unknown[];
+    row_key?: string | unknown[];
+    row_key_json?: string;
     column_id?: string | null;
     question?: string;
   },
@@ -234,11 +235,14 @@ export function getRowEvidence(
   artifactId: string,
   rowKey: string | unknown[],
   columnId?: string,
+  rowKeyToken?: string,
 ): Promise<RowEvidenceResult> {
-  const qs = new URLSearchParams({
-    artifact_id: artifactId,
-    row_key: typeof rowKey === 'string' ? rowKey : JSON.stringify(rowKey),
-  });
+  const qs = new URLSearchParams({ artifact_id: artifactId });
+  if (rowKeyToken) {
+    qs.set('row_key_json', rowKeyToken);
+  } else {
+    qs.set('row_key', typeof rowKey === 'string' ? rowKey : JSON.stringify(rowKey));
+  }
   if (columnId) qs.set('column_id', columnId);
   return requestJson<RowEvidenceResult>(
     `/api/runs/${encodeURIComponent(runId)}/row-evidence?${qs.toString()}`,
@@ -282,10 +286,12 @@ export function subscribeRunEvents(
   const source = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events?${qs.toString()}`);
   let closed = false;
   let seenSeq = afterSeq;
+  let consecutiveErrors = 0;
 
   const handleMessage = (raw: MessageEvent) => {
     try {
       const parsed = JSON.parse(raw.data) as RunEventRecord;
+      consecutiveErrors = 0;
       if (parsed.event_seq <= seenSeq) return;
       seenSeq = parsed.event_seq;
       callbacks.onEvent(parsed);
@@ -305,9 +311,13 @@ export function subscribeRunEvents(
 
   source.onerror = () => {
     if (closed) return;
-    closed = true;
-    source.close();
-    callbacks.onError('事件流连接已断开，已保留收到的阶段进度。');
+    consecutiveErrors += 1;
+    // Allow native EventSource Last-Event-ID reconnect on transient drops before giving up.
+    if (source.readyState === EventSource.CLOSED || consecutiveErrors >= 3) {
+      closed = true;
+      source.close();
+      callbacks.onError('事件流连接已断开，已保留收到的阶段进度。');
+    }
   };
 
   return () => {

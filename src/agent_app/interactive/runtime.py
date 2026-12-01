@@ -370,10 +370,23 @@ class InteractiveRuntime:
                 self.store.mark_runs_interrupted([run_id])
         for session in self.store.list_sessions():
             for run in self.store.list_runs_for_session(session["session_id"]):
-                if run["status"] == "INTERRUPTED" and run["thread_id"] is not None:
-                    events = self.store.list_run_events(run["run_id"], session_id=session["session_id"])
-                    if not events or events[-1]["event_type"] != "terminal":
-                        self._emit(run["run_id"], "terminal", None, "INTERRUPTED", {})
+                status = run["status"]
+                if run["thread_id"] is None or status not in {"SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"}:
+                    continue
+                events = self.store.list_run_events(run["run_id"], session_id=session["session_id"])
+                if events and events[-1]["event_type"] == "terminal":
+                    continue
+                if status == "SUCCEEDED" and run["outcome_kind"] == "clarification":
+                    status = "PAUSED"
+                    state = "CLARIFY"
+                else:
+                    state = "FOLLOWUP" if run["route"] == "row_followup" else None
+                payload = {"outcome_kind": run["outcome_kind"], "route": run["route"]}
+                if run["error_code"] is not None:
+                    payload["reason_code"] = run["error_code"]
+                if run["verification_level"] is not None:
+                    payload["verification_level"] = run["verification_level"]
+                self._emit(run["run_id"], "terminal", state, status, payload)
 
     def _require_ready(self) -> None:
         if not self._ready:

@@ -91,23 +91,28 @@ class Publication:
             }
         start = (page - 1) * page_size
         columns = list(data["columns"].keys()) if isinstance(data["columns"], dict) else list(data["columns"])
-        rows = [
-            _with_row_key(row, data["key_columns"])
-            for row in data["rows"][start:start + page_size]
-        ]
+        key_columns = data["key_columns"]
+        rows, row_key_tokens = [], []
+        for row in data["rows"][start:start + page_size]:
+            key = _row_key(row, key_columns)
+            row_key_tokens.append(
+                "" if key is None else json.dumps(key, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            )
+            # Keep any existing row_key business field intact.
+            rows.append({**row, "row_key": key} if key_columns and "row_key" not in row else row)
         return {
-            **data, "columns": columns, "rows": rows, "run_id": self.run["run_id"], "artifact_id": artifact_id,
+            **data, "columns": columns, "rows": rows, "row_key_tokens": row_key_tokens,
+            "run_id": self.run["run_id"], "artifact_id": artifact_id,
             "artifact_sha256": record.sha256, "page": page, "page_size": page_size,
         }
 
 
-def _with_row_key(row: dict, key_columns: list[str]) -> dict:
-    # Declared key columns identify the row even when row_key is a business field.
-    if "row_key" in row or not key_columns:
-        return row
+def _row_key(row: dict, key_columns: list[str]) -> str | list | None:
+    if not key_columns:
+        key = row.get("row_key")
+        return key if isinstance(key, str) and key else None
     values = [row[column] for column in key_columns]
-    key = values[0] if len(values) == 1 and isinstance(values[0], str) and values[0] else values
-    return {**row, "row_key": key}
+    return values[0] if len(values) == 1 and isinstance(values[0], str) and values[0] else values
 
 
 def replay_datasets(replay: dict, manifest: ResultManifest) -> list[DatasetPointer]:

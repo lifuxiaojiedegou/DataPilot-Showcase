@@ -21,6 +21,7 @@ interface ReportViewProps {
     runId: string;
     artifactId: string;
     rowKey: string | unknown[];
+    rowKeyToken?: string;
     label: string;
   }) => void;
   busy: boolean;
@@ -213,9 +214,17 @@ export default function ReportView({
   const handleInspectRow = async (row: Record<string, unknown>, rowIndex: number) => {
     if (!tableData) return;
     const rowKey = extractRowKey(row, tableData.key_columns);
+    const rowKeyToken = tableData.row_key_tokens?.[rowIndex];
     setEvidenceError(null);
     try {
-      const evidence = await getRowEvidence(sessionId, run.run_id, tableData.artifact_id, rowKey);
+      const evidence = await getRowEvidence(
+        sessionId,
+        run.run_id,
+        tableData.artifact_id,
+        rowKey,
+        undefined,
+        rowKeyToken,
+      );
       setSelectedRowEvidence(evidence);
       setReturnRowContext({ page: tableData.page, rowIndex });
       setTab('evidence');
@@ -526,6 +535,7 @@ export default function ReportView({
                                       runId: run.run_id,
                                       artifactId: tableData.artifact_id,
                                       rowKey,
+                                      rowKeyToken: tableData.row_key_tokens?.[rowIdx],
                                       label: rowLabel,
                                     })
                                   }

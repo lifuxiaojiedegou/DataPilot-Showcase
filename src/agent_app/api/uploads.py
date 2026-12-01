@@ -85,6 +85,8 @@ class _MultipartUpload:
         if self.path is not None or b"filename" not in options:
             raise ValueError("Provide one file")
         name = options[b"filename"].decode("utf-8").replace("\\", "/").rsplit("/", 1)[-1]
+        if not name or len(name.encode("utf-8")) > 180:
+            raise ValueError("File name is too long")
         if Path(name).suffix.lower() not in {".csv", ".xlsx"}:
             raise ValueError("Input file must have a .csv or .xlsx extension")
         is_reserved = (
