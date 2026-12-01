@@ -2,22 +2,39 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import shutil
 from collections.abc import Callable
+from contextlib import suppress
+from datetime import datetime, timezone
 from pathlib import Path
+from sqlite3 import Row
+from time import monotonic
 from typing import Any
 from uuid import uuid4
 
+from fastapi.concurrency import run_in_threadpool
 from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, TextContent
+from pydantic import ValidationError
 
-from agent_app.dsl.validator import validate_plan
-from agent_app.interactive.runtime import InteractiveRuntime
+from agent_app.dsl.validator import PlanValidationError, validate_plan
+from agent_app.graph.trace import TraceWriter
+from agent_app.interactive.runtime import ExecutionSlotBusyError, InteractiveRuntime
 from agent_app.runtime_core.metrics import (
     DSL_ENGINE_VERSION,
     METRIC_REGISTRY,
     list_financial_metrics as registry_list_financial_metrics,
+    metric_output_kind,
 )
 from agent_app.sandbox.dsl_runner import run_dsl_plan
-from agent_app.sandbox.executor import SandboxInfraError, SandboxRunnerError
+from agent_app.sandbox.executor import (
+    PUBLICATION_REVOCATION_PREFIX,
+    SandboxInfraError,
+    SandboxRunnerError,
+    write_publication_revocation_marker,
+)
 from agent_app.sandbox.profile_runner import run_profile_dataset
 from agent_app.schemas import (
     Calendar,
@@ -28,17 +45,123 @@ from agent_app.schemas import (
     Options,
     OutputSpec,
     PlanOut,
+    ProfileOut,
     ResultField,
     RiskFree,
     SortKey,
     Step,
 )
-from agent_app.storage.intake import DatasetRecord
+from agent_app.storage.db import RunStore
+from agent_app.storage.intake import DatasetRecord, IntakeError
 from agent_app.synthesize.templates import synthesize_answer
-from agent_app.verify.verifier import verify_and_publish
+from agent_app.verify.verifier import VerificationError, VerifiedBundle, verify_and_publish
+
+_LOG = logging.getLogger(__name__)
 
 
-def _resolve_column_id(profile, name: str) -> str:
+class _ToolError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _safe_error(exc: Exception) -> tuple[str, str]:
+    if isinstance(exc, _ToolError):
+        return exc.code, str(exc)
+    if isinstance(exc, ExecutionSlotBusyError):
+        return "EXECUTION_SLOT_BUSY", "Another run is currently executing"
+    if isinstance(exc, (IntakeError, PlanValidationError, SandboxRunnerError, SandboxInfraError, VerificationError)):
+        if exc.code == "POLICY_DENIED":
+            return "POLICY_DENIED", "Operation denied by the execution policy"
+        if exc.code in {"INPUT_INVALID", "TYPE_ERROR"}:
+            return "INPUT_INVALID", "Dataset or metric inputs are invalid"
+        if exc.code == "SCHEMA_INVALID" or isinstance(exc, (PlanValidationError, VerificationError)) and exc.code not in {
+            "INFRA_ERROR", "TIMEOUT", "BUDGET_EXHAUSTED",
+        }:
+            return "SCHEMA_INVALID", "Dataset or result does not match the required schema"
+    return "INFRA_ERROR", "Interactive runtime, sandbox, or publication storage is unavailable"
+
+
+def _tool_result(payload: dict[str, Any], *, error: bool = False) -> CallToolResult:
+    return CallToolResult(
+        isError=error,
+        content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
+        structuredContent=payload,
+    )
+
+
+async def _run_tool(work: Callable[..., CallToolResult], *args, **kwargs) -> CallToolResult:
+    try:
+        return await run_in_threadpool(work, *args, **kwargs)
+    except Exception as exc:
+        code, message = _safe_error(exc)
+        if code == "INFRA_ERROR":
+            _LOG.exception("MCP tool execution failed")
+        return _tool_result({"code": code, "message": message}, error=True)
+
+
+def _authorized_dataset(runtime: InteractiveRuntime, session_id: str, dataset_id: str) -> tuple[Row, Row]:
+    if not runtime.ready:
+        raise _ToolError("INFRA_ERROR", "Interactive runtime is unavailable")
+    session = runtime.store.get_session(session_id)
+    if session is None:
+        raise _ToolError("NOT_FOUND", "Session was not found")
+    try:
+        return session, runtime.store.get_dataset_for_session(session_id, dataset_id)
+    except PermissionError as exc:
+        raise _ToolError("POLICY_DENIED", "Dataset belongs to another session") from exc
+    except LookupError as exc:
+        raise _ToolError("NOT_FOUND", "Dataset was not found") from exc
+
+
+def _sandbox_clean(runtime: InteractiveRuntime, cleanup_confirmed: bool) -> bool:
+    admission_open = getattr(runtime.executor, "admission_open", True)
+    return cleanup_confirmed and admission_open
+
+
+def _rollback_metric(
+    store: RunStore, run_id: str, bundle: VerifiedBundle | None, *, clean: bool, code: str, message: str,
+) -> None:
+    run = store.get_run(run_id)
+    if run is None:
+        return
+    attempt = run["attempt"]
+    status = run["status"]
+    if status == "SUCCEEDED":
+        # A storage exception can surface after SQLite has committed.
+        try:
+            store.revoke_run_artifacts(run_id, code, message, expected_attempt=attempt)
+        except Exception:
+            if bundle is not None:
+                marker = bundle.published_dir.parent / f"{PUBLICATION_REVOCATION_PREFIX}{run_id}"
+                write_publication_revocation_marker(marker, run_id, bundle.published_dir)
+                with suppress(FileNotFoundError):
+                    shutil.rmtree(bundle.published_dir)
+            raise
+        status = "FAILED"
+    if clean:
+        store.record_terminal_failure(run_id, attempt=attempt, error_code=code, error_hint=message)
+    else:
+        store.update_run_outcome(
+            run_id, "INTERRUPTED", "INTERRUPTED", message,
+            expected_status=status, expected_attempt=attempt,
+        )
+    if run["published_dir"]:
+        directory = bundle.published_dir if bundle is not None else Path(run["published_dir"])
+        with suppress(FileNotFoundError):
+            shutil.rmtree(directory)
+        store.clear_publication_dir(run_id, expected_attempt=attempt)
+
+
+_ENTITY_COLUMNS = {
+    "asset_id", "company_id", "security_id", "fund_id", "ticker", "symbol",
+    "instrument_id", "entity_id", "account_id", "product_id",
+}
+_PERIOD_COLUMNS = {"date", "period", "period_end", "period_date", "report_date", "as_of_date"}
+_RESULT_TYPES = {"integer": "integer", "decimal": "decimal", "boolean": "boolean"}
+
+
+def _resolve_column_id(profile: ProfileOut, name: str) -> str:
     by_id = {col.id: col.id for col in profile.columns}
     if name in by_id:
         return name
@@ -49,10 +172,20 @@ def _resolve_column_id(profile, name: str) -> str:
     raise ValueError(f"Column '{name}' is not present or ambiguous in dataset '{profile.dataset_id}'")
 
 
+def _unique_step_id(base: str, used_ids: set[str]) -> str:
+    step_id = base
+    suffix = 2
+    while step_id in used_ids:
+        step_id = f"{base}_{suffix}"
+        suffix += 1
+    used_ids.add(step_id)
+    return step_id
+
+
 def _build_metric_plan(
     *,
     dataset_id: str,
-    profile,
+    profile: ProfileOut,
     metric_name: str,
     fields: list[str],
     date_column: str | None = None,
@@ -69,8 +202,11 @@ def _build_metric_plan(
     if not fields:
         raise ValueError("At least one metric field must be provided")
 
+    columns = {col.id: col for col in profile.columns}
     resolved_fields = [_resolve_column_id(profile, f) for f in fields]
     resolved_date = _resolve_column_id(profile, date_column) if date_column else None
+    if resolved_date is not None and columns[resolved_date].kind != "date":
+        raise ValueError("date_column must reference a profiled date column")
     resolved_group = [_resolve_column_id(profile, g) for g in (group_by or ())]
     resolved_rf = None
     if risk_free is not None:
@@ -79,25 +215,37 @@ def _build_metric_plan(
             rf_copy["column"] = _resolve_column_id(profile, str(rf_copy["column"]))
         resolved_rf = RiskFree.model_validate(rf_copy)
 
-    steps: list[Step] = []
-    source_step = dataset_id
+    parsed_filters = []
+    for raw_filter in filters or ():
+        if "column_id" not in raw_filter or "operator" not in raw_filter:
+            raise ValueError("Each filter requires column_id and operator")
+        item = {**raw_filter, "column_id": _resolve_column_id(profile, str(raw_filter["column_id"]))}
+        parsed_filters.append(Filter.model_validate(item))
 
-    if filters:
-        parsed_filters = []
-        for raw_filter in filters:
-            item = dict(raw_filter)
-            item["column_id"] = _resolve_column_id(profile, str(item["column_id"]))
-            parsed_filters.append(Filter.model_validate(item))
+    if not resolved_group:
+        excluded = {*resolved_fields, resolved_date, resolved_rf.column if resolved_rf is not None else None}
+        excluded.update(item.column_id for item in parsed_filters if item.operator == "eq")
+        resolved_group = [
+            col.id for col in profile.columns
+            if col.id not in excluded
+            and ({col.id.casefold(), col.label.strip().casefold()} & _ENTITY_COLUMNS)
+        ]
+
+    steps: list[Step] = []
+    used_ids = {dataset_id}
+    source_step = dataset_id
+    if parsed_filters:
+        filter_step = _unique_step_id("s_filter", used_ids)
         steps.append(
             Step(
-                id="s_filter",
+                id=filter_step,
                 op="filter",
                 inputs=[source_step],
                 columns=[],
                 options=Options(filters=parsed_filters),
             )
         )
-        source_step = "s_filter"
+        source_step = filter_step
 
     aux_names = list(auxiliary_outputs or ())
     if not aux_names and spec.min_aux > 0:
@@ -118,71 +266,72 @@ def _build_metric_plan(
     metric_call = MetricCall.model_validate(call_kwargs)
 
     metric_opts: dict[str, Any] = {"metrics": [metric_call]}
-    if resolved_date is not None:
+    if resolved_date is not None and spec.requires_date_column:
         metric_opts["date_column"] = resolved_date
     if spec.requires_calendar:
         if resolved_date is None:
             raise ValueError(f"Metric '{metric_name}' requires date_column")
         metric_opts["calendar"] = Calendar(source_step=dataset_id, date_column=resolved_date)
-    if resolved_group:
+    if resolved_group and spec.allows_group_by:
         metric_opts["group_by"] = resolved_group
 
+    key_cols = list(resolved_group)
+    if spec.mode == "row":
+        period_col = resolved_date or next((
+            col.id for col in profile.columns
+            if col.id not in key_cols and col.kind != "unknown"
+            and (col.kind == "date" or col.label.strip().casefold() in _PERIOD_COLUMNS)
+        ), None)
+        if period_col is not None and period_col not in key_cols:
+            key_cols.append(period_col)
+        if not key_cols:
+            known_columns = [col for col in profile.columns if col.kind != "unknown"]
+            identifier = next((
+                col.id for col in known_columns
+                if col.label.strip().casefold() == "id" or col.label.strip().casefold().endswith("_id")
+            ), None)
+            key_cols.append(identifier or next(
+                (col.id for col in known_columns if col.id not in resolved_fields), resolved_fields[0],
+            ))
+    if len(key_cols) > 4:
+        raise ValueError("Metric results support up to four key columns. Specify a narrower group_by or filter")
+
+    metric_step = _unique_step_id("s_metric", used_ids)
     steps.append(
         Step(
-            id="s_metric",
+            id=metric_step,
             op="metric",
             inputs=[source_step],
-            columns=[],
+            columns=key_cols if spec.mode == "row" else [],
             options=Options(**metric_opts),
         )
     )
 
-    result_fields: list[ResultField] = []
-    for g_col in resolved_group:
-        result_fields.append(ResultField(field=g_col, source_field=g_col, type="string", unit=None, nullable=True))
+    result_fields = [
+        ResultField(
+            field=col_id, source_field=col_id, type=_RESULT_TYPES.get(columns[col_id].kind, "string"),
+            unit=None, nullable=columns[col_id].nullable,
+        )
+        for col_id in key_cols
+    ]
+    output_kind = metric_output_kind(metric_name, (columns[col_id].kind for col_id in resolved_fields))
     result_fields.append(
-        ResultField(field=metric_name, source_field=metric_name, type="decimal", unit=None, nullable=True)
+        ResultField(field=metric_name, source_field=metric_name, type=_RESULT_TYPES[output_kind], unit=None, nullable=True)
     )
     for idx, aux in enumerate(aux_names):
         kind = spec.aux_kinds[idx] if idx < len(spec.aux_kinds) else "string"
-        mapped_type = "integer" if kind == "integer" else "decimal" if kind == "decimal" else "string"
         result_fields.append(
-            ResultField(field=aux, source_field=aux, type=mapped_type, unit=None, nullable=True)
+            ResultField(field=aux, source_field=aux, type=_RESULT_TYPES.get(kind, "string"), unit=None, nullable=True)
         )
 
-    is_table = bool(resolved_group) or spec.mode == "row"
-    if is_table:
-        key_cols = list(resolved_group)
-        if not key_cols and resolved_date is not None:
-            result_fields.insert(
-                0, ResultField(field=resolved_date, source_field=resolved_date, type="string", unit=None, nullable=False)
-            )
-            key_cols = [resolved_date]
-        elif not key_cols:
-            first_col = profile.columns[0].id
-            if all(rf.source_field != first_col for rf in result_fields):
-                result_fields.insert(
-                    0, ResultField(field=first_col, source_field=first_col, type="string", unit=None, nullable=True)
-                )
-            key_cols = [first_col]
-        order_by = [SortKey(column_id=col, direction="asc") for col in key_cols[:4]]
-        output_spec = OutputSpec(
-            kind="table",
-            source="s_metric",
-            fields=result_fields,
-            key_columns=key_cols[:4],
-            order_by=order_by,
-            chart=None,
-        )
-    else:
-        output_spec = OutputSpec(
-            kind="scalar",
-            source="s_metric",
-            fields=result_fields,
-            key_columns=[],
-            order_by=[],
-            chart=None,
-        )
+    output_spec = OutputSpec(
+        kind="table" if key_cols else "scalar",
+        source=metric_step,
+        fields=result_fields,
+        key_columns=key_cols,
+        order_by=[SortKey(column_id=col, direction="asc") for col in key_cols],
+        chart=None,
+    )
 
     return PlanOut(route="dsl", steps=steps, result=output_spec, boundary=None)
 
@@ -214,49 +363,49 @@ def build_mcp_server(
         name="profile_dataset",
         description="Profile an authorized dataset inside the shared single-run sandbox slot.",
     )
-    def profile_dataset_tool(session_id: str, dataset_id: str) -> dict[str, Any]:
-        runtime = get_runtime()
-        if not runtime.ready:
-            raise RuntimeError("Interactive runtime is not ready")
-        store = runtime.store
-        try:
-            row = store.get_dataset_for_session(session_id, dataset_id)
-        except LookupError as exc:
-            raise PermissionError(f"Dataset '{dataset_id}' is not authorized for session '{session_id}'") from exc
+    async def profile_dataset_tool(session_id: str, dataset_id: str) -> CallToolResult:
+        return await _run_tool(profile_dataset, session_id, dataset_id)
 
+    def profile_dataset(session_id: str, dataset_id: str) -> CallToolResult:
+        runtime = get_runtime()
+        _, row = _authorized_dataset(runtime, session_id, dataset_id)
         lease = runtime.execution_slot.try_acquire(f"mcp_profile_{uuid4().hex}", "mcp_profile")
         cleanup_confirmed = True
         try:
             result = run_profile_dataset(
                 runtime.executor,
-                store,
+                runtime.store,
                 runtime.image_id,
                 session_id=session_id,
                 dataset_id=dataset_id,
                 dataset_version=row["version"],
                 inputs_root=get_inputs_root(),
             )
-            cleanup_confirmed = not result.container_triggered or result.cleanup_confirmed
+            cleanup_confirmed = _sandbox_clean(runtime, not result.container_triggered or result.cleanup_confirmed)
             if not cleanup_confirmed:
                 raise RuntimeError("Sandbox cleanup could not be confirmed")
-            return {
+            return _tool_result({
                 "session_id": session_id,
                 "dataset_id": dataset_id,
                 "version": row["version"],
                 "sha256": row["sha256"],
                 "profile": result.profile.model_dump(mode="json"),
-            }
+            })
         except (SandboxRunnerError, SandboxInfraError) as exc:
-            cleanup_confirmed = not exc.container_triggered or getattr(exc, "cleanup_confirmed", False)
+            cleanup_confirmed = _sandbox_clean(
+                runtime, not exc.container_triggered or getattr(exc, "cleanup_confirmed", False),
+            )
+            if not cleanup_confirmed:
+                raise _ToolError("INFRA_ERROR", "Sandbox cleanup could not be confirmed") from exc
             raise
         finally:
-            runtime.finish_profile(lease, cleanup_confirmed=cleanup_confirmed)
+            runtime.finish_profile(lease, cleanup_confirmed=_sandbox_clean(runtime, cleanup_confirmed))
 
     @mcp.tool(
         name="run_dsl_metric",
         description="Execute an audited financial DSL metric on an authorized dataset and return verified evidence.",
     )
-    def run_dsl_metric_tool(
+    async def run_dsl_metric_tool(
         session_id: str,
         dataset_id: str,
         metric_name: str,
@@ -268,22 +417,51 @@ def build_mcp_server(
         periods_per_year: int | None = None,
         risk_free: dict[str, Any] | None = None,
         auxiliary_outputs: list[str] | None = None,
-    ) -> dict[str, Any]:
-        if metric_name not in METRIC_REGISTRY:
-            raise PermissionError(f"Metric '{metric_name}' is not registered in the audited metric registry")
-        runtime = get_runtime()
-        if not runtime.ready:
-            raise RuntimeError("Interactive runtime is not ready")
-        store = runtime.store
-        try:
-            row = store.get_dataset_for_session(session_id, dataset_id)
-        except LookupError as exc:
-            raise PermissionError(f"Dataset '{dataset_id}' is not authorized for session '{session_id}'") from exc
+    ) -> CallToolResult:
+        return await _run_tool(
+            run_dsl_metric, session_id, dataset_id, metric_name, fields,
+            date_column=date_column, group_by=group_by, filters=filters, frequency=frequency,
+            periods_per_year=periods_per_year, risk_free=risk_free, auxiliary_outputs=auxiliary_outputs,
+        )
 
+    def run_dsl_metric(
+        session_id: str, dataset_id: str, metric_name: str, fields: list[str], **plan_options: Any,
+    ) -> CallToolResult:
+        runtime = get_runtime()
+        session, row = _authorized_dataset(runtime, session_id, dataset_id)
+        if metric_name not in METRIC_REGISTRY:
+            raise _ToolError("POLICY_DENIED", "Metric is not registered in the audited metric registry")
+        store = runtime.store
         run_id = f"run_{uuid4().hex}"
         lease = runtime.execution_slot.try_acquire(run_id, "mcp_metric")
+        started_at = datetime.now(timezone.utc).isoformat()
+        started = monotonic()
+        trace = None
+        bundle = None
+        created = False
         cleanup_confirmed = True
+        container_triggered = False
+        state = "PROFILE"
+
+        def write_terminal(*, code=None, verification_level=None):
+            if trace is not None:
+                trace.write(
+                    state=state, event="terminal", status="failed" if code else "completed",
+                    plan_retry_count=0, reason_code=code, route="dsl", verification_level=verification_level,
+                    started_at_utc=started_at, duration_ms=(monotonic() - started) * 1000,
+                    container_triggered=container_triggered, image_digest=runtime.image_id if container_triggered else None,
+                    cleanup_confirmed=cleanup_confirmed,
+                )
+
         try:
+            trace = TraceWriter(runtime.logs_root, trace_id=f"trace_{uuid4().hex}", run_id=run_id)
+            # The DSL runner attaches sandbox staging to this row using the same run ID.
+            store.create_run(
+                run_id, session_id=session_id, thread_id=session["thread_id"],
+                question=f"MCP {metric_name}({', '.join(fields)}) on {dataset_id}",
+                dataset_ids=[dataset_id], route="dsl",
+            )
+            created = True
             profile_res = run_profile_dataset(
                 runtime.executor,
                 store,
@@ -293,7 +471,8 @@ def build_mcp_server(
                 dataset_version=row["version"],
                 inputs_root=get_inputs_root(),
             )
-            cleanup_confirmed = not profile_res.container_triggered or profile_res.cleanup_confirmed
+            container_triggered = profile_res.container_triggered
+            cleanup_confirmed = _sandbox_clean(runtime, not container_triggered or profile_res.cleanup_confirmed)
             if not cleanup_confirmed:
                 raise RuntimeError("Profile sandbox cleanup could not be confirmed")
 
@@ -317,20 +496,17 @@ def build_mcp_server(
                 plan_retry_count=0,
                 heal_count=0,
             )
-            plan = _build_metric_plan(
-                dataset_id=dataset_id,
-                profile=profile,
-                metric_name=metric_name,
-                fields=fields,
-                date_column=date_column,
-                group_by=group_by,
-                filters=filters,
-                frequency=frequency,
-                periods_per_year=periods_per_year,
-                risk_free=risk_free,
-                auxiliary_outputs=auxiliary_outputs,
-            )
+            state = "PLAN"
+            try:
+                plan = _build_metric_plan(
+                    dataset_id=dataset_id, profile=profile, metric_name=metric_name, fields=fields, **plan_options,
+                )
+            except ValidationError as exc:
+                raise _ToolError("INPUT_INVALID", "Metric options do not match the input schema") from exc
+            except ValueError as exc:
+                raise _ToolError("INPUT_INVALID", str(exc)) from exc
             validated = validate_plan(plan, ctx=ctx, profiles={dataset_id: profile})
+            state = "DSL_RUN"
             dsl_outcome = run_dsl_plan(
                 runtime.executor,
                 store,
@@ -341,27 +517,30 @@ def build_mcp_server(
                 profiles={dataset_id: profile},
                 inputs_root=get_inputs_root(),
             )
-            cleanup_confirmed = cleanup_confirmed and (
-                dsl_outcome.container_id is None or dsl_outcome.cleanup_confirmed
+            container_triggered = container_triggered or dsl_outcome.container_id is not None
+            cleanup_confirmed = _sandbox_clean(
+                runtime, cleanup_confirmed and (dsl_outcome.container_id is None or dsl_outcome.cleanup_confirmed),
             )
             if not cleanup_confirmed:
                 raise RuntimeError("DSL sandbox cleanup could not be confirmed")
 
+            state = "VERIFY"
             bundle = verify_and_publish(
                 dsl_outcome,
                 validated=validated,
                 dataset_records=[record],
                 published_root=runtime.published_root,
                 store=store,
-                commit_publication=True,
+                commit_publication=False,
             )
+            state = "SYNTHESIZE"
             answer = synthesize_answer(bundle)
             evidence_refs = [
                 ref.model_dump(mode="json")
                 for block in (answer.blocks if hasattr(answer, "blocks") else [])
                 for ref in block.evidence
             ]
-            return {
+            response = _tool_result({
                 "run_id": run_id,
                 "verification_level": bundle.published.verification_level,
                 "metric_name": metric_name,
@@ -373,11 +552,40 @@ def build_mcp_server(
                 "table": bundle.table_data,
                 "evidence": evidence_refs,
                 "answer": answer.model_dump(mode="json"),
-            }
-        except (SandboxRunnerError, SandboxInfraError) as exc:
-            cleanup_confirmed = not exc.container_triggered or getattr(exc, "cleanup_confirmed", False)
+            })
+            assert bundle.pending_artifacts is not None
+            store.publish_run_artifacts(
+                run_id, bundle.pending_artifacts, expected_attempt=bundle.publication_attempt,
+                route="dsl", verification_level=bundle.published.verification_level,
+                outcome_kind=answer.outcome.status if hasattr(answer, "outcome") else answer.status,
+                answer_json=answer.model_dump_json(), trace_path=trace.path,
+            )
+            write_terminal(verification_level=bundle.published.verification_level)
+            return response
+        except Exception as exc:
+            if isinstance(exc, (SandboxRunnerError, SandboxInfraError)):
+                container_triggered = container_triggered or exc.container_triggered
+                cleanup_confirmed = cleanup_confirmed and (
+                    not exc.container_triggered or getattr(exc, "cleanup_confirmed", False)
+                )
+            cleanup_confirmed = _sandbox_clean(runtime, cleanup_confirmed)
+            code, message = _safe_error(exc)
+            if not cleanup_confirmed:
+                code, message = "INFRA_ERROR", "Sandbox cleanup could not be confirmed"
+            try:
+                if created:
+                    _rollback_metric(store, run_id, bundle, clean=cleanup_confirmed, code=code, message=message)
+            except Exception:
+                cleanup_confirmed = False
+                raise
+            finally:
+                write_terminal(code=code if cleanup_confirmed else "INTERRUPTED")
+                if created and trace is not None:
+                    store.update_run_metadata(run_id, trace_path=trace.path)
+            if code == "INFRA_ERROR":
+                raise _ToolError(code, message) from exc
             raise
         finally:
-            runtime.finish_profile(lease, cleanup_confirmed=cleanup_confirmed)
+            runtime.finish_profile(lease, cleanup_confirmed=_sandbox_clean(runtime, cleanup_confirmed))
 
     return mcp

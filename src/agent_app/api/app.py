@@ -13,6 +13,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
+from starlette.routing import get_route_path
+from starlette.types import Receive, Scope, Send
 
 from agent_app import config
 from agent_app.interactive.runtime import ExecutionSlotBusyError, InteractiveRuntime, PendingClarificationError
@@ -84,7 +86,7 @@ def create_app(
     )
     app_ref: dict[str, FastAPI] = {}
     mcp_server = None
-    mounted_mcp_app = mcp_app
+    mounted_mcp_app = mcp_app if enable_mcp else None
     if enable_mcp and mounted_mcp_app is None:
         mcp_server = build_mcp_server(
             get_runtime=lambda: app_ref["app"].state.runtime,
@@ -134,8 +136,13 @@ def create_app(
             except Exception:
                 _LOG.exception("Interactive runtime startup failed")
             else:
-                if mcp_server is not None:
-                    await stack.enter_async_context(mcp_server.session_manager.run())
+                try:
+                    if mcp_server is not None:
+                        await stack.enter_async_context(mcp_server.session_manager.run())
+                except Exception:
+                    _LOG.exception("MCP session manager startup failed")
+                else:
+                    app.state.mcp_running = app.state.mcp_enabled
                 if extra_lifespan is not None:
                     hook = extra_lifespan
                     if callable(hook):
@@ -146,12 +153,17 @@ def create_app(
                         else:
                             hook = hook(app)
                     await stack.enter_async_context(hook)
-            yield
+            try:
+                yield
+            finally:
+                app.state.mcp_running = False
 
     app = FastAPI(lifespan=lifespan)
     app_ref["app"] = app
     app.state.runtime = runtime
     app.state.image_id = image_id
+    app.state.mcp_enabled = mounted_mcp_app is not None
+    app.state.mcp_running = False
     app.state.inputs_root = Path(runtime.inputs_root) if runtime is not None and runtime.inputs_root else root / "inputs"
     app.state.upload_root = app.state.inputs_root.parent / "uploads"
     app.add_middleware(
@@ -169,5 +181,15 @@ def create_app(
         app.add_exception_handler(error, _request_error)
     app.include_router(router, prefix="/api")
     if mounted_mcp_app is not None:
-        app.mount("/", mounted_mcp_app)
+        async def guarded_mcp(scope: Scope, receive: Receive, send: Send) -> None:
+            active = app.state.runtime
+            if scope["type"] == "http" and get_route_path(scope).rstrip("/") == "/mcp" and (
+                not app.state.mcp_running or active is None or not active.ready
+            ):
+                response = _response(503, "INFRA_ERROR", "Interactive runtime or MCP server is unavailable")
+                await response(scope, receive, send)
+                return
+            await mounted_mcp_app(scope, receive, send)
+
+        app.mount("/", guarded_mcp)
     return app

@@ -229,7 +229,7 @@ def test_health_sessions_and_cors(api):
     assert _ok(client.get("/api/health")) == {
         "status": "ok", "ready": True, "image_id": IMAGE, "slot_busy": False, "active_run_id": None,
         "rag_available": True, "rag_enabled_default": False,
-        "mcp_endpoint": "http://127.0.0.1:8000/mcp",
+        "mcp_endpoint": "http://testserver/mcp",
         "mcp_tools": ["profile_dataset", "run_dsl_metric", "list_financial_metrics"],
     }
     session, headers = _session(client, title="Q4 订单分析")

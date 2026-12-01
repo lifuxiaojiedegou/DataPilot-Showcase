@@ -175,12 +175,13 @@ def health(request: Request):
     runtime = request.app.state.runtime
     busy, active_run_id = runtime.slot_status() if runtime is not None else (False, None)
     rag_available = bool(runtime is not None and runtime.rag_retriever is not None)
+    mcp_enabled = request.app.state.mcp_enabled
     return {
         "status": "ok", "ready": runtime.ready if runtime is not None else False,
         "image_id": runtime.image_id if runtime is not None else request.app.state.image_id,
         "slot_busy": busy, "active_run_id": active_run_id, "rag_available": rag_available, "rag_enabled_default": False,
-        "mcp_endpoint": "http://127.0.0.1:8000/mcp",
-        "mcp_tools": ["profile_dataset", "run_dsl_metric", "list_financial_metrics"],
+        "mcp_endpoint": f"{str(request.base_url).rstrip('/')}/mcp" if mcp_enabled else None,
+        "mcp_tools": ["profile_dataset", "run_dsl_metric", "list_financial_metrics"] if mcp_enabled else [],
     }
 
 
