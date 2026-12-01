@@ -23,6 +23,7 @@ from agent_app.storage.db import DatasetInUseError, InterruptConflictError, RunS
 from agent_app.storage.intake import IntakeError
 from agent_app.verify.verifier import VerificationError
 
+from .mcp_server import build_mcp_server
 from .routes import APIError, router
 from .scenarios import InteractiveDemoCodegen, InteractiveDemoPlanner
 
@@ -71,6 +72,7 @@ def create_app(
     enable_rag: bool = True,
     rag_assets_dir: Path | None = None,
     rag_index_dir: Path | None = None,
+    enable_mcp: bool = True,
     extra_lifespan=None,
     mcp_app=None,
 ) -> FastAPI:
@@ -78,6 +80,15 @@ def create_app(
     store = runtime.store if runtime is not None else (
         store if store is not None else executor.store if executor is not None else RunStore(root / "db.sqlite")
     )
+    app_ref: dict[str, FastAPI] = {}
+    mcp_server = None
+    mounted_mcp_app = mcp_app
+    if enable_mcp and mounted_mcp_app is None:
+        mcp_server = build_mcp_server(
+            get_runtime=lambda: app_ref["app"].state.runtime,
+            get_inputs_root=lambda: app_ref["app"].state.inputs_root,
+        )
+        mounted_mcp_app = mcp_server.streamable_http_app()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -119,6 +130,8 @@ def create_app(
             except Exception:
                 _LOG.exception("Interactive runtime startup failed")
             else:
+                if mcp_server is not None:
+                    await stack.enter_async_context(mcp_server.session_manager.run())
                 if extra_lifespan is not None:
                     hook = extra_lifespan
                     if callable(hook):
@@ -132,6 +145,7 @@ def create_app(
             yield
 
     app = FastAPI(lifespan=lifespan)
+    app_ref["app"] = app
     app.state.runtime = runtime
     app.state.image_id = image_id
     app.state.inputs_root = Path(runtime.inputs_root) if runtime is not None and runtime.inputs_root else root / "inputs"
@@ -150,6 +164,6 @@ def create_app(
     ):
         app.add_exception_handler(error, _request_error)
     app.include_router(router, prefix="/api")
-    if mcp_app is not None:
-        app.mount("/", mcp_app)
+    if mounted_mcp_app is not None:
+        app.mount("/", mounted_mcp_app)
     return app

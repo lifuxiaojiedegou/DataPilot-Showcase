@@ -217,9 +217,13 @@ export interface ArtifactMeta {
 
 export interface MetricFact {
   metric_id: string;
-  label?: string;
-  value: unknown;
+  function_version?: string;
+  canonical_value: string | null;
+  value?: unknown;
   unit: string | null;
+  currency?: string | null;
+  status?: 'ok' | 'unavailable';
+  reason_code?: string | null;
   source_step_id?: string;
 }
 

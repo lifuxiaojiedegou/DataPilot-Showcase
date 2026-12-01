@@ -374,7 +374,9 @@ export default function ReportView({
           <div className="ar-metric">
             <div className="ar-caption">核心指标 · {primaryMetric.metric_id}</div>
             <div className="ar-number-row">
-              <span className="ar-number">{formatCellValue(primaryMetric.value)}</span>
+              <span className="ar-number">
+                {formatCellValue(primaryMetric.canonical_value ?? primaryMetric.value)}
+              </span>
               {primaryMetric.unit && <span className="ar-unit">{primaryMetric.unit}</span>}
             </div>
           </div>
