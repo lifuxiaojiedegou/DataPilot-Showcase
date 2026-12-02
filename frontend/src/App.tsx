@@ -1033,7 +1033,7 @@ export default function App() {
     }
   };
 
-  const handleReplay = async (runId: string) => {
+  const handleReplay = async (runId: string, actionLabel = '重放验证') => {
     const targetSid = sessionId;
     const epoch = sessionEpochRef.current;
     if (!targetSid || isBusy) return;
@@ -1048,14 +1048,14 @@ export default function App() {
           sessionId: targetSid,
           threadId: sessionState?.session.thread_id ?? null,
           parentRunId: runId,
-          question: `重放验证（来源 ${runId.slice(0, 12)}）`,
+          question: `${actionLabel}（来源 ${runId.slice(0, 12)}）`,
         }),
       );
       attachRunStream(targetSid, res.run_id);
       safeRefreshSession(targetSid);
     } catch (err) {
       if (activeSessionIdRef.current === targetSid) {
-        setErrorBanner(err instanceof Error ? err.message : '发起重放验证失败');
+        setErrorBanner(err instanceof Error ? err.message : `发起${actionLabel}失败`);
       }
     } finally {
       setSubmitting(false);
@@ -1238,7 +1238,7 @@ export default function App() {
                       returnFocusTarget={returnFocusTarget}
                       onClearReturnFocus={() => setReturnFocusTarget(null)}
                       busy={isBusy}
-                      onReplay={(rid) => void handleReplay(rid)}
+                      onReplay={(rid, actionLabel) => void handleReplay(rid, actionLabel)}
                       onInspectRow={(params) => void handleInspectRow(params)}
                       onFollowupRow={(params) => void handleFollowupRow(params)}
                     />

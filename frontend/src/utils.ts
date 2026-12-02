@@ -146,7 +146,7 @@ export function parseNumericValue(val: unknown): number | null {
   return Number.isFinite(raw) ? raw : null;
 }
 
-const RATIO_OR_RATE_UNIT_RE = /(%|\bbp\b|\bbps\b|pct|percent|ratio|pp|基点|百分点|率|倍|\/)/i;
+const RATIO_OR_RATE_UNIT_RE = /(%|\bbp\b|\bbps\b|pct|percent|ratio|pp|基点|百分点|率|倍|\/|／)/i;
 const NON_MONETARY_UNIT_RE = /(次|笔|条|件|人|家|天|日|月|年|\brows?\b|\bcount\b)/i;
 const MONETARY_UNIT_RE = /(cny|rmb|usd|eur|hkd|jpy|gbp|元|圆|人民币|美元|港币|港元)/i;
 const NON_MONETARY_NAME_RE = /(rate|ratio|margin|pct|percent|roe|roa|count|qty|quantity|num|rows|days|months|years|index|seq|id|code|率|占比|比重|同比|环比|增幅|个数|数量|笔数|单数|次数|天数|序号|编号|编码)/i;

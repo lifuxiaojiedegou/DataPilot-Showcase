@@ -67,7 +67,7 @@ interface ReportCardProps {
   returnFocusTarget: RowReturnTarget | null;
   onClearReturnFocus: () => void;
   busy: boolean;
-  onReplay: (runId: string) => void;
+  onReplay: (runId: string, actionLabel?: string) => void;
   onInspectRow: (params: {
     runId: string;
     artifactId: string;
@@ -491,12 +491,13 @@ export default function ReportCard({
 
               {manifest && !run?.stale_inputs && (() => {
                 const isRouteB = effectiveLevel === 'sandbox_audited';
+                const actionLabel = isRouteB ? '重新生成并运行' : '重放验证';
                 return (
                   <button
                     type="button"
                     className="dp-ghost-link"
                     disabled={busy}
-                    onClick={() => onReplay(runId)}
+                    onClick={() => onReplay(runId, actionLabel)}
                     title={
                       isRouteB
                         ? '基于同一冻结输入重新生成沙箱 Python 并运行（仅用于核验可复现性，结果维持 sandbox_audited）'
@@ -504,7 +505,7 @@ export default function ReportCard({
                     }
                   >
                     <RefreshCw size={13} />
-                    <span>{isRouteB ? '重新生成并运行' : '重放验证'}</span>
+                    <span>{actionLabel}</span>
                   </button>
                 );
               })()}

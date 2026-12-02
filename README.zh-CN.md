@@ -24,7 +24,7 @@
 
 ![DataPilot 工作台主视图](assets/showcase/hero-workbench.png)
 
-> **DataPilot 与普通数据分析 Chatbot 的本质区别**：大多数“LLM + Code Interpreter”演示允许模型在自然语言里直接算账，或在宿主机执行未核验代码。**DataPilot 将“规划”、“执行”与“发布”严格解耦**：所有计算都在无网络、只读根文件系统的锁定 Docker 沙箱内完成，经由独立 Verifier 审核通过后才允许发布，并提供已发布结果行证据、计算口径卡片与 Route A 确定性重放（Route B 重跑用于重新生成沙箱脚本核验可复现性）。
+> **DataPilot 与普通数据分析 Chatbot 的本质区别**：大多数“LLM + Code Interpreter”演示允许模型在自然语言里直接算账，或在宿主机执行未核验代码。**DataPilot 将“规划”、“执行”与“发布”严格解耦**：所有计算都在无网络、只读根文件系统的锁定 Docker 沙箱内完成，经由独立 Verifier 审核通过后才允许发布，并配套计算口径卡片、已发布结果行证据（表格类报告）与 Route A 确定性重放（Route B 重跑用于重新生成沙箱脚本核验可复现性）。
 
 ---
 
@@ -62,14 +62,14 @@
 ### 2. 双轨执行（Route A / Route B）与独立核验发布
 - **Route A（`verified_dsl`）**：基于冻结数据画像校验结构化 DSL 分析计划，由纯 Python 标准库引擎在 Docker 内确定性执行，支持**确定性计划重放**。
 - **Route B（`sandbox_audited`）**：面对超出 DSL 表达范围的复杂自定义分析，生成受控 Python 脚本并触发 **一次性人工授权审批**，在断网容器内执行，并通过结构、不变量与（声明 `row_keys_in_source` 时的）源表行键一致性审计后才允许发布；Route B 重跑会基于冻结输入重新生成脚本以核验可复现性，结果仍维持 `sandbox_audited` 级别。
-- **可审计溯源**：每份报告自带中文 **计算依据卡片**（筛选条件、去重排序键、边界说明）和 **证据抽屉（Evidence Drawer）**，用于查看已发布结果行、指标口径与工件内容哈希；仅当任务声明 `row_keys_in_source` 时由核验器校验输出行键是否存在于源表（纯标量示例不含行键）。
+- **可审计溯源**：每份报告自带中文 **计算依据卡片**（筛选条件、去重排序键、边界说明）；当存在已发布结果行时，可点击打开 **证据抽屉（Evidence Drawer）** 查看行值、指标口径、执行路径与来源步骤，行证据 API 另提供工件 `artifact_sha256`；仅当任务声明 `row_keys_in_source` 时由核验器校验输出行键是否存在于源表（纯标量示例不含表格行与行键）。
 
 ![离线模式 Route B 沙箱授权执行与运行环境状态](assets/showcase/offline-route-b-approval.png)
 
 ### 3. 交互式图表与财务精度体验
 - **交互式 SVG 柱状图**：直接在前端切换 `原顺序 / 降序 / 升序`（基于规范十进制精确比较排序）、悬停查看精确数值，并支持一键切换或下载沙箱审计 PNG。
 - **精确原值 / 万元视图切换**：金额列支持在精确原值与 `万元` 视图间切换（`BigInt` `HALF_UP` 精确四舍五入），点击已换算的金额单元格即可复制精确原值。
-- **离线零 Key + 可插拔实时 LLM**：在进程环境显式设置 `AGENT_LLM_ENABLED=false` 即可零 Key 启动且确保零 `.env` 读取；开启后可接入 DeepSeek、通义千问（DashScope）、OpenAI 或本地 Ollama，其中远程计费 API 内置单次/单日费用与调用次数预算熔断（本地回环端点默认按非计费运行；未知远程模型可在 [`.env.example`](.env.example) 中自定义单价）。
+- **离线零 Key + 可插拔实时 LLM**：在进程环境显式设置 `AGENT_LLM_ENABLED=false` 即可零 Key 启动且确保零 `.env` 读取；开启后可接入 DeepSeek、通义千问（DashScope）、OpenAI 或本地 Ollama，其中远程计费 API 内置单次/单日费用与调用次数预算熔断（本地回环端点默认按非计费运行；未内置价格的远程计费模型必须在 [`.env.example`](.env.example) 对应的 `.env` 中同时设置输入和输出单价）。
 
 ![交互式图表与证据抽屉](assets/showcase/interactive-chart-evidence.png)
 
@@ -122,7 +122,7 @@ flowchart LR
 
 ### 环境要求
 - **Python 3.11+** 与 [`uv`](https://docs.astral.sh/uv/)
-- **Node.js 20+**（前端工作台）
+- **Node.js 20+**（前端工作台；本地运行 `npm test` 前端单测需 **Node.js 22.6+**）
 - **Docker Desktop**（Linux 容器模式）
 
 ### 1. 克隆仓库并安装依赖
@@ -185,13 +185,18 @@ npm run dev
 浏览器打开 `http://127.0.0.1:5173`。离线模式**无需配置任何 API Key**，即可体验完整沙箱上传预览、内置确定性演示、Route B 授权审批、交互式图表与已发布结果证据抽屉。
 
 ### 4. （可选）接入实时 OpenAI 兼容大模型
-复制 [`.env.example`](.env.example) 为 `.env`，将 `AGENT_LLM_ENABLED` 设为 `true` 并填入模型配置（支持 DeepSeek、通义千问、OpenAI 或本地 Ollama；接入未知远程模型时还可配置 `AGENT_LLM_INPUT_PRICE_PER_1M_USD` 与 `AGENT_LLM_OUTPUT_PRICE_PER_1M_USD`）：
+先停止离线后端，复制 [`.env.example`](.env.example) 为 `.env`，将 `AGENT_LLM_ENABLED` 设为 `true` 并填入模型配置（支持 DeepSeek、通义千问、OpenAI 或本地 Ollama；接入未内置价格的远程计费模型时**必须同时设置** `AGENT_LLM_INPUT_PRICE_PER_1M_USD` 与 `AGENT_LLM_OUTPUT_PRICE_PER_1M_USD`）：
 ```dotenv
 AGENT_LLM_ENABLED=true
 AGENT_LLM_BASE_URL=https://api.deepseek.com/v1
 AGENT_LLM_API_KEY=your-api-key
 AGENT_LLM_MODEL=deepseek-flash
 AGENT_LLM_NARRATE=true
+```
+如果在同一个 PowerShell 终端里执行过第 3 步，重启后端前请先清除进程环境变量：
+```powershell
+Remove-Item Env:AGENT_LLM_ENABLED -ErrorAction SilentlyContinue
+uv run python -m agent_app.cli serve --host 127.0.0.1 --port 8000
 ```
 > `.env` 已被 `.gitignore` 忽略。在**进程环境**显式设置 `AGENT_LLM_ENABLED=false` 时程序会直接跳过 `.env`（0 次文件打开）；若仅在 `.env` 文件内写入 `AGENT_LLM_ENABLED=false`，程序仍会先读取 `.env` 以检查该开关，随后保持离线模式运行。
 

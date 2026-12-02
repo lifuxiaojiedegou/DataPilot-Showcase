@@ -13,7 +13,10 @@ test('isMonetaryColumn recognizes Chinese currency units without false-matching 
   assert.equal(isMonetaryColumn('amount', '元'), true);
   assert.equal(isMonetaryColumn('headcount', '人'), false);
   assert.equal(isMonetaryColumn('avg_spend', '人民币/人'), false);
+  assert.equal(isMonetaryColumn('avg_spend', '人民币／人'), false);
   assert.equal(isMonetaryColumn('avg_spend', '元/人'), false);
+  assert.equal(isMonetaryColumn('avg_spend', '元／人'), false);
+  assert.equal(isMonetaryColumn('avg_order', '元／笔'), false);
   assert.equal(isMonetaryColumn('rate', 'bps'), false);
 });
 

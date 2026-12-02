@@ -24,7 +24,7 @@ Deterministic DSL execution · SHA-256 locked Docker sandbox · Independent veri
 
 ![DataPilot Workbench Overview](assets/showcase/hero-workbench.png)
 
-> **What makes DataPilot different?** Most LLM data-analysis demos let a model compute numbers in prose or run unverified code directly on the host. **DataPilot strictly separates planning from computation and publication**: every published number is computed inside a locked, networkless Docker container, audited by an independent verifier before release, and backed by published result-row evidence, calculation basis cards, and Route A deterministic plan replay (while Route B reruns regenerate sandbox Python for reproducibility checks).
+> **What makes DataPilot different?** Most LLM data-analysis demos let a model compute numbers in prose or run unverified code directly on the host. **DataPilot strictly separates planning from computation and publication**: every published number is computed inside a locked, networkless Docker container, audited by an independent verifier before release, and paired with calculation basis cards, published result-row evidence (when table rows are emitted), and Route A deterministic plan replay (while Route B reruns regenerate sandbox Python for reproducibility checks).
 
 ---
 
@@ -62,14 +62,14 @@ Real business and financial spreadsheets break toy "LLM + Code Interpreter" demo
 ### 2. Dual-Route Execution & Independent Verification
 - **Route A (`verified_dsl`)**: structured analytical plans validated against frozen dataset profiles, executed deterministically by a pure-Python stdlib DSL engine inside Docker, and supporting **deterministic plan replay**.
 - **Route B (`sandbox_audited`)**: for complex custom analytics beyond DSL operators, generates sandboxed Python that requires **explicit one-time user approval**, runs in the isolated container, and must pass schema, invariant, and (when `row_keys_in_source` is declared) source row-key audits before publication. Rerunning Route B regenerates the script against the frozen input to check reproducibility while keeping `sandbox_audited` scope.
-- **Auditable provenance**: every published result ships with a **Calculation Basis Card** (filter rules, deduplication sort keys, boundary notes) and an **Evidence Drawer** inspecting published result rows, metric references, and artifact content hashes; source-row key existence is verified whenever `row_keys_in_source` is declared (scalar-only runs carry no row keys).
+- **Auditable provenance**: every published result ships with a **Calculation Basis Card** (filter rules, deduplication sort keys, boundary notes); when published result rows exist, users can open the **Evidence Drawer** to inspect row values, metric basis, execution route, and source step, while the Row Evidence API also returns `artifact_sha256`. Source-row key existence is verified whenever `row_keys_in_source` is declared (scalar-only runs carry no table rows or row keys).
 
 ![Offline Route B Sandbox Execution and Audit Status](assets/showcase/offline-route-b-approval.png)
 
 ### 3. Interactive Analysis Workbench & Precision Finance UX
 - **Interactive SVG Charts**: switch between `Original / Descending / Ascending` order directly in the browser, inspect exact hover values (sorted with canonical decimal comparison), or toggle/download the sandbox-rendered audit PNG.
 - **Exact Financial Formatting**: switch monetary columns between exact values and `万元` (`10k`) view using string + `BigInt` `HALF_UP` rounding; click any scaled monetary cell to copy the exact value.
-- **Pluggable Live LLM + Zero-Key Offline Mode**: works out of the box in offline mode (set `AGENT_LLM_ENABLED=false` in the process environment to guarantee zero `.env` reads) or connects to any OpenAI-compatible API (DeepSeek, Qwen/DashScope, OpenAI, local Ollama), with per-run and daily cost/call budget guards for billed remote APIs (local loopback endpoints run unbilled by default; unknown remote models can declare per-1M pricing in [`.env.example`](.env.example)).
+- **Pluggable Live LLM + Zero-Key Offline Mode**: works out of the box in offline mode (set `AGENT_LLM_ENABLED=false` in the process environment to guarantee zero `.env` reads) or connects to any OpenAI-compatible API (DeepSeek, Qwen/DashScope, OpenAI, local Ollama), with per-run and daily cost/call budget guards for billed remote APIs (local loopback endpoints run unbilled by default; remote billed models without built-in pricing must set both input and output per-1M token prices in [`.env.example`](.env.example)).
 
 ![Interactive Chart and Evidence Drawer](assets/showcase/interactive-chart-evidence.png)
 
@@ -105,7 +105,7 @@ All metrics below are reproducible locally and enforced in [GitHub Actions CI](.
 | Gate | Scope | Verified Result |
 | :--- | :--- | :--- |
 | **Offline Unit Suite** | `tests/unit/` (30 test modules: DSL, tabular, verifier, sandbox policy, API, RAG, MCP, LLM budget/isolation) | **1,079 passed** |
-| **24-Task Benchmark (`eval-m3`)** | Offline fixed-planner benchmark on retail orders (20,120 rows), corporate financials, and daily NAV across L1–L4 (`21 verified_dsl` + `3 planning-stage boundary refusals`) | **24 / 24 passed (100%)** |
+| **24-Task Benchmark (`eval-m3`)** | Offline fixed-planner benchmark on retail orders (20,120 rows), corporate financials, and daily NAV across L1–L4 (`21 verified_dsl` + `3 planning-stage boundary decisions (2 refusals, 1 clarification)`) | **24 / 24 passed (100%)** |
 | **Hallucination Metrics** | Task-level & claim-level numeric hallucination rate across offline `eval-m3` | **0.0% / 0.0%** |
 | **Docker Security Smoke** | Live container checks: non-root `10001:10001`, `network=none`, read-only rootfs, `cap_drop=ALL`, PID/CPU/RAM limits, crash recovery | **All gates passed** |
 | **Offline Secret Isolation** | File-open hook on repo `.env` with process env `AGENT_LLM_ENABLED=false` (including Chroma & FastMCP startup) | **0 `.env` open attempts** |
@@ -122,7 +122,7 @@ Architecture and evaluation design documents included in this repository:
 
 ### Prerequisites
 - **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/)
-- **Node.js 20+** (for the React workbench)
+- **Node.js 20+** for the React workbench (**Node.js 22.6+** required to run frontend unit tests via `npm test`)
 - **Docker Desktop** (Linux container mode)
 
 ### 1. Clone and install dependencies
@@ -185,13 +185,18 @@ npm run dev
 Open `http://127.0.0.1:5173`. Offline mode requires **no API key** and supports full sandboxed upload/preview, deterministic scenarios, Route B approval demos, interactive charts, and published-result evidence inspection.
 
 ### 4. (Optional) Enable a live OpenAI-compatible LLM
-Copy [`.env.example`](.env.example) to `.env`, set `AGENT_LLM_ENABLED=true`, and configure your provider (DeepSeek, Qwen/DashScope, OpenAI, or local Ollama; unknown remote models can also set `AGENT_LLM_INPUT_PRICE_PER_1M_USD` and `AGENT_LLM_OUTPUT_PRICE_PER_1M_USD`):
+Stop the offline backend first, copy [`.env.example`](.env.example) to `.env`, set `AGENT_LLM_ENABLED=true`, and configure your provider (DeepSeek, Qwen/DashScope, OpenAI, or local Ollama; remote billed models without built-in pricing **must set both** `AGENT_LLM_INPUT_PRICE_PER_1M_USD` and `AGENT_LLM_OUTPUT_PRICE_PER_1M_USD`):
 ```dotenv
 AGENT_LLM_ENABLED=true
 AGENT_LLM_BASE_URL=https://api.deepseek.com/v1
 AGENT_LLM_API_KEY=your-api-key
 AGENT_LLM_MODEL=deepseek-flash
 AGENT_LLM_NARRATE=true
+```
+If you ran Step 3 in the same PowerShell terminal, clear the session override before restarting the backend:
+```powershell
+Remove-Item Env:AGENT_LLM_ENABLED -ErrorAction SilentlyContinue
+uv run python -m agent_app.cli serve --host 127.0.0.1 --port 8000
 ```
 > `.env` is gitignored. Setting `AGENT_LLM_ENABLED=false` in the **process environment** skips opening `.env` completely (0 file-open attempts); if `AGENT_LLM_ENABLED=false` is only written inside `.env`, the loader reads `.env` once to inspect that flag and then stays offline.
 
