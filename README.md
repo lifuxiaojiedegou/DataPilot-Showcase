@@ -6,7 +6,7 @@
 
 Deterministic DSL execution · SHA-256 locked Docker sandbox · Independent verification · 0.0% hallucination on offline `eval-m3`
 
-[![CI](https://github.com/lifuxiaojiedegou/DataPilot-Showcase/actions/workflows/ci.yml/badge.svg)](https://github.com/lifuxiaojiedegou/DataPilot-Showcase/actions/workflows/ci.yml)
+[![CI](https://github.com/lifuxiaojiedegou/DataPilot-Showcase/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lifuxiaojiedegou/DataPilot-Showcase/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![React 19 + Vite](https://img.shields.io/badge/Frontend-React%2019%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
 [![Docker Sandbox](https://img.shields.io/badge/Sandbox-Docker%20Locked-2496ED?logo=docker&logoColor=white)](docker/sandbox/Dockerfile)
@@ -15,6 +15,8 @@ Deterministic DSL execution · SHA-256 locked Docker sandbox · Independent veri
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md)
+
+[Walkthrough](#live-walkthrough) · [Why DataPilot](#why-datapilot) · [Capabilities](#core-capabilities) · [Architecture](#system-architecture) · [Benchmarks](#verification--benchmark-results) · [Quick Start](#quick-start)
 
 </div>
 

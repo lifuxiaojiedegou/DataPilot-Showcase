@@ -1,10 +1,12 @@
 import json
+import re
 import runpy
 import shutil
 import sqlite3
 import struct
 import zlib
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -169,8 +171,17 @@ def test_graph_edges_and_trace(local_runner, tmp_path, mode, retry_count, dsl_ru
                for call in calls[1:])
 
     trace = outcome.trace_path.read_text(encoding="utf-8")
-    assert private_cell not in trace and str(tmp_path) not in trace and "c99" not in trace
     events = [json.loads(line) for line in trace.splitlines()]
+    # Valid hex IDs and digests can contain the private column marker by chance.
+    for event in deepcopy(events):
+        assert re.fullmatch(r"trace_[0-9a-f]{32}", event.pop("trace_id"))
+        assert event.pop("image_digest") in (None, IMAGE_ID)
+        for artifact in event["artifacts"] or []:
+            assert re.fullmatch(r"[0-9a-f]{64}", artifact.pop("sha256"))
+        payload = json.dumps(event, ensure_ascii=False)
+        for marker in (private_cell, str(tmp_path), "c99"):
+            assert json.dumps(marker, ensure_ascii=False)[1:-1] not in payload
+
     assert [event["event_seq"] for event in events] == list(range(1, len(events) + 1))
     assert all(event.keys() == TRACE_KEYS for event in events)
     assert all(event["run_id"] == outcome.run_id and event["trace_id"] == outcome.trace_id for event in events)
