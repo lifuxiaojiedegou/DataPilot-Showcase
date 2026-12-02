@@ -1,0 +1,121 @@
+"""Live Python generation for the existing Route B sandbox and verifier."""
+
+from agent_app.budget import ModelCallMetadata, ModelStage
+from agent_app.runtime_core.tabular import XLSX_PARSER_PROFILES
+from agent_app.schemas import Candidate, CodegenIn, HealIn
+from agent_app.schemas.common import Dataset, Failure
+
+from ._provider import _Provider
+from .client import LlmResponseFormatError
+
+_SYSTEM_PROMPT = (
+    "Generate sandbox Python implementing PythonIntent. Return only JSON {python:<source>}.\n"
+    "Define sync def run(in_dir, out_dir, context) with Path args. Each ds in context['datasets'] has ONLY keys id, sha256, sheet, parser_profile_id; "
+    "file path is in_dir / (ds['id'] + ('.xlsx' if ds['parser_profile_id']=='xlsx_ooxml_v1' else '.csv')). "
+    "Write only under out_dir; no network/subprocess; use stdlib, numpy, pandas, or matplotlib. "
+    "Raw headers use human labels (e.g. 'city','status'), NEVER c01/c08: ALWAYS read via "
+    "from runtime_core.tabular import iter_tabular_rows, source_column, source_value "
+    "(iter_tabular_rows(path, parser_profile_id=ds['parser_profile_id'], sheet=ds['sheet']) yields header then TabularCell rows; "
+    "source_column(header,'c08') resolves cNN or label to 0-based idx; source_value(cells,idx) returns text|None). "
+    "context holds run_id, attempt, datasets, profiles, intent, basis_card.\n"
+    "Implement goal, basis_card, result, invariants; use result field names as JSON keys; decimals as fixed-point strings. "
+    "Write UTF-8 result.json={output:summary} (+disclosure_audit for published_at_alignment).\n"
+    "scalar: summary={kind:'scalar',status:'ok',fields:{f:{value,unit,row_count}}} (unit=null if unspecified).\n"
+    "table: summary={kind:'table',status:'ok',total_rows,truncated}; write table.json={columns:{f:{type,unit?}},key_columns,units,rows,total_rows,truncated} (<=1000 rows, set truncated if >1000, omit null units).\n"
+    "chart: summary={kind:'chart',status:'ok',type:'bar',x,y,point_count}; write plot-data.json={type:'bar',x,y,series_column:null,unit,points}(1..1000 points; verifier renders chart.png). No other files.\n"
+    "If previous_python & error_code are given, repair without changing intent."
+)
+
+_REPAIR_DIAGNOSTICS = {
+    "SYNTAX_ERROR": "Check Python syntax and unresolved names in the candidate.",
+    "SCHEMA_INVALID": "Check the run signature and the required JSON output schema.",
+    "COLUMN_MISMATCH": "Check mapping keys against the declared fields and the sandbox column metadata.",
+    "TYPE_ERROR": "Check operand types, numeric conversions, and handling of missing values.",
+    "MISSING_OUTPUT": "Write every required artifact under out_dir.",
+    "INVARIANT_VIOLATION": "Recheck the computed values and rows against all intent invariants.",
+}
+_SAFE_FAILURE_HINTS = frozenset({
+    "Candidate did not write result.json",
+    "Candidate requires a top-level run function",
+    "NameError: Invalid syntax or unresolved name",
+    "Provider candidate failed schema validation",
+    "Python expression exceeds parser depth",
+    "Required file is missing",
+    "SyntaxError: expected <token>",
+    "SyntaxError: invalid syntax",
+    "The Python result does not match the output intent",
+    "run must accept three positional arguments",
+})
+
+
+def _datasets(datasets: list[Dataset]) -> list[dict[str, str | None]]:
+    return [
+        {
+            "id": dataset.id,
+            "parser_profile_id": dataset.parser_profile_id,
+            "sheet": dataset.sheet,
+        }
+        for dataset in datasets
+    ]
+
+
+def _repair_diagnostic(failure: Failure, previous_source: str | None) -> str:
+    # Sandbox diagnostics can originate in candidate stderr and contain source cells.
+    if failure.hint in _SAFE_FAILURE_HINTS:
+        return failure.hint
+    if failure.code == "COLUMN_MISMATCH" and previous_source:
+        key = failure.hint.removeprefix("KeyError: Required mapping key ").removesuffix(" is missing")
+        if key and key in previous_source and failure.hint == f"KeyError: Required mapping key {key} is missing":
+            return failure.hint
+    return _REPAIR_DIAGNOSTICS.get(failure.code, "Review the candidate against the intent and sandbox contract.")
+
+
+class OpenAICompatibleCodegen(_Provider):
+    def model_metadata(self, stage: ModelStage) -> ModelCallMetadata:
+        return ModelCallMetadata(
+            provider=self.settings.provider_name,
+            model_alias=self.settings.effective_codegen_model,
+            prompt_version="llm_heal_v1" if stage == "SELF_HEAL" else "llm_codegen_v1",
+            schema_version="rfc_0_2",
+            max_output_tokens=self.settings.max_output_tokens,
+            usage_source="estimated",
+        )
+
+    def _build_request_messages(self, request: CodegenIn | HealIn) -> list[dict[str, str]]:
+        if isinstance(request, HealIn):
+            failure = request.failure
+            previous_source = request.previous_candidate.python if request.previous_candidate is not None else None
+            data = {
+                "intent": request.plan.model_dump(mode="json"),
+                "datasets": _datasets(request.ctx.datasets),
+                "previous_python": previous_source,
+                "error_code": failure.code,
+                "diagnostic": _repair_diagnostic(failure, previous_source),
+            }
+        else:
+            data = {
+                "intent": request.plan.model_dump(mode="json"),
+                "datasets": _datasets(request.ctx.datasets),
+                "sdk_version": request.sdk_version,
+            }
+        return self._build_chat_messages(_SYSTEM_PROMPT, data)
+
+    def serialized_request_for_budget(self, request: CodegenIn | HealIn) -> str:
+        return self._serialize_messages(self._build_request_messages(request))
+
+    def _generate(self, messages: list[dict[str, str]]) -> Candidate:
+        try:
+            payload = self._chat_json_messages(messages, model=self.settings.effective_codegen_model)
+        except LlmResponseFormatError:
+            # Map malformed JSON responses into the bounded SCHEMA_INVALID self-heal path.
+            return Candidate.model_validate({})
+        source = payload.get("python")
+        if isinstance(source, str) and not source.strip():
+            payload["python"] = ""
+        return Candidate.model_validate(payload)
+
+    def generate_code(self, codegen_in: CodegenIn) -> Candidate:
+        return self._generate(self._build_request_messages(codegen_in))
+
+    def heal_code(self, heal_in: HealIn) -> Candidate:
+        return self._generate(self._build_request_messages(heal_in))

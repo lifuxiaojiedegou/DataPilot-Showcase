@@ -1,10 +1,12 @@
 """Local per-request accounting and budget checks for model providers."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from inspect import getattr_static
+from threading import local
 from typing import Literal
 
 from agent_app.storage.db import ModelUsageSummary, RunStore
@@ -21,7 +23,7 @@ DEFAULT_DAILY_MAX_CALLS = 100
 DEFAULT_DAILY_MAX_COST_USD = Decimal("1.00")
 MODEL_HTTP_TIMEOUT_SEC = 15.0
 
-ModelStage = Literal["PLAN", "CODEGEN", "SELF_HEAL"]
+ModelStage = Literal["PLAN", "CODEGEN", "SELF_HEAL", "NARRATE"]
 UsageSource = Literal["provider", "estimated", "offline_fixture"]
 CallStatus = Literal["succeeded", "failed", "uncertain"]
 
@@ -41,6 +43,28 @@ class TransportRetryableError(RuntimeError):
 
 class DeliveryUncertainError(RuntimeError):
     """The request may have reached the provider and may have been billed."""
+
+
+class CompatRetryableError(RuntimeError):
+    """Provider rejected an optional request parameter and recorded a compatibility fallback."""
+
+
+_ACTIVE_CALL_DEADLINE = local()
+
+
+@contextmanager
+def bind_call_deadline(deadline_monotonic: float | None) -> Iterator[None]:
+    """Bind an absolute monotonic deadline for outgoing model requests on the current thread."""
+    previous = getattr(_ACTIVE_CALL_DEADLINE, "value", None)
+    _ACTIVE_CALL_DEADLINE.value = deadline_monotonic
+    try:
+        yield
+    finally:
+        _ACTIVE_CALL_DEADLINE.value = previous
+
+
+def get_active_call_deadline() -> float | None:
+    return getattr(_ACTIVE_CALL_DEADLINE, "value", None)
 
 
 @dataclass(frozen=True)

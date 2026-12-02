@@ -150,12 +150,31 @@ export default function App() {
   const sseTotalAttachCountRef = useRef<Record<string, number>>({});
   const lastEventSeqRef = useRef<Record<string, number>>({});
   const sseRetryTimerRef = useRef<number | null>(null);
+  const narrationPollTimerRef = useRef<number | null>(null);
+  const healthRef = useRef<HealthStatus | null>(null);
   const quickUploadRef = useRef<HTMLInputElement | null>(null);
   const scrollBottomRef = useRef<HTMLDivElement | null>(null);
   const topTitleInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
+    healthRef.current = health;
+  }, [health]);
+
+  useEffect(() => {
+    return () => {
+      if (narrationPollTimerRef.current !== null) {
+        window.clearTimeout(narrationPollTimerRef.current);
+        narrationPollTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     activeSessionIdRef.current = sessionId;
+    if (narrationPollTimerRef.current !== null) {
+      window.clearTimeout(narrationPollTimerRef.current);
+      narrationPollTimerRef.current = null;
+    }
     if (sessionId) {
       saveActiveSessionId(sessionId);
     }
@@ -404,6 +423,36 @@ export default function App() {
             setActiveRunId((prev) => (prev === runId ? null : prev));
             setActiveRunSessionId((prev) => (prev === sid ? null : prev));
             safeRefreshSession(sid, { forceDetailIds: [runId], allowSseAutoAttach: false });
+            // Post-publication narration runs asynchronously after slot release; poll briefly until ready.
+            if (healthRef.current?.llm?.enabled && healthRef.current?.llm?.narrate) {
+              const delays = [1200, 2000, 3000, 4000];
+              const pollNarration = (step: number) => {
+                if (step >= delays.length || activeSessionIdRef.current !== sid) return;
+                if (narrationPollTimerRef.current !== null) {
+                  window.clearTimeout(narrationPollTimerRef.current);
+                }
+                narrationPollTimerRef.current = window.setTimeout(async () => {
+                  narrationPollTimerRef.current = null;
+                  if (activeSessionIdRef.current !== sid) return;
+                  try {
+                    const detail = await getRunDetail(sid, runId);
+                    if (activeSessionIdRef.current !== sid) return;
+                    setRunDetails((prev) => ({ ...prev, [runId]: detail }));
+                    if (
+                      detail.narration ||
+                      detail.status !== 'SUCCEEDED' ||
+                      !detail.verification_level
+                    ) {
+                      return;
+                    }
+                  } catch {
+                    return;
+                  }
+                  pollNarration(step + 1);
+                }, delays[step]);
+              };
+              pollNarration(0);
+            }
           }
           void refreshHealth();
         },
@@ -1210,6 +1259,7 @@ export default function App() {
             datasets={datasets}
             selectedDatasetIds={selectedDatasetIds}
             scenarios={scenarios}
+            llmInfo={health?.llm ?? null}
             uploading={uploading}
             profilingId={profilingId}
             dataError={dataError}

@@ -19,6 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agent_app.api.app import create_app
+from agent_app.llm import LlmSettings
 from agent_app.sandbox.collector import collect_outputs
 from agent_app.sandbox.executor import RunResult
 from agent_app.schemas import Candidate, OutputSpec, ResultField
@@ -129,7 +130,8 @@ def setup(tmp_path, monkeypatch):
     executor = LocalExecutor(store, tmp_path, entry)
 
     def app_factory():
-        return create_app(store=store, executor=executor, data_root=tmp_path, image_id=IMAGE)
+        return create_app(store=store, executor=executor, data_root=tmp_path, image_id=IMAGE,
+                          llm_settings=LlmSettings())
 
     return app_factory, store, executor
 
@@ -231,6 +233,7 @@ def test_health_sessions_and_cors(api):
         "rag_available": True, "rag_enabled_default": False,
         "mcp_endpoint": "http://testserver/mcp",
         "mcp_tools": ["profile_dataset", "run_dsl_metric", "list_financial_metrics"],
+        "llm": LlmSettings().to_public_dict(),
     }
     session, headers = _session(client, title="Q4 订单分析")
     automatic = _ok(client.post("/api/sessions"), 201)

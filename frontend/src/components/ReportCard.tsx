@@ -8,6 +8,7 @@ import {
   Loader2,
   RefreshCw,
   ShieldAlert,
+  Sparkles,
   User,
   XCircle,
 } from 'lucide-react';
@@ -363,6 +364,19 @@ export default function ReportCard({
         {/* Executive Summary & Trust Badges */}
         {isCompletedAnswer(answer) && (
           <>
+            {run?.narration?.text && (
+              <div className="dp-narration-box" aria-label="AI 业务解读">
+                <div className="dp-narration-head">
+                  <Sparkles size={13} />
+                  <span>AI 解读 · 基于已验核数据</span>
+                  {run.narration.model && (
+                    <span className="dp-narration-model">{run.narration.model}</span>
+                  )}
+                </div>
+                <p className="dp-narration-text">{run.narration.text}</p>
+              </div>
+            )}
+
             <div className="dp-summary-blocks">
               {answer.blocks.map((block, idx) => (
                 <p key={block.claim_id} className="dp-summary-line">

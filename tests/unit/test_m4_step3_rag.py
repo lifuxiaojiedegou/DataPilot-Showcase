@@ -14,7 +14,6 @@ from pathlib import Path
 from unittest.mock import call, patch
 
 import pytest
-from chromadb.api.models.Collection import Collection
 from fastapi.testclient import TestClient
 
 from agent_app.api.app import create_app
@@ -26,7 +25,10 @@ from agent_app.rag.dictionary import (
     RagHit,
     RagQueryError,
     RagStartupError,
+    _import_chromadb,
 )
+_import_chromadb()
+from chromadb.api.models.Collection import Collection
 from agent_app.storage.db import RunStore
 from test_m4_step2_api import (
     IMAGE,

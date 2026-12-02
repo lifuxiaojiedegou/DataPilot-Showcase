@@ -1,3 +1,14 @@
+export interface LlmPublicInfo {
+  enabled: boolean;
+  mode: 'offline_demo' | 'live_llm';
+  provider: string;
+  model: string | null;
+  codegen_model: string | null;
+  narrate: boolean;
+  base_url_host: string | null;
+  has_api_key: boolean;
+}
+
 export interface HealthStatus {
   status: string;
   ready: boolean;
@@ -8,6 +19,7 @@ export interface HealthStatus {
   rag_enabled_default: boolean;
   mcp_endpoint: string;
   mcp_tools: string[];
+  llm?: LlmPublicInfo;
 }
 
 export interface SessionInfo {
@@ -260,12 +272,20 @@ export interface RowEvidenceResult {
   model_call_count: 0;
 }
 
+export interface NarrationView {
+  text: string;
+  model: string;
+  grounded: boolean;
+  created_at_utc: string;
+}
+
 export interface RunDetailResponse extends RunSummaryView {
   answer: CompletedAnswer | BoundaryAnswer | null;
   row_evidence: RowEvidenceResult | null;
   pending_interrupt: PendingInterruptView | null;
   manifest: ResultManifest | null;
   basis_card: BasisCard | null;
+  narration?: NarrationView | null;
   replay_summary: Record<string, unknown> | null;
   artifacts: ArtifactMeta[];
   stale_inputs: boolean;

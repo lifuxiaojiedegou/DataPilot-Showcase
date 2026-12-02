@@ -186,6 +186,7 @@ def health(request: Request):
         "slot_busy": busy, "active_run_id": active_run_id, "rag_available": rag_available, "rag_enabled_default": False,
         "mcp_endpoint": f"{str(request.base_url).rstrip('/')}/mcp" if mcp_enabled else None,
         "mcp_tools": ["profile_dataset", "run_dsl_metric", "list_financial_metrics"] if mcp_enabled else [],
+        "llm": getattr(request.app.state, "llm_info", {"enabled": False, "mode": "offline_demo"}),
     }
 
 

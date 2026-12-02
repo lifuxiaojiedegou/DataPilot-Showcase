@@ -18,6 +18,10 @@ from starlette.types import Receive, Scope, Send
 
 from agent_app import config
 from agent_app.interactive.runtime import ExecutionSlotBusyError, InteractiveRuntime, PendingClarificationError
+from agent_app.llm import (
+    LlmSettings, OpenAICompatibleClient, OpenAICompatibleCodegen, OpenAICompatiblePlanner,
+    PostPublicationNarrator, build_budget_config, load_llm_settings,
+)
 from agent_app.rag.dictionary import DEFAULT_ASSETS_DIR, DEFAULT_INDEX_DIR, DictionaryRetriever, RagQueryError, RagStartupError
 from agent_app.sandbox.executor import SandboxExecutor, SandboxInfraError, SandboxRunnerError
 from agent_app.sandbox.smoke import docker_client, resolve_trusted_image
@@ -79,11 +83,13 @@ def create_app(
     enable_mcp: bool = True,
     extra_lifespan=None,
     mcp_app=None,
+    llm_settings: LlmSettings | None = None,
 ) -> FastAPI:
     root = Path(data_root or config.RUNTIME_ROOT).absolute()
     store = runtime.store if runtime is not None else (
         store if store is not None else executor.store if executor is not None else RunStore(root / "db.sqlite")
     )
+    effective_llm = load_llm_settings() if runtime is None and llm_settings is None else llm_settings
     app_ref: dict[str, FastAPI] = {}
     mcp_server = None
     mounted_mcp_app = mcp_app if enable_mcp else None
@@ -121,11 +127,22 @@ def create_app(
                             runtime_index_dir=root / "rag_runtime_index",
                         )
                         stack.push_async_callback(run_in_threadpool, retriever.close)
+                    if effective_llm is not None and effective_llm.enabled:
+                        llm_client = OpenAICompatibleClient(effective_llm)
+                        stack.push_async_callback(run_in_threadpool, llm_client.close)
+                        provider_options = {
+                            "planner": OpenAICompatiblePlanner(llm_client, effective_llm),
+                            "codegen": OpenAICompatibleCodegen(llm_client, effective_llm),
+                            "narrator": PostPublicationNarrator(llm_client, effective_llm)
+                            if effective_llm.narrate else None,
+                            "budget_config": build_budget_config(effective_llm),
+                        }
+                    else:
+                        provider_options = {"planner": InteractiveDemoPlanner(), "codegen": InteractiveDemoCodegen()}
                     active = InteractiveRuntime(
-                        executor=sandbox, store=store, image_id=digest, planner=InteractiveDemoPlanner(),
-                        codegen=InteractiveDemoCodegen(), checkpoint_db_path=root / "checkpoints.sqlite",
+                        executor=sandbox, store=store, image_id=digest, checkpoint_db_path=root / "checkpoints.sqlite",
                         published_root=root / "published", logs_root=root / "logs", inputs_root=root / "inputs",
-                        rag_retriever=retriever,
+                        rag_retriever=retriever, **provider_options,
                     )
                 app.state.runtime = active
                 stack.push_async_callback(run_in_threadpool, active.close)
@@ -161,6 +178,9 @@ def create_app(
     app = FastAPI(lifespan=lifespan)
     app_ref["app"] = app
     app.state.runtime = runtime
+    app.state.llm_info = (
+        effective_llm.to_public_dict() if effective_llm is not None else {"enabled": False, "mode": "offline_demo"}
+    )
     app.state.image_id = image_id
     app.state.mcp_enabled = mounted_mcp_app is not None
     app.state.mcp_running = False

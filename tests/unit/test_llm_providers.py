@@ -1,0 +1,464 @@
+"""Live provider integration over mock HTTP and the local sandbox entrypoint."""
+
+import json
+import runpy
+from decimal import Decimal
+from threading import Event, Thread
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from agent_app.api import app as api_module
+from agent_app.api.scenarios import InteractiveDemoPlanner
+from agent_app.budget import MAX_CALL_INPUT_TOKENS, estimate_tokens_upper_bound
+from agent_app.llm import LlmSettings, OpenAICompatibleClient, OpenAICompatiblePlanner
+from agent_app.schemas import Column, Context, Dataset, PlanIn
+from agent_app.storage.db import RunStore
+
+from test_m4_step2_api import IMAGE, REPO, LocalExecutor, _events, _ok, _session, _submit, _upload
+
+
+SECRET_CELL = "SECRET_CUSTOMER_NAME_42"
+API_KEY = "sk-mock-providers-credentials"
+CUSTOM_CSV = f"customer_name,amount\n{SECRET_CELL},14\nsecond_customer,32\n".encode()
+PYTHON_CODE = """\
+import csv
+import json
+
+def run(in_dir, out_dir, context):
+    with (in_dir / 'custom_sales.csv').open(encoding='utf-8-sig', newline='') as source:
+        amounts = [int(row['amount']) for row in csv.DictReader(source)]
+    spread = max(amounts) - min(amounts)
+    output = {'kind': 'scalar', 'status': 'ok', 'fields': {
+        'spread': {'value': spread, 'unit': None, 'row_count': len(amounts)},
+    }}
+    (out_dir / 'result.json').write_text(json.dumps({'output': output}), encoding='utf-8')
+"""
+
+
+def _output(source, field, source_field):
+    return {
+        "kind": "scalar", "source": source, "key_columns": [], "order_by": [], "chart": None,
+        "fields": [{
+            "field": field, "source_field": source_field, "type": "integer", "unit": None, "nullable": False,
+        }],
+    }
+
+
+def _dsl_plan(column="c02"):
+    return {
+        "route": "dsl",
+        "steps": [{
+            "id": "totals", "op": "aggregate", "inputs": ["custom_sales"], "columns": [column],
+            "options": {"group_by": [], "aggregations": [{
+                "output": "total", "reducer": "sum", "column": column,
+                "count_mode": None, "filters": [], "quantile": None,
+            }]},
+        }],
+        "result": _output("totals", "total", "total"),
+        "boundary": None,
+    }
+
+
+def _python_intent(approval):
+    return {
+        "route": "python", "goal": "Compute the observed range of amount.",
+        "outside_dsl_reason": "custom_spread_calculation", "approval_id": approval,
+        "result": _output("custom_sales", "spread", "amount"),
+        "basis_card": {
+            "filters": [], "deduplication": None, "alignment": None, "denominator": None,
+            "annualization_k": None, "warning_codes": [],
+        },
+        "invariants": ["finite_numbers", "non_negative"],
+    }
+
+
+@pytest.fixture
+def harness(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO / "src" / "agent_app"))
+    entry = runpy.run_path(str(REPO / "docker" / "sandbox" / "entrypoint.py"))["main"]
+    monkeypatch.setitem(entry.__globals__, "prepare_matplotlib", lambda: None)
+    store = RunStore(tmp_path / "runs.sqlite")
+    executor = LocalExecutor(store, tmp_path, entry)
+    calls, clients = [], []
+    settings = LlmSettings(
+        enabled=True,
+        api_key=API_KEY,
+        model="test-plan",
+        codegen_model="test-code",
+        narrate=False,
+        input_price_per_1m_usd=Decimal("0.30"),
+        output_price_per_1m_usd=Decimal("1.20"),
+    )
+
+    def create(handler, *, llm_settings=settings, raw_handler=None):
+        def send(request):
+            assert request.headers["Authorization"] == f"Bearer {API_KEY}"
+            raw = request.content.decode()
+            assert SECRET_CELL not in raw
+            assert API_KEY not in raw
+            body = json.loads(raw)
+            data = json.loads(body["messages"][1]["content"])
+            calls.append((body, data))
+            if raw_handler is not None:
+                return raw_handler(body, data)
+            reply = handler(body, data)
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": json.dumps(reply)}}],
+                "usage": {"prompt_tokens": 321, "completion_tokens": 79},
+            })
+
+        def make_client(effective):
+            client = OpenAICompatibleClient(effective, transport=httpx.MockTransport(send))
+            clients.append(client)
+            return client
+
+        monkeypatch.setattr(api_module, "OpenAICompatibleClient", make_client)
+        return api_module.create_app(
+            store=store, executor=executor, data_root=tmp_path, image_id=IMAGE,
+            enable_mcp=False, enable_rag=False, llm_settings=llm_settings,
+        )
+
+    yield create, store, calls, clients
+    for path in tmp_path.glob("*.sqlite*"):
+        assert API_KEY.encode() not in path.read_bytes()
+
+
+def _upload_custom(client):
+    session, headers = _session(client)
+    _ok(_upload(client, headers, CUSTOM_CSV, dataset_id="custom_sales", filename="custom_sales.csv"), 201)
+    return session, headers
+
+
+def _assert_published(client, headers, run_id, level):
+    terminal = _events(client, run_id, headers)[-1]
+    assert terminal["status"] == "SUCCEEDED", terminal
+    detail = _ok(client.get(f"/api/runs/{run_id}", headers=headers))
+    assert detail["verification_level"] == detail["manifest"]["verification_level"] == level
+    return detail
+
+
+def _assert_usage(store, run_id, stages):
+    rows = store.get_run_model_usage(run_id)["rows"]
+    assert [row["stage"] for row in rows] == stages
+    for row in rows:
+        assert (row["usage_source"], row["input_tokens"], row["output_tokens"]) == ("provider", 321, 79)
+
+
+def test_custom_csv_publishes_verified_dsl_with_provider_usage(harness):
+    create, store, calls, _ = harness
+
+    def plan(body, data):
+        assert body["model"] == "test-plan"
+        assert estimate_tokens_upper_bound(json.dumps(body["messages"], ensure_ascii=False)) < MAX_CALL_INPUT_TOKENS
+        assert data["question"] == "Sum the amount."
+        assert "amount" in {column["label"] for column in data["available_columns"]}
+        return _dsl_plan()
+
+    with TestClient(create(plan)) as client:
+        _, headers = _upload_custom(client)
+        run = _ok(_submit(client, headers, "Sum the amount.", ["custom_sales"]), 202)
+        detail = _assert_published(client, headers, run["run_id"], "verified_dsl")
+        assert detail["manifest"]["metrics"][0]["canonical_value"] == "46"
+    assert len(calls) == 1
+    _assert_usage(store, run["run_id"], ["PLAN"])
+
+
+def test_invalid_column_retries_with_feedback(harness):
+    create, store, calls, _ = harness
+
+    def plan(_body, data):
+        if len(calls) == 1:
+            assert not data.get("retry_feedback")
+            return _dsl_plan("c99")
+        assert data["retry_index"] == 1
+        assert data["retry_feedback"].startswith("COLUMN_MISMATCH:")
+        return _dsl_plan()
+
+    with TestClient(create(plan)) as client:
+        _, headers = _upload_custom(client)
+        run = _ok(_submit(client, headers, "Sum the amount.", ["custom_sales"]), 202)
+        _assert_published(client, headers, run["run_id"], "verified_dsl")
+    assert len(calls) == 2
+    _assert_usage(store, run["run_id"], ["PLAN", "PLAN"])
+
+
+def test_clarification_interrupt_resumes_with_selected_option(harness):
+    create, store, calls, _ = harness
+    options = [{"id": "total", "label": "Total", "impact": "Use the sum of observed amounts."}]
+
+    def plan(_body, data):
+        if len(calls) == 1:
+            return {
+                "route": "decision", "decision": {"status": "clarification", "reason_code": "ambiguous_metric"},
+                "detail_ids": ["metric"], "clarification_options": options,
+            }
+        assert data["turn_context"]["confirmed_clarifications"] == {"metric": "total"}
+        return _dsl_plan()
+
+    with TestClient(create(plan)) as client:
+        session, headers = _upload_custom(client)
+        run = _ok(_submit(client, headers, "Which is best?", ["custom_sales"]), 202)
+        events = _events(client, run["run_id"], headers)
+        assert events[-1]["status"] == "PAUSED"
+        prompt, = [event["payload"] for event in events if event["event_type"] == "clarification"]
+        assert prompt["options"] == options
+        resumed = _ok(client.post(f"/api/threads/{session['thread_id']}/resume", headers=headers, json={
+            "interrupt_id": prompt["interrupt_id"], "selected_option": "total",
+        }), 202)
+        _assert_published(client, headers, resumed["run_id"], "verified_dsl")
+    assert len(calls) == 2
+    _assert_usage(store, resumed["run_id"], ["PLAN"])
+
+
+def test_python_codegen_heals_without_leaking_runtime_cell_values(harness):
+    create, store, calls, _ = harness
+    buggy = (
+        "def run(in_dir, out_dir, context):\n"
+        "    with (in_dir / 'custom_sales.csv').open(encoding='utf-8') as source:\n"
+        "        source.readline()\n"
+        "        raise ValueError(source.readline())\n"
+    )
+
+    def respond(body, data):
+        if body["model"] == "test-plan":
+            assert data["python_approval_id"].startswith("approval_run_")
+            return _python_intent(data["python_approval_id"])
+        assert body["model"] == "test-code"
+        assert data["intent"]["result"]["fields"][0]["field"] == "spread"
+        if len(calls) == 2:
+            return {"python": buggy}
+        assert data["previous_python"] == buggy
+        assert data["error_code"] == "TYPE_ERROR"
+        assert data["diagnostic"]
+        return {"python": PYTHON_CODE}
+
+    with TestClient(create(respond)) as client:
+        _, headers = _upload_custom(client)
+        run = _ok(_submit(client, headers, "Compute the range of amount via Python.", ["custom_sales"],
+                          authorize_python=True), 202)
+        detail = _assert_published(client, headers, run["run_id"], "sandbox_audited")
+        assert detail["manifest"]["metrics"][0]["canonical_value"] == "18"
+    assert len(calls) == 3
+    _assert_usage(store, run["run_id"], ["PLAN", "CODEGEN", "SELF_HEAL"])
+
+
+def test_live_health_is_public_and_http_client_closes(harness, caplog):
+    create, _, calls, clients = harness
+    with TestClient(create(lambda *_: pytest.fail("Health must not call the model"))) as client:
+        response = client.get("/api/health")
+        llm = _ok(response)["llm"]
+        assert llm["mode"] == "live_llm"
+        assert llm["model"] == "test-plan"
+        assert llm["codegen_model"] == "test-code"
+        assert llm["has_api_key"] is True
+        assert "api_key" not in llm
+        assert API_KEY not in response.text
+    llm_client, = clients
+    assert llm_client._client.is_closed
+    assert calls == []
+    assert API_KEY not in caplog.text
+
+
+def test_explicitly_disabled_environment_keeps_offline_providers(harness, monkeypatch):
+    create, _, calls, clients = harness
+    monkeypatch.setenv("AGENT_LLM_ENABLED", "false")
+    app = create(lambda *_: pytest.fail("Offline app must not call the model"), llm_settings=None)
+    with TestClient(app) as client:
+        assert _ok(client.get("/api/health"))["llm"]["mode"] == "offline_demo"
+        assert isinstance(app.state.runtime.planner, InteractiveDemoPlanner)
+    assert calls == clients == []
+
+
+def test_compat_fallback_enforces_daily_budget_and_deadline(harness):
+    create, store, calls, _ = harness
+
+    # H1a: daily_max_calls=1 blocks second POST on HTTP 400 compat fallback
+    def compat_400(body, _data):
+        if "thinking" in body:
+            return httpx.Response(400, json={"error": {"message": "unknown field: thinking"}})
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": json.dumps(_dsl_plan())}}],
+            "usage": {"prompt_tokens": 200, "completion_tokens": 60},
+        })
+
+    one_call_settings = LlmSettings(
+        enabled=True,
+        api_key=API_KEY,
+        model="deepseek-flash",
+        narrate=False,
+        daily_max_calls=1,
+    )
+    with TestClient(create(None, llm_settings=one_call_settings, raw_handler=compat_400)) as client:
+        _, headers = _upload_custom(client)
+        run = _ok(_submit(client, headers, "Sum the amount.", ["custom_sales"]), 202)
+        terminal = _events(client, run["run_id"], headers)[-1]
+        assert terminal["status"] == "FAILED"
+        assert terminal["payload"]["reason_code"] == "BUDGET_EXHAUSTED"
+    assert len(calls) == 1
+    assert len(store.get_run_model_usage(run["run_id"])["rows"]) == 1
+
+    # H1b: delayed HTTP 400 past timeout never dispatches a second POST after unblocking
+    calls.clear()
+    release = Event()
+    entered = Event()
+
+    def delayed_400(body, _data):
+        entered.set()
+        release.wait(timeout=5.0)
+        return httpx.Response(400, json={"error": {"message": "unknown field: thinking"}})
+
+    fast_timeout_settings = LlmSettings(
+        enabled=True,
+        api_key=API_KEY,
+        model="deepseek-flash",
+        narrate=False,
+        timeout_sec=0.2,
+        daily_max_calls=10,
+    )
+    with TestClient(create(None, llm_settings=fast_timeout_settings, raw_handler=delayed_400)) as client:
+        _, headers = _upload_custom(client)
+        run = _ok(_submit(client, headers, "Sum the amount.", ["custom_sales"]), 202)
+        assert entered.wait(timeout=3.0)
+        terminal = _events(client, run["run_id"], headers)[-1]
+        assert terminal["status"] == "FAILED"
+        release.set()
+    assert len(calls) == 1
+
+
+def test_budget_precheck_counts_full_serialized_prompt_messages(harness):
+    create, _, calls, _ = harness
+    # M2: Construct a wide CSV whose PlanIn + system prompt + financial metrics exceeds 6,000 bytes
+    wide_cols = [f"very_long_business_metric_column_name_{i:02d}" for i in range(45)]
+    wide_csv = (",".join(wide_cols) + "\n" + ",".join("1" for _ in wide_cols) + "\n").encode()
+
+    with TestClient(create(lambda *_: pytest.fail("Oversized prompt must be blocked before HTTP"))) as client:
+        _, headers = _session(client)
+        _ok(_upload(client, headers, wide_csv, dataset_id="wide_sales", filename="wide_sales.csv"), 201)
+        run = _ok(_submit(client, headers, "Sum column 1.", ["wide_sales"]), 202)
+        terminal = _events(client, run["run_id"], headers)[-1]
+        assert terminal["status"] == "FAILED"
+        assert terminal["payload"]["reason_code"] == "BUDGET_EXHAUSTED"
+    assert calls == []
+
+
+def test_multi_field_clarification_omits_single_select_options_and_resumes(harness):
+    create, _, calls, _ = harness
+
+    def plan(_body, data):
+        if len(calls) == 1:
+            return {
+                "route": "decision",
+                "decision": {"status": "clarification", "reason_code": "ambiguous_metric"},
+                "detail_ids": ["metric_a", "metric_b"],
+                "clarification_options": [{"id": "opt1", "label": "Single", "impact": "Invalid for 2 fields"}],
+            }
+        assert data["turn_context"]["confirmed_clarifications"] == {"metric_a": "gross", "metric_b": "net"}
+        return _dsl_plan()
+
+    with TestClient(create(plan)) as client:
+        session, headers = _upload_custom(client)
+        run = _ok(_submit(client, headers, "Which is best?", ["custom_sales"]), 202)
+        events = _events(client, run["run_id"], headers)
+        assert events[-1]["status"] == "PAUSED"
+        prompt, = [e["payload"] for e in events if e["event_type"] == "clarification"]
+        assert prompt["clarification_fields"] == ["metric_a", "metric_b"]
+        assert prompt["options"] == []
+        resumed = _ok(client.post(f"/api/threads/{session['thread_id']}/resume", headers=headers, json={
+            "interrupt_id": prompt["interrupt_id"],
+            "clarifications": {"metric_a": "gross", "metric_b": "net"},
+        }), 202)
+        _assert_published(client, headers, resumed["run_id"], "verified_dsl")
+
+
+def test_stale_timed_out_plan_cannot_overwrite_new_run_clarification_options():
+    # M7: Late response from run_old must not overwrite run_new's options for identical (question, fields)
+    settings = LlmSettings(
+        enabled=True,
+        base_url="http://127.0.0.1:11434/v1",
+        model="local-plan",
+        narrate=False,
+    )
+    old_entered = Event()
+    release_old = Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        data = json.loads(body["messages"][1]["content"])
+        ds_id = data["datasets"][0]["id"]
+        if ds_id == "ds_old":
+            old_entered.set()
+            release_old.wait(timeout=5.0)
+            opts = [{"id": "old_opt", "label": "Old", "impact": "Stale"}]
+        else:
+            opts = [{"id": "new_opt", "label": "New", "impact": "Fresh"}]
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": json.dumps({
+                "route": "decision",
+                "decision": {"status": "clarification", "reason_code": "ambiguous_metric"},
+                "detail_ids": ["metric"],
+                "clarification_options": opts,
+            })}}],
+        })
+
+    def make_plan_in(run_id: str, ds_id: str) -> PlanIn:
+        return PlanIn(
+            ctx=Context(
+                run_id=run_id,
+                datasets=[Dataset(id=ds_id, sha256="a" * 64, sheet=None, parser_profile_id="csv_utf8_v1")],
+                policy_id="m1",
+                remaining_ms=10_000,
+                plan_retry_count=0,
+                heal_count=0,
+            ),
+            question="Which metric?",
+            catalog_id="cat",
+            available_columns=[
+                Column(id="c01", label="amount", kind="decimal", dataset_id=ds_id, nullable=False, null_count=0, parse_errors=0),
+            ],
+        )
+
+    with OpenAICompatibleClient(settings, transport=httpx.MockTransport(handler)) as client:
+        planner = OpenAICompatiblePlanner(client, settings)
+        t_old = Thread(target=planner.propose_plan, args=(make_plan_in("run_old", "ds_old"),))
+        t_old.start()
+        assert old_entered.wait(timeout=3.0)
+        planner.propose_plan(make_plan_in("run_new", "ds_new"))
+        release_old.set()
+        t_old.join(timeout=3.0)
+        new_opts = planner.clarification_options("Which metric?", ["metric"], run_id="run_new")
+        old_opts = planner.clarification_options("Which metric?", ["metric"], run_id="run_old")
+    assert [o.id for o in new_opts] == ["new_opt"]
+    assert [o.id for o in old_opts] == ["old_opt"]
+
+
+def test_codegen_malformed_json_enters_self_heal_instead_of_provider_error(harness):
+    # M8: Malformed JSON in CODEGEN maps to SCHEMA_INVALID -> SELF_HEAL
+    create, store, calls, _ = harness
+
+    def raw_respond(body, data):
+        if body["model"] == "test-plan":
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": json.dumps(_python_intent(data["python_approval_id"]))}}],
+                "usage": {"prompt_tokens": 321, "completion_tokens": 79},
+            })
+        if len(calls) == 2:
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "not valid json {broken"}}],
+                "usage": {"prompt_tokens": 321, "completion_tokens": 79},
+            })
+        assert data["error_code"] == "SCHEMA_INVALID"
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": json.dumps({"python": PYTHON_CODE})}}],
+            "usage": {"prompt_tokens": 321, "completion_tokens": 79},
+        })
+
+    with TestClient(create(None, raw_handler=raw_respond)) as client:
+        _, headers = _upload_custom(client)
+        run = _ok(_submit(client, headers, "Compute the range of amount via Python.", ["custom_sales"],
+                          authorize_python=True), 202)
+        detail = _assert_published(client, headers, run["run_id"], "sandbox_audited")
+        assert detail["manifest"]["metrics"][0]["canonical_value"] == "18"
+    assert len(calls) == 3
+    _assert_usage(store, run["run_id"], ["PLAN", "CODEGEN", "SELF_HEAL"])

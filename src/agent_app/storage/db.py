@@ -114,7 +114,7 @@ CREATE TABLE IF NOT EXISTS model_usage (
     usage_id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
     utc_day TEXT NOT NULL,
-    stage TEXT NOT NULL CHECK (stage IN ('PLAN', 'CODEGEN', 'SELF_HEAL')),
+    stage TEXT NOT NULL CHECK (stage IN ('PLAN', 'CODEGEN', 'SELF_HEAL', 'NARRATE')),
     attempt INTEGER NOT NULL CHECK (attempt > 0),
     transport_retry INTEGER NOT NULL CHECK (transport_retry IN (0, 1)),
     provider TEXT NOT NULL,
@@ -150,6 +150,7 @@ _DATASET_METADATA = {
 _RUN_METADATA_COLUMNS = (
     "published_dir", "thread_id", "question", "parent_run_id", "route",
     "verification_level", "outcome_kind", "answer_json", "trace_path", "rag_sources_json",
+    "narration_json",
 )
 
 
@@ -197,6 +198,7 @@ class RunMetadata(TypedDict, total=False):
     answer_json: str | None
     trace_path: str | Path | None
     rag_sources_json: str | None
+    narration_json: str | None
 
 
 class RunStore:
@@ -233,29 +235,50 @@ class RunStore:
                 "CREATE INDEX IF NOT EXISTS idx_runs_session_id ON runs (session_id, created_at_utc, run_id)"
             )
             usage_columns = {row["name"] for row in connection.execute("PRAGMA table_info(model_usage)")}
-            if "input_tokens_observed" not in usage_columns:
+            usage_ddl_row = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'model_usage'"
+            ).fetchone()
+            usage_ddl = usage_ddl_row["sql"] if usage_ddl_row is not None else ""
+            if "input_tokens_observed" not in usage_columns or "'NARRATE'" not in usage_ddl:
                 connection.execute("ALTER TABLE model_usage RENAME TO model_usage_legacy")
                 connection.execute(_MODEL_USAGE_TABLE)
-                connection.execute(
-                    """
-                    INSERT INTO model_usage (
-                        usage_id, run_id, utc_day, stage, attempt, transport_retry, provider, model_alias,
-                        prompt_version, schema_version, pricing_version, usage_source, input_tokens,
-                        output_tokens, input_tokens_observed, output_tokens_observed, cost_usd,
-                        billed, status, created_at_utc
-                    )
-                    SELECT usage_id, run_id, utc_day, stage, attempt, transport_retry, provider, model_alias,
-                           prompt_version, schema_version, pricing_version, usage_source, input_tokens,
-                           output_tokens, observed, observed, cost_usd, billed, status, created_at_utc
-                    FROM (
-                        SELECT *, status != 'uncertain' AND (
-                            usage_source IN ('provider', 'offline_fixture')
-                            OR (status = 'failed' AND billed = 0 AND input_tokens = 0 AND output_tokens = 0)
-                        ) AS observed
+                if "input_tokens_observed" in usage_columns:
+                    connection.execute(
+                        """
+                        INSERT INTO model_usage (
+                            usage_id, run_id, utc_day, stage, attempt, transport_retry, provider, model_alias,
+                            prompt_version, schema_version, pricing_version, usage_source, input_tokens,
+                            output_tokens, input_tokens_observed, output_tokens_observed, cost_usd,
+                            billed, status, created_at_utc
+                        )
+                        SELECT usage_id, run_id, utc_day, stage, attempt, transport_retry, provider, model_alias,
+                               prompt_version, schema_version, pricing_version, usage_source, input_tokens,
+                               output_tokens, input_tokens_observed, output_tokens_observed, cost_usd,
+                               billed, status, created_at_utc
                         FROM model_usage_legacy
+                        """
                     )
-                    """
-                )
+                else:
+                    connection.execute(
+                        """
+                        INSERT INTO model_usage (
+                            usage_id, run_id, utc_day, stage, attempt, transport_retry, provider, model_alias,
+                            prompt_version, schema_version, pricing_version, usage_source, input_tokens,
+                            output_tokens, input_tokens_observed, output_tokens_observed, cost_usd,
+                            billed, status, created_at_utc
+                        )
+                        SELECT usage_id, run_id, utc_day, stage, attempt, transport_retry, provider, model_alias,
+                               prompt_version, schema_version, pricing_version, usage_source, input_tokens,
+                               output_tokens, observed, observed, cost_usd, billed, status, created_at_utc
+                        FROM (
+                            SELECT *, status != 'uncertain' AND (
+                                usage_source IN ('provider', 'offline_fixture')
+                                OR (status = 'failed' AND billed = 0 AND input_tokens = 0 AND output_tokens = 0)
+                            ) AS observed
+                            FROM model_usage_legacy
+                        )
+                        """
+                    )
                 connection.execute("DROP TABLE model_usage_legacy")
             for statement in _MODEL_USAGE_INDEXES:
                 connection.execute(statement)
@@ -921,7 +944,7 @@ class RunStore:
                         AND runs.dataset_id IS excluded.dataset_id
                         AND runs.dataset_version IS excluded.dataset_version)
                     OR (runs.thread_id IS NOT NULL AND runs.status = 'RUNNING'
-                        AND runs.attempt = excluded.attempt AND runs.container_id IS NULL AND runs.staging_dir IS NULL
+                        AND runs.attempt <= excluded.attempt AND runs.container_id IS NULL AND runs.staging_dir IS NULL
                         AND excluded.staging_dir IS NOT NULL AND (runs.dataset_id IS NULL OR (
                             runs.dataset_id IS excluded.dataset_id AND runs.dataset_version IS excluded.dataset_version
                         )))
@@ -1109,17 +1132,19 @@ class RunStore:
         answer_json: str | None = None,
         trace_path: str | Path | None = None,
         rag_sources_json: str | None = None,
+        narration_json: str | None = None,
     ) -> None:
         update = connection.execute(
             """
             UPDATE runs SET route = COALESCE(?, route), verification_level = COALESCE(?, verification_level),
                 outcome_kind = COALESCE(?, outcome_kind), answer_json = COALESCE(?, answer_json),
                 trace_path = COALESCE(?, trace_path), rag_sources_json = COALESCE(?, rag_sources_json),
+                narration_json = COALESCE(?, narration_json),
                 updated_at_utc = ?
             WHERE run_id = ?
             """,
             (route, verification_level, outcome_kind, answer_json,
-             str(trace_path) if trace_path is not None else None, rag_sources_json, _utc_now(), run_id),
+             str(trace_path) if trace_path is not None else None, rag_sources_json, narration_json, _utc_now(), run_id),
         )
         if update.rowcount != 1:
             raise LookupError(f"Unknown run {run_id}")

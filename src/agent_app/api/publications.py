@@ -182,6 +182,7 @@ def run_detail(store: RunStore, run: Row, pending_interrupt: dict | None) -> dic
     answer = json.loads(run["answer_json"]) if run["answer_json"] else None
     evidence = answer if run["outcome_kind"] == "row_followup" else None
     rag_sources = json.loads(run["rag_sources_json"]) if run["rag_sources_json"] else []
+    narration = json.loads(run["narration_json"]) if run["narration_json"] else None
     basis_card = (
         manifest.basis_card.model_dump(mode="json") if manifest else (
             dict(evidence["basis_card"]) if evidence is not None else None
@@ -193,6 +194,7 @@ def run_detail(store: RunStore, run: Row, pending_interrupt: dict | None) -> dic
         "manifest": manifest.model_dump(mode="json") if manifest else None,
         "basis_card": basis_card,
         "rag_sources": rag_sources,
+        "narration": narration,
         "replay_summary": replay,
         "artifacts": [
             {key: item[key] for key in ("name", "sha256", "size_bytes")}

@@ -252,6 +252,22 @@ export default function Sidebar({
             </div>
             <div className="dp-status-kv">
               <div className="dp-status-kv-row">
+                <span className="dp-status-kv-key">规划模型</span>
+                <span className="dp-status-kv-val">
+                  {health?.llm?.enabled
+                    ? `实时 LLM · ${health.llm.model ?? 'configured'}`
+                    : '离线演示模式'}
+                </span>
+              </div>
+              {health?.llm?.enabled && (
+                <div className="dp-status-kv-row">
+                  <span className="dp-status-kv-key">AI 解读</span>
+                  <span className="dp-status-kv-val">
+                    {health.llm.narrate ? '已开启（数字落地校验）' : '已关闭'}
+                  </span>
+                </div>
+              )}
+              <div className="dp-status-kv-row">
                 <span className="dp-status-kv-key">隔离沙箱</span>
                 <span className="dp-status-kv-val">
                   {sandboxReady ? (health?.slot_busy ? '就绪（执行中）' : '就绪（空闲）') : '未就绪'}

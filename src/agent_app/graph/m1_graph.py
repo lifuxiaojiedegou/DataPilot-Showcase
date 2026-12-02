@@ -22,8 +22,9 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
 from agent_app.budget import (
-    BudgetConfig, BudgetExhaustedError, BudgetGuard, DeliveryUncertainError, ModelCallMetadata, TransportRetryableError,
-    consume_model_usage, estimate_tokens_upper_bound, get_model_metadata,
+    BudgetConfig, BudgetExhaustedError, BudgetGuard, CompatRetryableError, DeliveryUncertainError,
+    ModelCallMetadata, TransportRetryableError, bind_call_deadline, consume_model_usage,
+    estimate_tokens_upper_bound, get_model_metadata,
 )
 from agent_app.dsl.validator import (
     PlanErrorCode, PlanValidationError, ValidatedPlan, ValidatedPythonIntent,
@@ -139,7 +140,8 @@ def _send_model_request(
                 if abandoned.is_set() or monotonic() >= call_deadline:
                     return
                 dispatched = True
-            response = send()
+            with bind_call_deadline(call_deadline):
+                response = send()
         except BaseException as exc:
             failure = exc
         if not abandoned.is_set() and not isinstance(failure, (DeliveryUncertainError, TransportRetryableError)):
@@ -315,24 +317,38 @@ def run_m1_graph(
         metadata = get_model_metadata(provider, stage)
         estimate = metadata.input_tokens or 0
         if (metadata.provider, metadata.model_alias) != ("offline", "fixture"):
-            serialized = request.model_dump_json() + (feedback or "")
-            if stage == "PLAN" and _planner_context:
-                serialized += "".join(context.model_dump_json() for context in _planner_context.values())
+            serializer = getattr(provider, "serialized_request_for_budget", None)
+            if callable(serializer):
+                if stage == "PLAN":
+                    serialized = serializer(
+                        request, retry_feedback=feedback, retry_index=max(0, attempt - 1),
+                        **(_planner_context or {}),
+                    )
+                else:
+                    serialized = serializer(request)
+            else:
+                serialized = request.model_dump_json() + (feedback or "")
+                if stage == "PLAN" and _planner_context:
+                    serialized += "".join(context.model_dump_json() for context in _planner_context.values())
             estimate = max(estimate, estimate_tokens_upper_bound(serialized))
-        for is_retry in (False, True):
+        transport_retried = False
+        compat_retries = 0
+        is_transport_retry = False
+        logical_dispatched = False
+        while True:
             if remaining_ms() == 0 or guard.config.model_http_timeout_sec <= 0:
                 raise BudgetExhaustedError("Remaining model request time budget is exhausted")
             reservation = guard.reserve_call(
                 stage=stage, route=route, metadata=metadata, estimated_input_tokens=estimate,
-                attempt=attempt, is_transport_retry=is_retry,
+                attempt=attempt, is_transport_retry=is_transport_retry,
             )
             try:
-                if is_retry:
+                if is_transport_retry:
                     write_event(
                         state, stage, "retry", "retrying", datetime.now(timezone.utc).isoformat(), None,
                         retry_failure=_failure(stage, "PROVIDER_ERROR", "Confirmed undelivered transport attempt"),
                     )
-                elif on_dispatch is not None:
+                elif not logical_dispatched and on_dispatch is not None:
                     on_dispatch()
                 send = prepare_send()
                 model_started = monotonic()
@@ -344,6 +360,7 @@ def run_m1_graph(
                 raise
             call_status: Literal["succeeded", "failed", "uncertain"] | None = "succeeded"
             undelivered = False
+            compat_retry = False
             call_metadata = None
             try:
                 response, error, call_metadata = _send_model_request(provider, send, metadata, call_deadline)
@@ -356,8 +373,15 @@ def run_m1_graph(
             except TransportRetryableError:
                 call_status = "failed"
                 undelivered = True
-                if is_retry or stage == "SELF_HEAL":
+                if transport_retried or stage == "SELF_HEAL":
                     raise
+                transport_retried = True
+            except CompatRetryableError:
+                call_status = "failed"
+                if compat_retries >= 2 or stage == "SELF_HEAL":
+                    raise
+                compat_retries += 1
+                compat_retry = True
             except (DeliveryUncertainError, TimeoutError, KeyboardInterrupt, SystemExit):
                 call_status = "uncertain"
                 raise
@@ -366,7 +390,8 @@ def run_m1_graph(
                 raise
             finally:
                 if call_status is not None:
-                    if not is_retry and count_dispatch is not None:
+                    if not logical_dispatched and count_dispatch is not None:
+                        logical_dispatched = True
                         count_dispatch()
                         active_state = state
                     elapsed = (monotonic() - model_started) * 1000
@@ -378,9 +403,13 @@ def run_m1_graph(
                     stage_model_calls.append(asdict(usage))
                     if call_status != "uncertain":
                         guard.check_after_request(usage)
-            if not undelivered:
-                return cast(_T, response)
-        raise AssertionError("Model transport retry loop exited without a result")
+            if undelivered:
+                is_transport_retry = True
+                continue
+            if compat_retry:
+                is_transport_retry = False
+                continue
+            return cast(_T, response)
 
     def remaining_ms() -> int:
         return max(0, int((global_deadline - monotonic()) * 1000))

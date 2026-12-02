@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from fastapi.concurrency import run_in_threadpool
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.server import Settings as FastMCPSettings
 from mcp.types import CallToolResult, TextContent
 from pydantic import ValidationError
 
@@ -342,6 +343,8 @@ def build_mcp_server(
     get_inputs_root: Callable[[], Path],
 ) -> FastMCP:
     """Create the loopback FastMCP server exposing the 3 RFC §7 thin-wrapper tools."""
+    # Prevent FastMCP's pydantic-settings from auto-reading a repository root .env file.
+    FastMCPSettings.model_config["env_file"] = None
     mcp = FastMCP(
         "agent-research",
         host="127.0.0.1",

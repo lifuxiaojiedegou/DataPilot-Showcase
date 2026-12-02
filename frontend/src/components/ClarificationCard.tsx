@@ -23,27 +23,37 @@ export default function ClarificationCard({
   onResume,
   onCancel,
 }: ClarificationCardProps) {
+  const fields =
+    pending.clarification_fields.length > 0 ? pending.clarification_fields : ['clarification'];
+  const useSingleSelectOptions = fields.length === 1 && pending.options.length > 0;
+
   const [selectedOption, setSelectedOption] = useState<string>(pending.options[0]?.id ?? '');
-  const [customText, setCustomText] = useState<string>('');
+  const [fieldValues, setFieldValues] = useState<Record<string, string>>(() =>
+    Object.fromEntries(fields.map((f) => [f, ''])),
+  );
   const [submitting, setSubmitting] = useState(false);
 
-  const hasOptions = pending.options.length > 0;
-  const canSubmit = hasOptions ? Boolean(selectedOption) : Boolean(customText.trim());
+  const canSubmit = useSingleSelectOptions
+    ? Boolean(selectedOption)
+    : fields.every((field) => Boolean((fieldValues[field] ?? '').trim()));
 
   const handleConfirm = async () => {
     if (!canSubmit || submitting || busy) return;
     setSubmitting(true);
     try {
-      if (hasOptions) {
+      if (useSingleSelectOptions) {
         await onResume({
           interrupt_id: pending.interrupt_id,
           selected_option: selectedOption,
         });
       } else {
-        const field = pending.clarification_fields[0] ?? 'clarification';
+        const clarifications: Record<string, string> = {};
+        for (const field of fields) {
+          clarifications[field] = (fieldValues[field] ?? '').trim();
+        }
         await onResume({
           interrupt_id: pending.interrupt_id,
-          clarifications: { [field]: customText.trim() },
+          clarifications,
         });
       }
     } finally {
@@ -70,7 +80,7 @@ export default function ClarificationCard({
 
       <p className="dp-clarify-prompt">{pending.prompt_text}</p>
 
-      {hasOptions ? (
+      {useSingleSelectOptions ? (
         <div className="dp-clarify-row">
           {pending.options.map((opt) => {
             const checked = selectedOption === opt.id;
@@ -106,28 +116,42 @@ export default function ClarificationCard({
         </div>
       ) : (
         <div className="dp-clarify-row">
-          <input
-            type="text"
-            className="dp-clarify-input"
-            value={customText}
-            onChange={(e) => setCustomText(e.target.value)}
-            placeholder="请输入补充口径说明…"
-            disabled={busy || submitting}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                void handleConfirm();
-              }
-            }}
-          />
-          <button
-            type="button"
-            className="dp-btn-primary"
-            disabled={!canSubmit || busy || submitting}
-            onClick={() => void handleConfirm()}
-          >
-            {submitting ? '正在继续…' : '确认并继续'}
-          </button>
+          {fields.map((field) => (
+            <label key={field} className="dp-clarify-field">
+              {fields.length > 1 && <span className="dp-clarify-field-label">{field}</span>}
+              <input
+                type="text"
+                className="dp-clarify-input"
+                value={fieldValues[field] ?? ''}
+                onChange={(e) =>
+                  setFieldValues((prev) => ({
+                    ...prev,
+                    [field]: e.target.value,
+                  }))
+                }
+                placeholder={
+                  fields.length > 1 ? `请输入 ${field} 的口径说明…` : '请输入补充口径说明…'
+                }
+                disabled={busy || submitting}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleConfirm();
+                  }
+                }}
+              />
+            </label>
+          ))}
+          <div className="dp-clarify-actions">
+            <button
+              type="button"
+              className="dp-btn-primary"
+              disabled={!canSubmit || busy || submitting}
+              onClick={() => void handleConfirm()}
+            >
+              {submitting ? '正在继续…' : '确认并继续'}
+            </button>
+          </div>
         </div>
       )}
     </section>

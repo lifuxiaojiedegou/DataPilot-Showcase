@@ -239,6 +239,27 @@ def _verify_record(
     return doc
 
 
+def _import_chromadb():
+    """Import chromadb without triggering pydantic-settings .env auto-loading from cwd."""
+    from pydantic_settings.sources.providers.dotenv import DotEnvSettingsSource
+
+    original_read = DotEnvSettingsSource._read_env_files
+
+    def _guarded_read(self):
+        if getattr(self.settings_cls, "__module__", "").startswith("chromadb."):
+            return {}
+        return original_read(self)
+
+    DotEnvSettingsSource._read_env_files = _guarded_read
+    try:
+        import chromadb
+        from chromadb.config import Settings
+    finally:
+        DotEnvSettingsSource._read_env_files = original_read
+    Settings.model_config["env_file"] = None
+    return chromadb, Settings
+
+
 def build_dictionary_index(
     assets_dir: Path = DEFAULT_ASSETS_DIR,
     index_dir: Path = DEFAULT_INDEX_DIR,
@@ -247,8 +268,7 @@ def build_dictionary_index(
     index_version: str = "chroma_idx_v1",
 ) -> DictionaryManifest:
     """Build a Chroma index and pinned manifest from the local corpus and model."""
-    import chromadb
-    from chromadb.config import Settings
+    chromadb, Settings = _import_chromadb()
 
     corpus_path = assets_dir / "corpus.json"
     model_path = assets_dir / "vocab_model.json"
@@ -287,7 +307,7 @@ def build_dictionary_index(
     ]
     with chromadb.PersistentClient(
         path=str(index_dir),
-        settings=Settings(anonymized_telemetry=False),
+        settings=Settings(anonymized_telemetry=False, _env_file=None),
     ) as client:
         collection = client.create_collection(
             name=collection_name,
@@ -353,8 +373,7 @@ class DictionaryRetriever:
             manifest, embedder, documents = _verify_assets(assets_dir)
             _verify_index_files(index_dir, manifest.index_files)
 
-            import chromadb
-            from chromadb.config import Settings
+            chromadb, Settings = _import_chromadb()
 
             if runtime_index_dir is not None:
                 runtime_index_dir = runtime_index_dir.resolve()
@@ -376,7 +395,7 @@ class DictionaryRetriever:
                 client = resources.enter_context(
                     chromadb.PersistentClient(
                         path=str(working_index),
-                        settings=Settings(anonymized_telemetry=False),
+                        settings=Settings(anonymized_telemetry=False, _env_file=None),
                     )
                 )
                 collection = client.get_collection(

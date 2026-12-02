@@ -9,7 +9,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { DatasetView, ProfileOut, ScenarioView } from '../types';
+import type { DatasetView, LlmPublicInfo, ProfileOut, ScenarioView } from '../types';
 import { formatBytes } from '../utils';
 
 interface DataDrawerProps {
@@ -17,6 +17,7 @@ interface DataDrawerProps {
   datasets: DatasetView[];
   selectedDatasetIds: string[];
   scenarios: ScenarioView[];
+  llmInfo?: LlmPublicInfo | null;
   uploading: boolean;
   profilingId: string | null;
   dataError: string | null;
@@ -34,6 +35,7 @@ export default function DataDrawer({
   datasets,
   selectedDatasetIds,
   scenarios,
+  llmInfo,
   uploading,
   profilingId,
   dataError,
@@ -257,7 +259,11 @@ export default function DataDrawer({
               )}
 
               <div className="dp-hint-box">
-                提示：自定义上传表格均可在隔离 Docker 沙箱内完成结构探查；离线演示规划器目前内置支持示例场景中的经营/财务问答，自由问答能力将在后续接入外部模型分支后开启。
+                {llmInfo?.enabled
+                  ? llmInfo.narrate
+                    ? `已启用实时 LLM（${llmInfo.model ?? 'OpenAI 兼容'}）：规划与代码生成仅向模型发送表结构元数据，原始表格数据始终留在本地沙箱；开启 AI 解读后，结果发布时会将已验核结论、指标、口径卡及结果表/图前 20 条预览发送给模型生成总结。`
+                    : `已启用实时 LLM（${llmInfo.model ?? 'OpenAI 兼容'}，AI 解读已关闭）：仅向模型发送表结构元数据，原始表格数据与结果明细均留在本地沙箱。`
+                  : '提示：自定义上传表格均可在隔离 Docker 沙箱内完成结构探查；离线演示模式内置支持示例场景问答，如需自由问答可在本地 .env 开启 AGENT_LLM_ENABLED=true。'}
               </div>
             </>
           ) : (

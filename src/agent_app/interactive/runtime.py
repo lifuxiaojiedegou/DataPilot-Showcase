@@ -12,7 +12,8 @@ from functools import partial
 from pathlib import Path
 from queue import SimpleQueue
 from threading import Condition, Event, Lock, Thread, get_ident
-from typing import TypedDict, get_args
+from time import monotonic
+from typing import Any, TypedDict, get_args
 from uuid import uuid4
 
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -21,7 +22,7 @@ from langgraph.graph import END
 from langgraph.types import Command, interrupt
 from pydantic import TypeAdapter
 
-from agent_app.budget import offline_model_metadata
+from agent_app.budget import UsageSource, offline_model_metadata
 from agent_app.graph.m1_graph import GraphRunOutcome, _State, _build_core_graph, _failure, _needs_clarification, run_m1_graph
 from agent_app.graph.trace import StateName, TraceWriter
 from agent_app.planner.base import PlannerProvider
@@ -118,6 +119,7 @@ class _Job:
     cancel: Event = field(default_factory=Event)
     sealed: bool = False
     cleanup_confirmed: bool = True
+    pending_narration: dict[str, Any] | None = None
 
 
 class _CheckpointState(TypedDict, total=False):
@@ -140,6 +142,8 @@ class _RunOptions:
 class _BoundPlanner:
     model_metadata: Callable
     propose_plan: Callable
+    consume_last_usage: Callable[[], tuple[int | None, int | None, UsageSource]] | None = None
+    serialized_request_for_budget: Callable | None = None
 
 
 @dataclass
@@ -174,7 +178,7 @@ class InteractiveRuntime:
     def __init__(
         self, *, executor: SandboxExecutor, store: RunStore, image_id: str, planner: PlannerProvider,
         checkpoint_db_path: Path, published_root: Path, logs_root: Path, inputs_root: Path | None = None,
-        execution_slot: ExecutionSlot | None = None, rag_retriever=None, **graph_options,
+        execution_slot: ExecutionSlot | None = None, rag_retriever=None, narrator=None, **graph_options,
     ) -> None:
         self.executor = executor
         self.store = store
@@ -186,6 +190,7 @@ class InteractiveRuntime:
         self.inputs_root = inputs_root
         self.execution_slot = execution_slot if execution_slot is not None else ExecutionSlot()
         self.rag_retriever = rag_retriever
+        self.narrator = narrator
         self._graph_options = graph_options
         self._commands: SimpleQueue = SimpleQueue()
         self._worker_thread: Thread | None = None
@@ -201,6 +206,9 @@ class InteractiveRuntime:
         self._unclean_lease: SlotLease | None = None
         self._invocations: dict[str, _Invocation] = {}
         self._summary_cache: dict[str, SessionSummary] = {}
+        self._narration_lock = Lock()
+        self._narration_cancel = Event()
+        self._narration_tasks: dict[str, Thread] = {}
         parameters = inspect.signature(planner.propose_plan).parameters
         self._context_arg = next(
             (name for name in ("turn_context", "session_summary") if name in parameters
@@ -296,12 +304,66 @@ class InteractiveRuntime:
                     self._unclean_lease = None
                     lease.release()
 
+    def wait_for_narration(self, run_id: str, timeout: float | None = 5.0) -> None:
+        with self._narration_lock:
+            thread = self._narration_tasks.get(run_id)
+        if thread is not None:
+            thread.join(timeout=timeout)
+
+    def _start_narration(self, spec: dict[str, Any]) -> None:
+        run_id = spec["run_id"]
+        if self._narration_cancel.is_set() or self.narrator is None:
+            return
+        thread = Thread(
+            target=self._run_narration,
+            args=(spec,),
+            name=f"narrate-{run_id[:12]}",
+            daemon=True,
+        )
+        with self._narration_lock:
+            if self._narration_cancel.is_set():
+                return
+            self._narration_tasks[run_id] = thread
+        thread.start()
+
+    def _run_narration(self, spec: dict[str, Any]) -> None:
+        run_id = spec["run_id"]
+        try:
+            if self._narration_cancel.is_set() or self.narrator is None:
+                return
+            narration = self.narrator.narrate(
+                run_id=run_id,
+                route=spec["route"],
+                question=spec["question"],
+                answer=spec["answer"],
+                bundle=spec["bundle"],
+                store=self.store,
+                budget_config=self._graph_options.get("budget_config"),
+                cancel=self._narration_cancel,
+            )
+            if narration is None or self._narration_cancel.is_set():
+                return
+            narration_payload = json.dumps(narration.to_dict(), ensure_ascii=False)
+            settings = getattr(self.narrator, "settings", None)
+            secret = getattr(settings, "api_key", "") if settings is not None else ""
+            if secret and (secret in narration_payload or json.dumps(secret, ensure_ascii=False)[1:-1] in narration_payload):
+                return
+            if self.store.get_run(run_id) is None:
+                return
+            self.store.update_run_metadata(run_id, narration_json=narration_payload)
+        except Exception:
+            return
+        finally:
+            with self._narration_lock:
+                self._narration_tasks.pop(run_id, None)
+
     def close(self) -> None:
         with self._lifecycle:
             with self._control:
                 if self._closed:
                     return
                 self._ready = False
+                self._narration_cancel.set()
                 if self._active is not None and not self._active.sealed:
                     self._active.cancel.set()
                 worker = self._worker_thread
@@ -311,6 +373,12 @@ class InteractiveRuntime:
                         self._commands.put(None)
             if worker is not None:
                 worker.join()
+            with self._narration_lock:
+                pending_threads = list(self._narration_tasks.values())
+            deadline = monotonic() + 1.5
+            for thread in pending_threads:
+                remaining = max(0.0, deadline - monotonic())
+                thread.join(timeout=remaining)
 
     def _work(self, ready: Future) -> None:
         self.worker_thread_id = get_ident()
@@ -723,6 +791,8 @@ class InteractiveRuntime:
             self._emit(job.run_id, "terminal", None, status, {"reason_code": code, **_rag_event_fields(run)})
             raise
         finally:
+            pending_narration = job.pending_narration
+            job.pending_narration = None
             with self._control:
                 with self._events:
                     self._active = None
@@ -732,6 +802,8 @@ class InteractiveRuntime:
                         self._ready = False
                         self._unclean_lease = job.lease
                     self._events.notify_all()
+            if pending_narration is not None and not self._closed:
+                self._start_narration(pending_narration)
 
     def _followup(self, job: _Job, request: RowFollowupRequest) -> RowEvidenceResult:
         now = datetime.now(UTC).isoformat()
@@ -805,7 +877,14 @@ class InteractiveRuntime:
                 if name == "PLAN" and _needs_clarification(turn.state):
                     fields = list(turn.state["answer"].details.clarification_fields)
                     provider = getattr(self.planner, "clarification_options", None)
-                    options = provider(turn.state["plan_in"].question, fields) if provider is not None else ()
+                    if provider is not None:
+                        params = inspect.signature(provider).parameters
+                        if "run_id" in params:
+                            options = provider(turn.state["plan_in"].question, fields, run_id=state["run_id"])
+                        else:
+                            options = provider(turn.state["plan_in"].question, fields)
+                    else:
+                        options = ()
                     return {
                         "clarification_fields": fields,
                         "clarification_options": [
@@ -908,9 +987,13 @@ class InteractiveRuntime:
                     replay = replay.model_copy(update={"approval_id": min(approvals)})
                 planner = _BoundPlanner(offline_model_metadata, lambda *args, **kwargs: replay.model_copy(deep=True))
             elif self._planner_takes_approvals:
+                budget_serializer = getattr(self.planner, "serialized_request_for_budget", None)
                 planner = _BoundPlanner(
                     self.planner.model_metadata,
                     partial(self.planner.propose_plan, authorized_python_approvals=approvals),
+                    getattr(self.planner, "consume_last_usage", None),
+                    partial(budget_serializer, authorized_python_approvals=approvals)
+                    if callable(budget_serializer) else None,
                 )
             if options.replay_plan is None and self._context_arg is not None:
                 context = {self._context_arg: (
@@ -973,6 +1056,19 @@ class InteractiveRuntime:
                 self._graph.update_state(
                     config, {"summary": summary.model_dump(mode="json")}, as_node="SAVE_SUMMARY",
                 )
+                # Queue optional post-publication narration to run AFTER publication & slot release.
+                if (
+                    self.narrator is not None
+                    and not job.cancel.is_set()
+                    and hasattr(outcome.answer, "blocks")
+                ):
+                    job.pending_narration = {
+                        "run_id": job.run_id,
+                        "route": route if route in {"dsl", "python"} else None,
+                        "question": question,
+                        "answer": outcome.answer,
+                        "bundle": outcome.bundle,
+                    }
         if status != "SUCCEEDED":
             self.store.update_run_metadata(
                 job.run_id, route=route, verification_level=verification_level, outcome_kind=kind,

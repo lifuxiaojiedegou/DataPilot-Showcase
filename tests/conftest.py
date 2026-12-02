@@ -10,6 +10,12 @@ import pytest
 _BENCHMARK = Path(__file__).resolve().parents[1] / "benchmark"
 
 
+@pytest.fixture(autouse=True)
+def _isolate_tests_from_local_dotenv(monkeypatch):
+    """Prevent a developer's local .env with AGENT_LLM_ENABLED=true from leaking into offline tests."""
+    monkeypatch.setenv("AGENT_LLM_ENABLED", "false")
+
+
 @pytest.fixture(scope="session")
 def public_benchmark_tasks():
     tasks = json.loads((_BENCHMARK / "tasks.json").read_text(encoding="utf-8"))["tasks"]

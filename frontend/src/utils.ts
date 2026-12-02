@@ -216,16 +216,29 @@ export function boundaryLabel(status: string): string {
 }
 
 export function friendlyReasonHint(reasonCode: string | null | undefined, errorHint?: string | null): string {
+  if (reasonCode === 'unsupported_forecast') {
+    return '当前系统专注于基于已有数据的可验证分析，不支持对未来数据做主观预测（零幻觉策略已拦截）。';
+  }
+  if (reasonCode === 'POLICY_DENIED' && errorHint && errorHint.toLowerCase().includes('approval')) {
+    return '该问题需要使用隔离沙箱 Python 计算，请先勾选输入框下方的“本次允许沙箱 Python（一次性）”后再发送。';
+  }
   if (errorHint) return errorHint;
   if (!reasonCode) return '本次请求未能生成可验核结论。';
   switch (reasonCode) {
     case 'PYTHON_APPROVAL_REQUIRED':
       return '该问题需要使用隔离沙箱 Python 计算，请勾选输入框下方的“本次允许沙箱 Python（一次性）”后重新发送。';
+    case 'missing_field':
+    case 'MISSING_FIELDS':
+      return '当前数据集缺少完成该计算所需的字段，请核对已挂载的数据表或查看字段探查结果。';
+    case 'no_matching_rows':
+      return '按当前筛选口径未匹配到任何有效数据行。';
+    case 'zero_denominator':
+      return '该指标计算中分母为零，按严谨财务口径判定为无定义。';
+    case 'no_published_report':
+      return '在指定截止日期前未找到已披露的财报记录。';
     case 'UNSUPPORTED_QUESTION':
     case 'PLAN_REJECTED':
       return '当前处于离线确定性演示模式，仅内置支持常见零售/财务/基金分析场景；若为自定义上传表格，可先在右上角“数据集”中点击“探查结构”查看沙箱解析结果。';
-    case 'MISSING_FIELDS':
-      return '当前数据集缺少完成该计算所需的字段，请核对已挂载的数据表或查看字段探查结果。';
     default:
       return `系统返回边界码：${reasonCode}`;
   }
