@@ -46,10 +46,13 @@ jobs:
           import io
           from pathlib import Path
           from tempfile import TemporaryDirectory
+          from unittest.mock import Mock
 
           from fastapi.testclient import TestClient
 
-          from agent_app.api import create_app
+          from agent_app.api.app import create_app
+          from agent_app.sandbox.executor import SandboxExecutor
+          from agent_app.storage.db import RunStore
 
           env_path = Path(".env").resolve()
           created = not env_path.exists()
@@ -72,10 +75,31 @@ jobs:
           io.open = guarded_open
           try:
               with TemporaryDirectory() as tmp_dir:
-                  app = create_app(data_root=Path(tmp_dir), enable_mcp=True)
-                  with TestClient(app) as client:
-                      assert client.get("/api/health").status_code == 200
-                      assert client.get("/api/scenarios").status_code == 200
+                  root = Path(tmp_dir)
+                  fake_docker = Mock()
+                  fake_docker.containers.list.return_value = []
+                  store = RunStore(root / "db.sqlite")
+                  with SandboxExecutor(
+                      fake_docker, store, root / "staging", lock_path=root / ".sandbox.lock"
+                  ) as executor:
+                      executor._preflight = lambda image_id: None
+                      app = create_app(
+                          store=store,
+                          executor=executor,
+                          data_root=root,
+                          image_id="sha256:ci-offline-isolation",
+                          enable_rag=True,
+                          enable_mcp=True,
+                      )
+                      with TestClient(app) as client:
+                          health = client.get("/api/health")
+                          assert health.status_code == 200, health.text
+                          payload = health.json()
+                          assert payload["status"] == "ok", payload
+                          assert payload["ready"] is True, payload
+                          assert payload["rag_available"] is True, payload
+                          assert app.state.mcp_running is True
+                          assert client.get("/api/scenarios").status_code == 200
           finally:
               builtins.open = orig_open
               io.open = orig_io_open
@@ -83,7 +107,7 @@ jobs:
                   env_path.unlink()
 
           assert hits == [], f"Unexpected .env read in offline mode: {hits}"
-          print("Offline .env zero-read isolation verified: 0 hits")
+          print("Offline .env zero-read isolation verified: 0 hits (FastAPI + Chroma RAG + FastMCP)")
           PY
 
       - name: Publish unit test summary
