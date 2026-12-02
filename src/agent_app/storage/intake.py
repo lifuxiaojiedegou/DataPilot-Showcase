@@ -1,20 +1,25 @@
 """Content-addressed dataset snapshots and session-scoped access."""
 
+import json
 import os
 import sqlite3
 import stat
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BufferedReader
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from types import EllipsisType
 
 from pydantic import ValidationError
 
 from agent_app import config
-from agent_app.runtime_core.tabular import CSV_PARSER_PROFILES, XLSX_PARSER_PROFILES
+from agent_app.runtime_core.profile import ProfileInputError, normalize_text_columns
+from agent_app.runtime_core.tabular import (
+    CSV_PARSER_PROFILES, XLSX_PARSER_PROFILES, TabularInputError, validate_header_row,
+)
 from agent_app.sandbox.collector import is_link_or_reparse
 from agent_app.schemas import Dataset, FailureCode
 from agent_app.storage.db import RunStore
@@ -56,6 +61,14 @@ class DatasetRecord:
     @property
     def parser_profile_id(self) -> str:
         return self.dataset.parser_profile_id
+
+    @property
+    def header_row(self) -> int:
+        return self.dataset.header_row
+
+    @property
+    def text_columns(self) -> list[str]:
+        return self.dataset.text_columns
 
 
 @contextmanager
@@ -107,19 +120,7 @@ def _read_snapshot(
     return raw
 
 
-def ingest_dataset(
-    source_path: str | Path,
-    store: RunStore,
-    inputs_root: str | Path,
-    *,
-    session_id: str,
-    dataset_id: str | None = None,
-    parser_profile_id: str | None = None,
-    sheet: str | None = None,
-    require_session: bool = False,
-) -> DatasetRecord:
-    source_path = Path(source_path)
-    extension = source_path.suffix.lower()
+def validate_parser_options(extension: str, parser_profile_id: str | None, sheet: str | None) -> str:
     if extension == ".csv":
         profiles, default_profile = CSV_PARSER_PROFILES, "csv_utf8_v1"
         if sheet is not None:
@@ -137,9 +138,36 @@ def ingest_dataset(
         parser_profile_id = default_profile
     if not isinstance(parser_profile_id, str) or parser_profile_id not in profiles:
         raise IntakeError("INPUT_INVALID", "Unsupported parser profile ID for input format")
+    return parser_profile_id
+
+
+def _normalize_import_options(header_row: int, text_columns: Sequence[str]) -> list[str]:
+    try:
+        validate_header_row(header_row)
+        return list(normalize_text_columns(text_columns))
+    except (TabularInputError, ProfileInputError) as exc:
+        raise IntakeError("INPUT_INVALID", str(exc)) from exc
+
+
+def ingest_dataset(
+    source_path: str | Path,
+    store: RunStore,
+    inputs_root: str | Path,
+    *,
+    session_id: str,
+    dataset_id: str | None = None,
+    parser_profile_id: str | None = None,
+    sheet: str | None = None,
+    header_row: int = 1,
+    text_columns: Sequence[str] = (),
+    require_session: bool = False,
+) -> DatasetRecord:
+    source_path = Path(source_path)
+    parser_profile_id = validate_parser_options(source_path.suffix.lower(), parser_profile_id, sheet)
     return _ingest_snapshot(
         source_path, store, inputs_root, session_id=session_id, dataset_id=dataset_id,
-        parser_profile_id=parser_profile_id, sheet=sheet, require_session=require_session,
+        parser_profile_id=parser_profile_id, sheet=sheet, header_row=header_row,
+        text_columns=text_columns, require_session=require_session,
     )
 
 
@@ -179,8 +207,11 @@ def _ingest_snapshot(
     dataset_id: str | None,
     parser_profile_id: str,
     sheet: str | None,
+    header_row: int = 1,
+    text_columns: Sequence[str] = (),
     require_session: bool = False,
 ) -> DatasetRecord:
+    normalized_text_columns = _normalize_import_options(header_row, text_columns)
     is_xlsx = parser_profile_id in XLSX_PARSER_PROFILES
     extension = ".xlsx" if is_xlsx else ".csv"
     media_type = _XLSX_MEDIA_TYPE if is_xlsx else "text/csv"
@@ -227,6 +258,8 @@ def _ingest_snapshot(
                 sha256=checksum,
                 sheet=sheet,
                 parser_profile_id=parser_profile_id,
+                header_row=header_row,
+                text_columns=normalized_text_columns,
             )
         except ValidationError as exc:
             raise IntakeError("INPUT_INVALID", "Invalid dataset ID or parser profile ID") from exc
@@ -246,6 +279,7 @@ def _ingest_snapshot(
             version = store.register_dataset(
                 session_id, dataset.id, checksum, stored_path, byte_size, source_path.name,
                 parser_profile_id=parser_profile_id, sheet=sheet, media_type=media_type,
+                header_row=dataset.header_row, text_columns=dataset.text_columns,
                 prepare_snapshot=prepare_snapshot, require_session=require_session,
             )
         except BaseException:
@@ -261,6 +295,20 @@ def _ingest_snapshot(
             temp_path.unlink(missing_ok=True)
 
 
+def _dataset_record(row: sqlite3.Row) -> DatasetRecord:
+    if row["stored_path"] is None or row["byte_size"] is None:
+        raise IntakeError("INFRA_ERROR", "Dataset integrity mismatch")
+    try:
+        dataset = Dataset(
+            id=row["dataset_id"], sha256=row["sha256"], sheet=row["sheet"],
+            parser_profile_id=row["parser_profile_id"],
+            header_row=row["header_row"], text_columns=json.loads(row["text_columns_json"]),
+        )
+    except ValueError as exc:
+        raise IntakeError("INFRA_ERROR", "Dataset integrity mismatch") from exc
+    return DatasetRecord(dataset, row["version"], Path(row["stored_path"]), row["byte_size"])
+
+
 def load_authorized_dataset_bytes(
     store: RunStore,
     *,
@@ -272,16 +320,42 @@ def load_authorized_dataset_bytes(
     row = store.get_dataset(session_id, dataset_id, version)
     if row is None:
         raise IntakeError("POLICY_DENIED", "Dataset not authorized for session")
-    if row["stored_path"] is None or row["byte_size"] is None:
-        raise IntakeError("INFRA_ERROR", "Dataset integrity mismatch")
+    record = _dataset_record(row)
+    return record, _read_snapshot(record.stored_path, record.sha256, record.byte_size, inputs_root=inputs_root)
+
+
+def register_dataset_options(
+    store: RunStore,
+    *,
+    session_id: str,
+    dataset_id: str,
+    parser_profile_id: str | None = None,
+    sheet: str | None | EllipsisType = ...,
+    header_row: int | None = None,
+    text_columns: Sequence[str] | None = None,
+) -> DatasetRecord:
+    row = store.get_dataset_for_session(session_id, dataset_id)
+    current = _dataset_record(row)
+    effective_sheet = current.sheet if sheet is ... else sheet
+    effective_profile = validate_parser_options(
+        current.stored_path.suffix.lower(),
+        current.parser_profile_id if parser_profile_id is None else parser_profile_id,
+        effective_sheet,
+    )
+    effective_header = current.header_row if header_row is None else header_row
+    normalized_text_columns = _normalize_import_options(
+        effective_header, current.text_columns if text_columns is None else text_columns,
+    )
     try:
         dataset = Dataset(
-            id=row["dataset_id"], sha256=row["sha256"], sheet=row["sheet"],
-            parser_profile_id=row["parser_profile_id"],
+            id=dataset_id, sha256=current.sha256, sheet=effective_sheet, parser_profile_id=effective_profile,
+            header_row=effective_header, text_columns=normalized_text_columns,
         )
     except ValidationError as exc:
-        raise IntakeError("INFRA_ERROR", "Dataset integrity mismatch") from exc
-    path = Path(row["stored_path"])
-    size = row["byte_size"]
-    record = DatasetRecord(dataset, row["version"], path, size)
-    return record, _read_snapshot(path, dataset.sha256, size, inputs_root=inputs_root)
+        raise IntakeError("INPUT_INVALID", "Invalid dataset import options") from exc
+    version = store.register_dataset(
+        session_id, dataset_id, dataset.sha256, row["stored_path"], current.byte_size, row["original_name"],
+        parser_profile_id=dataset.parser_profile_id, sheet=dataset.sheet, media_type=row["media_type"],
+        header_row=dataset.header_row, text_columns=dataset.text_columns, expected_version=current.version,
+    )
+    return DatasetRecord(dataset, version, current.stored_path, current.byte_size)

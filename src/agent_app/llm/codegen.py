@@ -10,13 +10,14 @@ from .client import LlmResponseFormatError
 
 _SYSTEM_PROMPT = (
     "Generate sandbox Python implementing PythonIntent. Return only JSON {python:<source>}.\n"
-    "Define sync def run(in_dir, out_dir, context) with Path args. Each ds in context['datasets'] has ONLY keys id, sha256, sheet, parser_profile_id; "
+    "Define sync def run(in_dir, out_dir, context) with Path args. Each ds in context['datasets'] has keys id, sha256, sheet, parser_profile_id and may include header_row and text_columns. "
     "file path is in_dir / (ds['id'] + ('.xlsx' if ds['parser_profile_id']=='xlsx_ooxml_v1' else '.csv')). "
     "Write only under out_dir; no network/subprocess; use stdlib, numpy, pandas, or matplotlib. "
     "Raw headers use human labels (e.g. 'city','status'), NEVER c01/c08: ALWAYS read via "
     "from runtime_core.tabular import iter_tabular_rows, source_column, source_value "
-    "(iter_tabular_rows(path, parser_profile_id=ds['parser_profile_id'], sheet=ds['sheet']) yields header then TabularCell rows; "
+    "(iter_tabular_rows(path, parser_profile_id=ds['parser_profile_id'], sheet=ds['sheet'], header_row=ds.get('header_row', 1)) yields header then TabularCell rows; "
     "source_column(header,'c08') resolves cNN or label to 0-based idx; source_value(cells,idx) returns text|None). "
+    "Use context['profiles'] for column kinds and preserve ds.get('text_columns', []) values as strings. "
     "context holds run_id, attempt, datasets, profiles, intent, basis_card.\n"
     "Implement goal, basis_card, result, invariants; use result field names as JSON keys; decimals as fixed-point strings. "
     "Write UTF-8 result.json={output:summary} (+disclosure_audit for published_at_alignment).\n"
@@ -48,12 +49,14 @@ _SAFE_FAILURE_HINTS = frozenset({
 })
 
 
-def _datasets(datasets: list[Dataset]) -> list[dict[str, str | None]]:
+def _datasets(datasets: list[Dataset]) -> list[dict[str, str | int | list[str] | None]]:
     return [
         {
             "id": dataset.id,
             "parser_profile_id": dataset.parser_profile_id,
             "sheet": dataset.sheet,
+            **({"header_row": dataset.header_row} if dataset.header_row != 1 else {}),
+            **({"text_columns": dataset.text_columns} if dataset.text_columns else {}),
         }
         for dataset in datasets
     ]

@@ -1,6 +1,7 @@
 """Bounded tabular profiling shared by the sandbox image and host tests."""
 
 import re
+from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -27,6 +28,7 @@ _LEADING_ZERO_CODE = re.compile(r"[+-]?0[0-9]+")
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}")
 _NUMERIC_KINDS = {"integer", "decimal"}
+_COLUMN_ID = re.compile(r"c(0[1-9]|[1-9][0-9]*)")
 
 
 class ProfileInputError(ValueError):
@@ -35,6 +37,29 @@ class ProfileInputError(ValueError):
 
 class ProfileLimitError(ValueError):
     """The input exceeded a profiling limit."""
+
+
+def normalize_text_columns(text_columns: Sequence[str] | None) -> tuple[str, ...]:
+    if text_columns is None:
+        return ()
+    if not isinstance(text_columns, Sequence) or isinstance(text_columns, (str, bytes)):
+        raise ProfileInputError("Text columns must be a sequence of column IDs")
+    if len(text_columns) > 64:
+        raise ProfileInputError("Text columns must contain at most 64 column IDs")
+    if any(not isinstance(value, str) or not _COLUMN_ID.fullmatch(value) for value in text_columns):
+        raise ProfileInputError("Invalid text column ID")
+    def index_key(value: str) -> tuple[int, str, str]:
+        digits = value[1:].lstrip("0")
+        return len(digits), digits, value
+
+    return tuple(sorted(set(text_columns), key=index_key))
+
+
+def profile_cache_version(header_row: int = 1, text_columns: Sequence[str] | None = None) -> str:
+    normalized = normalize_text_columns(text_columns)
+    if header_row == 1 and not normalized:
+        return PROFILE_VERSION
+    return f"{PROFILE_VERSION}:h{header_row}:t{','.join(normalized)}"
 
 
 def _classify_cell(cell: str) -> tuple[str, str | None]:
@@ -66,6 +91,7 @@ def _classify_cell(cell: str) -> tuple[str, str | None]:
 @dataclass
 class _ColumnStats:
     label: str
+    forced_text: bool = False
     null_count: int = 0
     parse_errors: int = 0
     kind: str = "unknown"
@@ -74,6 +100,8 @@ class _ColumnStats:
         stripped = cell.strip()
         if not stripped:
             self.null_count += 1
+            return
+        if self.forced_text:
             return
         kind, issue = _classify_cell(stripped)
         if issue is not None:
@@ -95,12 +123,17 @@ def profile_dataset_path(
     profile_id: str,
     parser_profile_id: str = "csv_utf8_v1",
     sheet: str | None = None,
+    header_row: int = 1,
+    text_columns: Sequence[str] = (),
 ) -> dict:
+    normalized_text_columns = set(normalize_text_columns(text_columns))
     issues: set[str] = set()
     row_count = 0
     total_cells = 0
     try:
-        with closing(iter_tabular_rows(path, parser_profile_id=parser_profile_id, sheet=sheet)) as reader:
+        with closing(iter_tabular_rows(
+            path, parser_profile_id=parser_profile_id, sheet=sheet, header_row=header_row,
+        )) as reader:
             header = next(reader, None)
             if not header:
                 raise ProfileInputError("CSV header is missing or empty")
@@ -109,10 +142,13 @@ def profile_dataset_path(
                 raise ProfileLimitError(f"Column count exceeds {MAX_COLUMNS}")
             if len(set(header)) != col_count:
                 issues.add("duplicate_headers")
-            columns = [
-                _ColumnStats(_HEADER_CONTROLS.sub(" ", label).strip()[:128])
-                for label in header
-            ]
+            columns = []
+            for index, label in enumerate(header, 1):
+                forced_text = f"c{index:02d}" in normalized_text_columns
+                columns.append(_ColumnStats(
+                    _HEADER_CONTROLS.sub(" ", label).strip()[:128],
+                    forced_text=forced_text, kind="text" if forced_text else "unknown",
+                ))
             if any(not column.label for column in columns):
                 issues.add("blank_header")
 

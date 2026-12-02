@@ -11,6 +11,7 @@ from pathlib import Path
 
 from ..config import OUT_MAX_BYTES, OUT_MAX_ENTRIES, OUTPUT_FILE_LIMITS, PNG_MAX_PIXELS
 
+_PREVIEW_RESULT_MAX_BYTES = 1024 * 1024
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PNG_BIT_DEPTHS = {
     0: {1, 2, 4, 8, 16},
@@ -207,7 +208,7 @@ def _validated_directory(out_dir: Path, staging_root: Path) -> Path:
 
 
 def collect_outputs(
-    out_dir: Path, staging_root: Path, *, deadline: float | None = None
+    out_dir: Path, staging_root: Path, *, deadline: float | None = None, preview: bool = False,
 ) -> dict[str, CollectedOutput]:
     _check_deadline(deadline)
     files = {}
@@ -219,7 +220,10 @@ def collect_outputs(
                 info = child.stat(follow_symlinks=False)
                 if is_link_or_reparse(info) or not stat.S_ISREG(info.st_mode):
                     raise OutputRejected(f"Non-regular output file: {child.name}")
-                limit = OUTPUT_FILE_LIMITS.get(child.name)
+                limit = (
+                    _PREVIEW_RESULT_MAX_BYTES if preview and child.name == "result.json"
+                    else OUTPUT_FILE_LIMITS.get(child.name)
+                )
                 if limit is None:
                     raise OutputRejected(f"Unexpected output filename: {child.name}")
                 path = Path(child.path)

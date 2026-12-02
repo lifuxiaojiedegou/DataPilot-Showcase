@@ -1030,8 +1030,13 @@ def verify_and_publish(
         replay = {
             "run_id": run_id,
             "schema_version": manifest.schema_version,
-            "datasets": [dict(dataset.model_dump(mode="json"), version=version)
-                         for dataset, version in frozen],
+            "datasets": [
+                dict(
+                    dataset.model_dump(mode="json"), version=version,
+                    header_row=dataset.header_row, text_columns=list(dataset.text_columns),
+                )
+                for dataset, version in frozen
+            ],
             "dataset_hashes": manifest.dataset_hashes,
             "plan": validated.plan.model_dump(mode="json"),
             "plan_sha256": validated.plan_sha256,
@@ -1171,6 +1176,7 @@ def _open_audit_source(
             path.write_bytes(raw)
             with closing(iter_tabular_rows(
                 path, parser_profile_id=record.parser_profile_id, sheet=record.sheet,
+                header_row=record.header_row,
             )) as rows:
                 yield rows
     except TabularInputError as exc:
@@ -1193,7 +1199,7 @@ def _run_xlsx_audit(
     try:
         result = executor.run_container(
             {"mode": "audit_source", "parser_profile_id": record.parser_profile_id,
-             "sheet": record.sheet, **request},
+             "sheet": record.sheet, "header_row": record.header_row, **request},
             image_id=image_id, inputs={"dataset.xlsx": raw}, session_id=session_id,
             dataset_id=record.dataset_id, dataset_version=record.version,
             timeout=timeout, deadline_monotonic=deadline_monotonic, finalize_on_success=True,
@@ -1836,7 +1842,13 @@ def verify_and_publish_python(
             "run_id": run_id,
             "schema_version": manifest.schema_version,
             "route": "python",
-            "datasets": [dict(dataset.model_dump(mode="json"), version=version) for dataset, version in frozen],
+            "datasets": [
+                dict(
+                    dataset.model_dump(mode="json"), version=version,
+                    header_row=dataset.header_row, text_columns=list(dataset.text_columns),
+                )
+                for dataset, version in frozen
+            ],
             "dataset_hashes": manifest.dataset_hashes,
             "intent": validated.intent.model_dump(mode="json"),
             "plan_sha256": validated.plan_sha256,

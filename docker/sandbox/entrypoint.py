@@ -37,6 +37,7 @@ from runtime_core.tabular import (
     TabularInputError,
     TabularLimitError,
     iter_tabular_rows,
+    preview_tabular_path,
     result_key,
     source_column,
     source_key,
@@ -310,15 +311,19 @@ def _match_disclosures(rows, indices, fields, entries):
 def _bounded_audit_rows(source):
     for index, cells in enumerate(source, 1):
         if index > MAX_ROWS:
-            raise TabularLimitError("Excel audit row limit exceeded")
+            raise TabularLimitError("Source audit row limit exceeded")
         yield index, cells
 
 
 def audit_source(ticket):
+    csv.field_size_limit(64 * MIB)
     try:
         parser_profile_id = ticket.get("parser_profile_id")
-        if parser_profile_id not in XLSX_PARSER_PROFILES:
-            raise TabularInputError("Unsupported Excel parser profile")
+        if not isinstance(parser_profile_id, str) or parser_profile_id not in SUPPORTED_PARSER_PROFILES:
+            raise TabularInputError("Unsupported parser profile")
+        input_name = "dataset.xlsx" if parser_profile_id in XLSX_PARSER_PROFILES else "dataset.csv"
+        header_row = ticket.get("header_row", 1)
+        source_options = {"header_row": header_row} if type(header_row) is not int or header_row != 1 else {}
         action = ticket["action"]
         if action == "row_keys":
             fields = [spec["source_field"] for spec in ticket["key_specs"]]
@@ -334,7 +339,8 @@ def audit_source(ticket):
         else:
             raise TabularInputError("Unsupported Excel audit action")
         with closing(iter_tabular_rows(
-            IN_DIR / "dataset.xlsx", parser_profile_id=parser_profile_id, sheet=ticket.get("sheet"),
+            IN_DIR / input_name, parser_profile_id=parser_profile_id, sheet=ticket.get("sheet"),
+            **source_options,
         )) as source:
             header = next(source)
             indices = [source_column(header, name) for name in fields]
@@ -359,6 +365,31 @@ def audit_source(ticket):
 
 
 def _run_ticket(ticket, mode):
+    if mode == "preview":
+        csv.field_size_limit(64 * MIB)
+        try:
+            parser_profile_id = ticket.get("parser_profile_id")
+            if not isinstance(parser_profile_id, str) or parser_profile_id not in SUPPORTED_PARSER_PROFILES:
+                raise TabularInputError("Unsupported parser profile")
+            input_name = ticket.get("input_name")
+            if input_name not in ("dataset.csv", "dataset.xlsx"):
+                raise TabularInputError("Unsupported input filename")
+            write_result(preview_tabular_path(
+                IN_DIR / input_name,
+                parser_profile_id=parser_profile_id,
+                sheet=ticket.get("sheet"),
+                max_rows=ticket.get("max_rows", 15),
+            ))
+        except (TabularInputError, TabularLimitError) as exc:
+            code, status = (
+                ("INPUT_INVALID", 2) if isinstance(exc, TabularInputError)
+                else ("RESOURCE_LIMIT", 3)
+            )
+            message = " ".join(str(exc).splitlines())[:512]
+            print(f"PREVIEW_ERROR:{code}:{message}", file=sys.stderr)
+            raise SystemExit(status) from None
+        return
+
     if mode == "profile":
         # The one-shot profiler can accept a field up to the host's input byte limit.
         csv.field_size_limit(64 * MIB)
@@ -378,6 +409,8 @@ def _run_ticket(ticket, mode):
                 profile_id=ticket["profile_id"],
                 parser_profile_id=parser_profile_id,
                 sheet=ticket.get("sheet"),
+                header_row=ticket.get("header_row", 1),
+                text_columns=ticket.get("text_columns", ()),
             ))
         except (ProfileInputError, ProfileLimitError) as exc:
             code, status = (
@@ -432,7 +465,7 @@ def main():
     try:
         _run_ticket(ticket, mode)
     finally:
-        if mode in ("profile", "dsl_run", "python_run", "audit_source", "render_chart"):
+        if mode in ("preview", "profile", "dsl_run", "python_run", "audit_source", "render_chart"):
             emit_import_metric()
 
 

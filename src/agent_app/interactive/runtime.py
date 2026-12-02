@@ -489,8 +489,12 @@ class InteractiveRuntime:
             row = latest.get(ref.dataset_id)
             if row is not None and row["version"] != ref.version:
                 row = self.store.get_dataset(session_id, ref.dataset_id, ref.version)
-            if row is not None and (row["sha256"], row["sheet"], row["parser_profile_id"]) == (
-                ref.sha256, ref.sheet, ref.parser_profile_id,
+            if (
+                row is not None
+                and (row["sha256"], row["sheet"], row["parser_profile_id"])
+                == (ref.sha256, ref.sheet, ref.parser_profile_id)
+                and row["header_row"] == ref.header_row
+                and json.loads(row["text_columns_json"]) == ref.text_columns
             ):
                 available.append(ref)
         return available
@@ -838,6 +842,7 @@ class InteractiveRuntime:
         return DatasetPointer(
             dataset_id=record.dataset_id, version=record.version, sha256=record.sha256, sheet=record.sheet,
             parser_profile_id=record.parser_profile_id,
+            header_row=record.header_row, text_columns=list(record.text_columns),
         )
 
     def _records(
@@ -854,6 +859,7 @@ class InteractiveRuntime:
                 dataset=Dataset(
                     id=row["dataset_id"], sha256=row["sha256"], sheet=row["sheet"],
                     parser_profile_id=row["parser_profile_id"],
+                    header_row=row["header_row"], text_columns=json.loads(row["text_columns_json"]),
                 ),
                 version=row["version"],
                 stored_path=Path(row["stored_path"]), byte_size=row["byte_size"],

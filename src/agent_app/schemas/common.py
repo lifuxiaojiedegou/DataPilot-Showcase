@@ -4,6 +4,8 @@ from pydantic import (
     AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_serializer,
 )
 
+from agent_app.runtime_core.profile import normalize_text_columns
+
 
 IdStr = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,63}$")]
 Sha256Str = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
@@ -38,6 +40,13 @@ Ids = Annotated[
 FourIds = Annotated[Ids, Field(max_length=4)]
 
 
+def _text_column_ids(ids: list[str]) -> list[str]:
+    return list(normalize_text_columns(ids))
+
+
+TextColumnIds = Annotated[list[IdStr], Field(max_length=64), AfterValidator(_text_column_ids)]
+
+
 class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -61,6 +70,17 @@ class Dataset(Contract):
     sha256: Sha256Str
     sheet: ShortStr | None
     parser_profile_id: IdStr
+    header_row: Annotated[int, Field(ge=1, le=100)] = 1
+    text_columns: TextColumnIds = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def _omit_default_import_options(self, serialize):
+        data = serialize(self)
+        if self.header_row == 1:
+            data.pop("header_row", None)
+        if not self.text_columns:
+            data.pop("text_columns", None)
+        return data
 
 
 class Context(Contract):

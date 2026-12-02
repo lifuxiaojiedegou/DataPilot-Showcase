@@ -25,7 +25,7 @@ from agent_app.eval_route_b import _APPROVAL, _CODE, _QUESTION, _SCENARIOS, _Por
 from agent_app.graph import m1_graph
 from agent_app.graph.m1_graph import run_m1_graph
 from agent_app.planner.python_fixtures import ScriptedCodegenProvider
-from agent_app.runtime_core.profile import PROFILE_VERSION, profile_dataset_path
+from agent_app.runtime_core.profile import PROFILE_VERSION, profile_cache_version, profile_dataset_path
 from agent_app.runtime_core.tabular import TabularCell
 from agent_app.sandbox.collector import collect_outputs
 from agent_app.sandbox.executor import RunResult
@@ -119,22 +119,28 @@ class LocalExecutor:
     forced_error: str | None = None
 
     def run_container(self, ticket, *, image_id, inputs, session_id, dataset_id, dataset_version,
-                      attempt, finalize_on_success, run_id, timeout=None, deadline_monotonic=None):
-        assert ticket["mode"] == "python_run" and not finalize_on_success
-        assert ticket["run_id"] == run_id and ticket["attempt"] == attempt
-        self.attempts.append(attempt)
-        staging = self.root / f"attempt_{attempt}"
+                      attempt=None, finalize_on_success, run_id=None, timeout=None, deadline_monotonic=None):
+        if ticket["mode"] == "audit_source":
+            assert finalize_on_success and run_id is None
+            run_id = uuid4().hex
+            staging = self.root / f"audit_{run_id}"
+        else:
+            assert ticket["mode"] == "python_run" and not finalize_on_success
+            assert ticket["run_id"] == run_id and ticket["attempt"] == attempt
+            self.attempts.append(attempt)
+            staging = self.root / f"attempt_{attempt}"
         in_dir, job_dir, out_dir = (staging / name for name in ("in", "job", "out"))
         for path in (in_dir, job_dir, out_dir):
             path.mkdir(parents=True)
         for name, payload in inputs.items():
             (in_dir / name).write_bytes(payload)
         (job_dir / "ticket.json").write_text(json.dumps(ticket), encoding="utf-8")
-        self.store.start_run_attempt(run_id, session_id=session_id, dataset_id=dataset_id,
-                                     dataset_version=dataset_version, attempt=attempt, staging_dir=staging)
-        result = RunResult(run_id=run_id, image_digest=image_id, staging_dir=staging,
-                           container_id=uuid4().hex, exit_code=0)
-        self.store.attach_container(run_id, result.container_id, staging)
+        result = RunResult(run_id=run_id, image_digest=image_id, staging_dir=staging, exit_code=0)
+        if ticket["mode"] == "python_run":
+            self.store.start_run_attempt(run_id, session_id=session_id, dataset_id=dataset_id,
+                                         dataset_version=dataset_version, attempt=attempt, staging_dir=staging)
+            result.container_id = uuid4().hex
+            self.store.attach_container(run_id, result.container_id, staging)
         if self.forced_error is not None:
             result.error_code = "EXEC_ERROR" if self.forced_error == "OOM" else self.forced_error
             result.exit_code = 137 if self.forced_error == "OOM" else None
@@ -152,9 +158,9 @@ class LocalExecutor:
             finally:
                 csv.field_size_limit(csv_limit)
             result.stderr = stderr.getvalue().encode()
-        if result.error_code is not None:
+        if result.error_code is not None and ticket["mode"] == "python_run":
             self.store.finish_run(run_id, "FAILED", result.error_code, result.error_hint)
-        else:
+        elif result.error_code is None:
             result.outputs = collect_outputs(out_dir, staging)
         return result
 
@@ -595,16 +601,38 @@ def test_numeric_invariants(scenario, invariant, valid, invalid):
     assert outcome.attempts[0]["error_code"] == "INVARIANT_VIOLATION"
 
 
-@pytest.mark.parametrize("invariant,bad_rows,good_rows", [
-    ("monotonic_non_decreasing", [("A", "2"), ("B", "1")], [("A", "1"), ("B", "2")]),
-    ("row_keys_in_source", [("fabricated", "1")], [("A", "1")]),
-    ("sum_equals_one", [("A", "0.4"), ("B", "0.4")], [("A", "0.4"), ("B", "0.6")]),
+@pytest.mark.parametrize("invariant,bad_rows,good_rows,header_row", [
+    ("monotonic_non_decreasing", [("A", "2"), ("B", "1")], [("A", "1"), ("B", "2")], 1),
+    ("row_keys_in_source", [("fabricated", "1")], [("A", "1")], 1),
+    ("row_keys_in_source", [("Monthly report", "1")], [("A", "1")], 2),
+    ("sum_equals_one", [("A", "0.4"), ("B", "0.4")], [("A", "0.4"), ("B", "0.6")], 1),
 ])
-def test_table_invariants(scenario, invariant, bad_rows, good_rows):
+def test_table_invariants(scenario, invariant, bad_rows, good_rows, header_row):
+    if header_row == 2:
+        source = scenario.root / "facts.csv"
+        source.write_text(
+            "Monthly report;;;\n" + scenario.record.stored_path.read_text(encoding="utf-8").replace(",", ";"),
+            encoding="utf-8",
+        )
+        record = ingest_dataset(
+            source, scenario.store, scenario.root / "inputs", session_id="session", dataset_id="facts",
+            parser_profile_id="csv_auto_v1", header_row=header_row, text_columns=["c01"],
+        )
+        profile = ProfileOut.model_validate(profile_dataset_path(
+            record.stored_path, dataset_id=record.dataset_id, profile_id="profile_report",
+            parser_profile_id=record.parser_profile_id, header_row=header_row, text_columns=record.text_columns,
+        ))
+        scenario.store.put_cached_profile(
+            record.sha256, profile.model_dump_json(), sheet=record.sheet, parser_profile_id=record.parser_profile_id,
+            profile_version=profile_cache_version(header_row, record.text_columns),
+        )
+        scenario.record, scenario.profile = record, profile
     plan, good = intent(invariant, table=True), table_candidate(good_rows)
     outcome, _ = scenario.run(plan, first=table_candidate(bad_rows), heals=[good])
     assert outcome.attempts[0]["error_code"] == "INVARIANT_VIOLATION"
-    assert_published(scenario, outcome, plan, good, attempt=2)
+    replay = assert_published(scenario, outcome, plan, good, attempt=2)
+    assert replay["datasets"][0]["header_row"] == header_row
+    assert replay["datasets"][0]["text_columns"] == scenario.record.text_columns
     assert (outcome.bundle.published_dir / "table.json").is_file()
 
 
@@ -780,7 +808,7 @@ def test_disclosure_requires_frozen_left_company_date(scenario, monkeypatch, use
     audit_calls = []
 
     def capture(ticket, **kwargs):
-        if ticket["mode"] != "audit_source":
+        if ticket["mode"] != "audit_source" or "dataset.xlsx" not in kwargs["inputs"]:
             return run_container(ticket, **kwargs)
         assert use_excel and kwargs["inputs"] == {"dataset.xlsx": source.read_bytes()}
         assert ticket["action"] == "row_keys"
@@ -797,8 +825,10 @@ def test_disclosure_requires_frozen_left_company_date(scenario, monkeypatch, use
             for row in left_rows:
                 yield [TabularCell(value) for value in row]
 
-        entry.__globals__.update(OUT_DIR=out, iter_tabular_rows=sandbox_rows)
-        entry.__globals__["audit_source"](ticket)
+        with monkeypatch.context() as patch:
+            patch.setitem(entry.__globals__, "OUT_DIR", out)
+            patch.setitem(entry.__globals__, "iter_tabular_rows", sandbox_rows)
+            entry.__globals__["audit_source"](ticket)
         return RunResult(run_id=uuid4().hex, image_digest=IMAGE, exit_code=0, outputs=collect_outputs(out, staging))
 
     monkeypatch.setattr(scenario.executor, "run_container", capture)
@@ -991,7 +1021,7 @@ def test_disclosure_checks_composite_keys_at_frozen_right_row(
         run_container = scenario.executor.run_container
 
         def capture(ticket, **kwargs):
-            if ticket["mode"] != "audit_source":
+            if ticket["mode"] != "audit_source" or "dataset.xlsx" not in kwargs["inputs"]:
                 return run_container(ticket, **kwargs)
             assert kwargs["inputs"] == {"dataset.xlsx": Path(scenario.record.stored_path).read_bytes()}
             assert ticket["action"] == "disclosures"
@@ -1008,8 +1038,10 @@ def test_disclosure_checks_composite_keys_at_frozen_right_row(
                 yield [TabularCell(value) for value in right_row]
 
             entry = scenario.executor.entry
-            entry.__globals__.update(OUT_DIR=out, iter_tabular_rows=sandbox_rows)
-            entry.__globals__["audit_source"](ticket)
+            with monkeypatch.context() as patch:
+                patch.setitem(entry.__globals__, "OUT_DIR", out)
+                patch.setitem(entry.__globals__, "iter_tabular_rows", sandbox_rows)
+                entry.__globals__["audit_source"](ticket)
             return RunResult(run_id=uuid4().hex, image_digest=IMAGE, exit_code=0, outputs=collect_outputs(out, staging))
 
         monkeypatch.setattr(scenario.executor, "run_container", capture)

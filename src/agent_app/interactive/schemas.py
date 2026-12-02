@@ -5,7 +5,8 @@ from typing import Annotated, Literal, Self
 from pydantic import AfterValidator, Field, StringConstraints, field_validator, model_validator
 
 from agent_app.schemas.common import (
-    Contract, Count, FiniteNumber, FourIds, Ids, IdStr, Sha256Str, ShortStr, Text, VerificationLevel,
+    Contract, Count, FiniteNumber, FourIds, Ids, IdStr, Sha256Str, ShortStr, Text, TextColumnIds,
+    VerificationLevel,
 )
 from agent_app.schemas.plan import BasisCard
 
@@ -27,6 +28,8 @@ class DatasetPointer(Contract):
     sha256: Sha256Str
     sheet: ShortStr | None
     parser_profile_id: IdStr
+    header_row: Annotated[int, Field(ge=1, le=100)] = 1
+    text_columns: TextColumnIds = Field(default_factory=list)
 
 
 class PublishedArtifactPointer(Contract):

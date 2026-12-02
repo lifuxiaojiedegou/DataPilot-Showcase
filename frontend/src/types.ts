@@ -58,8 +58,37 @@ export interface DatasetView {
   media_type: string;
   parser_profile_id: string;
   sheet: string | null;
+  header_row?: number;
+  text_columns?: string[];
   created_at_utc: string;
   cached_profile: ProfileOut | null;
+}
+
+export interface DatasetPreviewRow {
+  row_number: number;
+  cells: string[];
+}
+
+export interface DatasetPreviewResponse {
+  dataset_id: string;
+  version: number;
+  parser_profile_id: string;
+  resolved_sheet: string | null;
+  sheets: string[];
+  resolved_encoding: string | null;
+  resolved_delimiter: string | null;
+  rows: DatasetPreviewRow[];
+  total_preview_rows: number;
+  truncated_cols: boolean;
+}
+
+export interface PlotDataArtifact {
+  type: string;
+  x: string;
+  y: string;
+  series_column?: string | null;
+  unit?: string | null;
+  points: Record<string, unknown>[];
 }
 
 export interface ScenarioView {

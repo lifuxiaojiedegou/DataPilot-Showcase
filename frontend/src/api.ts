@@ -1,8 +1,10 @@
 import type {
   ApiErrorPayload,
+  DatasetPreviewResponse,
   DatasetView,
   HealthStatus,
   PaginatedTableResponse,
+  PlotDataArtifact,
   ProfileOut,
   RowEvidenceResult,
   RunDetailResponse,
@@ -154,6 +156,34 @@ export function profileDataset(
   );
 }
 
+export function previewDataset(
+  sessionId: string,
+  datasetId: string,
+  body: { parser_profile_id?: string; sheet?: string | null; max_rows?: number } = {},
+): Promise<DatasetPreviewResponse> {
+  return requestJson<DatasetPreviewResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/datasets/${encodeURIComponent(datasetId)}/preview`,
+    { method: 'POST', sessionId, body },
+  );
+}
+
+export function updateDatasetOptions(
+  sessionId: string,
+  datasetId: string,
+  body: {
+    parser_profile_id?: string;
+    sheet?: string | null;
+    header_row?: number;
+    text_columns?: string[];
+    auto_profile?: boolean;
+  },
+): Promise<{ dataset: DatasetView; profile: ProfileOut | null }> {
+  return requestJson<{ dataset: DatasetView; profile: ProfileOut | null }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/datasets/${encodeURIComponent(datasetId)}/options`,
+    { method: 'PATCH', sessionId, body },
+  );
+}
+
 export function deleteDataset(
   sessionId: string,
   datasetId: string,
@@ -278,6 +308,13 @@ export function replayRun(
     method: 'POST',
     sessionId,
   });
+}
+
+export function getRunPlotData(sessionId: string, runId: string): Promise<PlotDataArtifact> {
+  return requestJson<PlotDataArtifact>(
+    `/api/runs/${encodeURIComponent(runId)}/artifacts/plot-data.json`,
+    { sessionId },
+  );
 }
 
 export function artifactUrl(sessionId: string, runId: string, artifactName: string): string {

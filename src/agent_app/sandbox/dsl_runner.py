@@ -2,9 +2,10 @@
 
 import csv
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from io import BytesIO, TextIOWrapper
+from itertools import islice
 from pathlib import Path
 from time import monotonic
 
@@ -12,11 +13,11 @@ from pydantic import ValidationError
 
 from agent_app import config
 from agent_app.dsl.validator import PlanValidationError, ValidatedPlan, validate_plan
-from agent_app.runtime_core.profile import PROFILE_VERSION, _HEADER_CONTROLS
+from agent_app.runtime_core.profile import _HEADER_CONTROLS, profile_cache_version
 from agent_app.runtime_core.tabular import SUPPORTED_PARSER_PROFILES, XLSX_PARSER_PROFILES
 from agent_app.schemas import Context, Dataset, ProfileOut
 from agent_app.storage.db import RunStore
-from agent_app.storage.intake import IntakeError, load_authorized_dataset_bytes
+from agent_app.storage.intake import DatasetRecord, IntakeError, load_authorized_dataset_bytes
 
 from .collector import CollectedOutput
 from .executor import SandboxExecutor, SandboxInfraError, SandboxRunnerError
@@ -53,7 +54,7 @@ def _verify_snapshot_profile(
     mismatch = "Profile does not match the frozen dataset header"
     cached = store.get_cached_profile(
         dataset.sha256, sheet=dataset.sheet, parser_profile_id=dataset.parser_profile_id,
-        profile_version=PROFILE_VERSION,
+        profile_version=profile_cache_version(dataset.header_row, dataset.text_columns),
     )
     try:
         if cached is not None:
@@ -70,7 +71,7 @@ def _verify_snapshot_profile(
             csv.field_size_limit(config.INPUT_MAX_BYTES)
         try:
             with TextIOWrapper(BytesIO(raw), encoding="utf-8-sig", newline="") as stream:
-                header = next(csv.reader(stream, strict=True), [])
+                header = next(islice(csv.reader(stream, strict=True), dataset.header_row - 1, None), [])
         except (UnicodeDecodeError, csv.Error) as exc:
             raise DslRunnerError("SCHEMA_INVALID", mismatch) from exc
         if [_HEADER_CONTROLS.sub(" ", label).strip()[:128] for label in header] != [
@@ -90,6 +91,7 @@ def run_dsl_plan(
     ctx: Context,
     validated: ValidatedPlan,
     profiles: Mapping[str, ProfileOut],
+    dataset_records: Sequence[DatasetRecord] | None = None,
     inputs_root: Path | None = None,
     authorized_period_end_overrides: frozenset[str] = frozenset(),
     allow_explicit_zero_risk_free: bool = False,
@@ -106,12 +108,15 @@ def run_dsl_plan(
         )
         if current != validated:
             raise DslRunnerError("INVARIANT_VIOLATION", "Validated plan changed before execution")
+        if dataset_records is not None and tuple(record.dataset for record in dataset_records) != tuple(ctx.datasets):
+            raise DslRunnerError("POLICY_DENIED", "Frozen dataset registrations do not match the context")
         inputs = {}
         identities = []
-        for dataset in ctx.datasets:
-            version = store.get_dataset_version(session_id, dataset)
-            if version is None:
+        for index, dataset in enumerate(ctx.datasets):
+            authorized = store.get_dataset_version(session_id, dataset)
+            if authorized is None:
                 raise DslRunnerError("POLICY_DENIED", "Frozen dataset is not authorized for session")
+            version = dataset_records[index].version if dataset_records is not None else authorized
             record, raw = load_authorized_dataset_bytes(
                 store, session_id=session_id, dataset_id=dataset.id, version=version,
                 inputs_root=inputs_root,

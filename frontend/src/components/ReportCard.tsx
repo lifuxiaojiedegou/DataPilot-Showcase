@@ -12,10 +12,12 @@ import {
   User,
   XCircle,
 } from 'lucide-react';
-import { artifactUrl, getRunTable, getRunTrace, tableCsvUrl } from '../api';
+import { artifactUrl, getRunPlotData, getRunTable, getRunTrace, tableCsvUrl } from '../api';
+import InteractiveChart from './InteractiveChart';
 import type {
   DatasetView,
   PaginatedTableResponse,
+  PlotDataArtifact,
   RunDetailResponse,
   RunEventRecord,
   RunSummaryView,
@@ -30,11 +32,15 @@ import {
   formatBytes,
   formatCellValue,
   formatDuration,
+  formatExactNumber,
   formatRowKeyLabel,
+  formatWanNumber,
   friendlyReasonHint,
   isBoundaryAnswer,
   isCompletedAnswer,
+  isMonetaryColumn,
   isNumericValue,
+  parseNumericValue,
   renderBasisLines,
 } from '../utils';
 
@@ -118,8 +124,14 @@ export default function ReportCard({
   const [traceLoading, setTraceLoading] = useState(false);
   const [traceError, setTraceError] = useState<string | null>(null);
 
+  const [plotData, setPlotData] = useState<PlotDataArtifact | null>(null);
+  const [plotLoading, setPlotLoading] = useState(false);
+  const [displayScale, setDisplayScale] = useState<'exact' | 'wan'>('exact');
+  const [copiedNotice, setCopiedNotice] = useState<string | null>(null);
+
   const rowBtnRefs = useRef<Record<number, HTMLButtonElement | null>>({});
   const traceFetchedRunRef = useRef<string | null>(null);
+  const plotFetchedRunRef = useRef<string | null>(null);
 
   // Auto-open execution strip while running, auto-collapse on completion
   useEffect(() => {
@@ -142,8 +154,59 @@ export default function ReportCard({
     setTraceLoading(false);
     setTraceError(null);
     traceFetchedRunRef.current = null;
+    setPlotData(null);
+    setPlotLoading(false);
+    plotFetchedRunRef.current = null;
+    setDisplayScale('exact');
+    setCopiedNotice(null);
     setUserPickedTab(false);
   }, [runId]);
+
+  const hasPlotArtifact = Boolean(
+    run?.artifacts.some((a) => a.name === 'plot-data.json'),
+  );
+
+  // Lazily load verified plot-data.json when chart tab is active
+  useEffect(() => {
+    if (tab !== 'chart' || !hasChart || !hasPlotArtifact) return;
+    if (plotFetchedRunRef.current === runId) return;
+    let cancelled = false;
+    let resolved = false;
+    plotFetchedRunRef.current = runId;
+    setPlotLoading(true);
+    getRunPlotData(sessionId, runId)
+      .then((res) => {
+        if (!cancelled) {
+          resolved = true;
+          setPlotData(res);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          plotFetchedRunRef.current = null;
+          setPlotData(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPlotLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      if (!resolved && plotFetchedRunRef.current === runId) {
+        plotFetchedRunRef.current = null;
+      }
+    };
+  }, [sessionId, runId, tab, hasChart, hasPlotArtifact]);
+
+  const copyExactValue = (exactText: string) => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(exactText).catch(() => {});
+    }
+    setCopiedNotice(`精确原值：${exactText}`);
+    window.setTimeout(() => {
+      setCopiedNotice((cur) => (cur === `精确原值：${exactText}` ? null : cur));
+    }, 2600);
+  };
 
   // Load paginated table when table tab is active
   useEffect(() => {
@@ -550,48 +613,123 @@ export default function ReportCard({
                 </button>
               </div>
 
-              {tab === 'table' && tableData && tableData.rows.length > 0 && (() => {
-                const publishedRows = tableData.published_rows ?? tableData.total_rows;
-                const isTruncated = Boolean(tableData.truncated || publishedRows < tableData.total_rows);
-                const exportTitle = isTruncated
-                  ? `共 ${tableData.total_rows.toLocaleString()} 行，导出已发布的前 ${publishedRows.toLocaleString()} 行`
-                  : `无损导出全部 ${tableData.total_rows.toLocaleString()} 行已验核数据`;
-                const exportLabel = isTruncated
-                  ? `导出已发布前 ${publishedRows.toLocaleString()} 行 CSV`
-                  : '导出完整 CSV';
-                return (
-                  <a
-                    className="dp-ghost-link"
-                    style={{ textDecoration: 'none' }}
-                    href={tableCsvUrl(sessionId, runId, tableData.artifact_id)}
-                    download={`datapilot_${runId.slice(0, 10)}_${tableData.artifact_id}.csv`}
-                    title={exportTitle}
-                  >
-                    <Download size={14} />
-                    <span>{exportLabel}</span>
-                  </a>
-                );
-              })()}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                {(() => {
+                  const hasMonetaryMetric = Boolean(
+                    manifest.metrics.some(
+                      (m) =>
+                        isMonetaryColumn(m.metric_id, m.unit, m.currency) &&
+                        parseNumericValue(m.canonical_value ?? m.value) !== null,
+                    ),
+                  );
+                  const hasMonetaryTableCol = Boolean(
+                    tableData?.columns.some(
+                      (col) =>
+                        isMonetaryColumn(col, tableData.units[col]) &&
+                        tableData.rows.some((r) => parseNumericValue(r[col]) !== null),
+                    ),
+                  );
+                  const hasMonetaryPlot = Boolean(
+                    plotData && isMonetaryColumn(plotData.y, plotData.unit),
+                  );
+                  if (!hasMonetaryMetric && !hasMonetaryTableCol && !hasMonetaryPlot) {
+                    return null;
+                  }
+                  return (
+                    <div className="dp-segmented" role="group" aria-label="金额显示单位">
+                      <button
+                        type="button"
+                        className={`dp-seg-btn dp-seg-btn-sm ${displayScale === 'exact' ? 'is-active' : ''}`}
+                        onClick={() => setDisplayScale('exact')}
+                      >
+                        精确原值
+                      </button>
+                      <button
+                        type="button"
+                        className={`dp-seg-btn dp-seg-btn-sm ${displayScale === 'wan' ? 'is-active' : ''}`}
+                        onClick={() => setDisplayScale('wan')}
+                        title="按万元统一展示金额，点击或悬停数值可查看精确原值（CSV 导出始终为无损原值）"
+                      >
+                        万元视图
+                      </button>
+                    </div>
+                  );
+                })()}
+
+                {tab === 'table' && tableData && tableData.rows.length > 0 && (() => {
+                  const publishedRows = tableData.published_rows ?? tableData.total_rows;
+                  const isTruncated = Boolean(tableData.truncated || publishedRows < tableData.total_rows);
+                  const exportTitle = isTruncated
+                    ? `共 ${tableData.total_rows.toLocaleString()} 行，导出已发布的前 ${publishedRows.toLocaleString()} 行`
+                    : `无损导出全部 ${tableData.total_rows.toLocaleString()} 行已验核数据`;
+                  const exportLabel = isTruncated
+                    ? `导出已发布前 ${publishedRows.toLocaleString()} 行 CSV`
+                    : '导出完整 CSV';
+                  return (
+                    <a
+                      className="dp-ghost-link"
+                      style={{ textDecoration: 'none' }}
+                      href={tableCsvUrl(sessionId, runId, tableData.artifact_id)}
+                      download={`datapilot_${runId.slice(0, 10)}_${tableData.artifact_id}.csv`}
+                      title={exportTitle}
+                    >
+                      <Download size={14} />
+                      <span>{exportLabel}</span>
+                    </a>
+                  );
+                })()}
+              </div>
             </div>
+
+            {copiedNotice && (
+              <div className="dp-exact-toast" role="status">
+                {copiedNotice}（已复制）
+              </div>
+            )}
 
             {/* Tab 1: Overview & Basis Card */}
             {tab === 'overview' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                 {manifest.metrics.length > 0 && (
                   <div className="dp-metrics-grid">
-                    {manifest.metrics.map((m) => (
-                      <div key={m.metric_id} className="dp-metric-tile">
-                        <span className="dp-metric-name">{m.metric_id}</span>
-                        <span className="dp-metric-val">
-                          {m.canonical_value ?? formatCellValue(m.value)}
-                        </span>
-                        {(m.unit || m.currency) && (
-                          <span className="dp-metric-unit">
-                            {[m.currency, m.unit].filter(Boolean).join(' · ')}
+                    {manifest.metrics.map((m) => {
+                      const rawVal = m.canonical_value ?? m.value;
+                      const isMoney = isMonetaryColumn(m.metric_id, m.unit, m.currency);
+                      const wan =
+                        displayScale === 'wan' && isMoney ? formatWanNumber(rawVal) : null;
+                      const exactDisplay =
+                        parseNumericValue(rawVal) !== null
+                          ? formatExactNumber(rawVal)
+                          : m.canonical_value ?? formatCellValue(m.value);
+                      const unitText = wan
+                        ? ['万元', m.currency, m.unit && m.unit !== m.currency ? m.unit : null]
+                            .filter(Boolean)
+                            .join(' · ')
+                        : [m.currency, m.unit].filter(Boolean).join(' · ');
+
+                      return (
+                        <div
+                          key={m.metric_id}
+                          className={`dp-metric-tile ${wan ? 'is-clickable' : ''}`}
+                          title={
+                            wan
+                              ? `精确原值：${wan.exact}${m.currency ? ` ${m.currency}` : ''}（点击查看/复制原值）`
+                              : undefined
+                          }
+                          onClick={() => {
+                            if (wan) {
+                              copyExactValue(`${wan.exact}${m.currency ? ` ${m.currency}` : ''}`);
+                            }
+                          }}
+                        >
+                          <span className="dp-metric-name">{m.metric_id}</span>
+                          <span className="dp-metric-val">
+                            {wan ? `${wan.display} 万` : exactDisplay}
                           </span>
-                        )}
-                      </div>
-                    ))}
+                          {unitText && <span className="dp-metric-unit">{unitText}</span>}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
 
@@ -627,10 +765,19 @@ export default function ReportCard({
                               const firstVal = tableData.rows[0]?.[col];
                               const isNum = isNumericValue(firstVal);
                               const unit = tableData.units[col];
+                              const isMoneyCol =
+                                displayScale === 'wan' &&
+                                isNum &&
+                                isMonetaryColumn(col, unit);
+                              const headerUnit = isMoneyCol
+                                ? unit
+                                  ? `万元 · ${unit}`
+                                  : '万元'
+                                : unit;
                               return (
                                 <th key={col} className={isNum ? 'is-num' : ''}>
                                   {col}
-                                  {unit ? ` (${unit})` : ''}
+                                  {headerUnit ? ` (${headerUnit})` : ''}
                                 </th>
                               );
                             })}
@@ -651,9 +798,34 @@ export default function ReportCard({
                               <tr key={rowIndex} className={isSelected ? 'is-selected' : ''}>
                                 {tableData.columns.map((col) => {
                                   const val = row[col];
+                                  const isNum = isNumericValue(val);
+                                  const unit = tableData.units[col];
+                                  const wan =
+                                    displayScale === 'wan' &&
+                                    isNum &&
+                                    isMonetaryColumn(col, unit)
+                                      ? formatWanNumber(val)
+                                      : null;
                                   return (
-                                    <td key={col} className={isNumericValue(val) ? 'is-num' : ''}>
-                                      {formatCellValue(val)}
+                                    <td
+                                      key={col}
+                                      className={`${isNum ? 'is-num' : ''} ${wan ? 'is-wan-cell' : ''}`}
+                                      title={
+                                        wan
+                                          ? `精确原值：${wan.exact}${unit ? ` ${unit}` : ''}（点击复制原值）`
+                                          : undefined
+                                      }
+                                      onClick={() => {
+                                        if (wan) {
+                                          copyExactValue(`${wan.exact}${unit ? ` ${unit}` : ''}`);
+                                        }
+                                      }}
+                                    >
+                                      {wan
+                                        ? wan.display
+                                        : isNum
+                                          ? formatExactNumber(val)
+                                          : formatCellValue(val)}
                                     </td>
                                   );
                                 })}
@@ -753,21 +925,13 @@ export default function ReportCard({
 
             {/* Tab 3: Chart */}
             {tab === 'chart' && hasChart && (
-              <div className="dp-chart-box">
-                <img
-                  className="dp-chart-img"
-                  src={artifactUrl(sessionId, runId, 'chart.png')}
-                  alt="已验核分析图表"
-                />
-                <a
-                  className="dp-artifact-link"
-                  href={artifactUrl(sessionId, runId, 'chart.png')}
-                  download={`datapilot_${runId.slice(0, 10)}_chart.png`}
-                >
-                  <Download size={14} />
-                  <span>下载 PNG 图表</span>
-                </a>
-              </div>
+              <InteractiveChart
+                plotData={plotData}
+                loading={plotLoading}
+                pngUrl={artifactUrl(sessionId, runId, 'chart.png')}
+                downloadName={`datapilot_${runId.slice(0, 10)}_chart.png`}
+                displayScale={displayScale}
+              />
             )}
 
             {/* Tab 4: Audit & Artifacts */}

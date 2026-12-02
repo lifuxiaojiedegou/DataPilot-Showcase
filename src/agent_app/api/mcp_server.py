@@ -486,6 +486,8 @@ def build_mcp_server(
                     sha256=row["sha256"],
                     sheet=row["sheet"],
                     parser_profile_id=row["parser_profile_id"],
+                    header_row=row["header_row"],
+                    text_columns=json.loads(row["text_columns_json"]),
                 ),
                 version=row["version"],
                 stored_path=Path(row["stored_path"]),

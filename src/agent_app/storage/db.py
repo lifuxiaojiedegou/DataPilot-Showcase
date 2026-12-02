@@ -1,5 +1,5 @@
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -11,6 +11,8 @@ import sqlite3
 from typing import TypedDict, Unpack
 from uuid import uuid4
 
+from agent_app.runtime_core.profile import normalize_text_columns
+from agent_app.runtime_core.tabular import validate_header_row
 from agent_app.schemas import Dataset
 
 
@@ -145,6 +147,8 @@ _DATASET_METADATA = {
     "media_type": "TEXT",
     "original_name": "TEXT",
     "parser_profile_id": "TEXT NOT NULL DEFAULT 'csv_utf8_v1'",
+    "header_row": "INTEGER NOT NULL DEFAULT 1 CHECK (header_row >= 1 AND header_row <= 100)",
+    "text_columns_json": "TEXT NOT NULL DEFAULT '[]'",
 }
 
 _RUN_METADATA_COLUMNS = (
@@ -159,7 +163,7 @@ class InterruptConflictError(RuntimeError):
 
 
 class DatasetInUseError(RuntimeError):
-    """An unfinished run still references the dataset."""
+    """An unfinished run or a concurrent update conflicts with the dataset change."""
 
 
 class SessionInUseError(RuntimeError):
@@ -626,9 +630,14 @@ class RunStore:
         parser_profile_id: str = "csv_utf8_v1",
         sheet: str | None = None,
         media_type: str = "text/csv",
+        header_row: int = 1,
+        text_columns: Sequence[str] = (),
         prepare_snapshot: Callable[[], None] | None = None,
         require_session: bool = False,
+        expected_version: int | None = None,
     ) -> int:
+        validate_header_row(header_row)
+        text_columns_json = json.dumps(list(normalize_text_columns(text_columns)), separators=(",", ":"))
         with self._connect() as connection:
             if require_session or prepare_snapshot is not None:
                 connection.execute("BEGIN IMMEDIATE")
@@ -642,18 +651,22 @@ class RunStore:
                 """
                 INSERT INTO datasets (
                     session_id, dataset_id, version, sha256, sheet, created_at_utc,
-                    stored_path, byte_size, original_name, parser_profile_id, media_type
+                    stored_path, byte_size, original_name, parser_profile_id, media_type,
+                    header_row, text_columns_json
                 )
-                SELECT ?, ?, COALESCE(MAX(version), 0) + 1, ?, ?, ?, ?, ?, ?, ?, ?
+                SELECT ?, ?, COALESCE(MAX(version), 0) + 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 FROM datasets WHERE session_id = ? AND dataset_id = ?
+                HAVING ? IS NULL OR MAX(version) = ?
                 RETURNING version
                 """,
                 (
                     session_id, dataset_id, sha256, sheet, _utc_now(), str(stored_path),
                     byte_size, original_name, parser_profile_id, media_type,
-                    session_id, dataset_id,
+                    header_row, text_columns_json, session_id, dataset_id, expected_version, expected_version,
                 ),
             ).fetchone()
+            if row is None:
+                raise DatasetInUseError("Dataset version changed while updating import options")
             return row["version"]
 
     def cleanup_unreferenced_snapshot(self, stored_path: Path, *, sha256: str | None = None) -> None:
@@ -784,17 +797,36 @@ class RunStore:
         return list(dict.fromkeys((Path(row["stored_path"]), row["sha256"]) for row in rows if row["stored_path"]))
 
     def get_dataset_version(self, session_id: str, dataset: Dataset) -> int | None:
+        text_columns_json = json.dumps(list(normalize_text_columns(dataset.text_columns)), separators=(",", ":"))
         with self._connect() as connection:
             row = connection.execute(
                 """
                 SELECT version FROM datasets
                 WHERE session_id = ? AND dataset_id = ? AND sha256 = ?
-                    AND sheet IS ? AND parser_profile_id = ?
+                    AND sheet IS ? AND parser_profile_id = ? AND header_row = ? AND text_columns_json = ?
                 ORDER BY version DESC LIMIT 1
                 """,
-                (session_id, dataset.id, dataset.sha256, dataset.sheet, dataset.parser_profile_id),
+                (
+                    session_id, dataset.id, dataset.sha256, dataset.sheet, dataset.parser_profile_id,
+                    dataset.header_row, text_columns_json,
+                ),
             ).fetchone()
         return row["version"] if row is not None else None
+
+    def delete_dataset_version(self, session_id: str, dataset_id: str, version: int) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                DELETE FROM datasets
+                WHERE session_id = ? AND dataset_id = ? AND version = ?
+                    AND NOT EXISTS (
+                        SELECT 1 FROM runs
+                        WHERE session_id = datasets.session_id AND dataset_id = datasets.dataset_id
+                            AND dataset_version = datasets.version
+                    )
+                """,
+                (session_id, dataset_id, version),
+            )
 
     def get_cached_profile(
         self,

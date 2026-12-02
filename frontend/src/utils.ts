@@ -81,9 +81,68 @@ export function formatCellValue(value: unknown): string {
 }
 
 export function isNumericValue(value: unknown): boolean {
-  if (typeof value === 'number') return true;
-  if (typeof value === 'string') return /^-?\d+(?:\.\d+)?%?$/.test(value.trim());
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^[+-]?0[0-9]+$/.test(trimmed)) return false;
+    return /^[+-]?\d+(?:\.\d+)?%?$/.test(trimmed);
+  }
   return false;
+}
+
+export function parseNumericValue(val: unknown): number | null {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed || /^[+-]?0[0-9]+$/.test(trimmed) || trimmed.endsWith('%')) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+const NON_MONETARY_UNIT_RE = /(%|pct|percent|ratio|bps|pp|百分点|率|倍|次|笔|条|件|人|家|天|日|月|年|rows?|count)/i;
+const MONETARY_UNIT_RE = /(cny|rmb|usd|eur|hkd|jpy|gbp|元|圆|人民币|美元|港币|港元)/i;
+const NON_MONETARY_NAME_RE = /(rate|ratio|margin|pct|percent|roe|roa|count|qty|quantity|num|rows|days|months|years|index|seq|id|code|率|占比|比重|同比|环比|增幅|个数|数量|笔数|单数|次数|天数|序号|编号|编码)/i;
+const MONETARY_NAME_RE = /(amount|revenue|sales|gmv|profit|cost|price|income|balance|cash|asset|equity|liability|ebitda|spend|fee|tax|net_?sales|gross_?profit|销售额|金额|营收|营业收入|收入|利润|净利|毛利|成本|费用|单价|总额|成交额|回款|现金|资产|负债|权益)/i;
+
+export function isMonetaryColumn(
+  name: string,
+  unit?: string | null,
+  currency?: string | null,
+): boolean {
+  if (unit && NON_MONETARY_UNIT_RE.test(unit)) return false;
+  if (currency && currency.trim() !== '') return true;
+  if (unit && MONETARY_UNIT_RE.test(unit)) return true;
+  if (NON_MONETARY_NAME_RE.test(name)) return false;
+  return MONETARY_NAME_RE.test(name);
+}
+
+export function formatExactNumber(val: unknown): string {
+  if (val === null || val === undefined) return '—';
+  const raw = typeof val === 'number' ? String(val) : String(val).trim();
+  if (!/^[+-]?\d+(\.\d+)?$/.test(raw)) {
+    return raw;
+  }
+  const sign = raw.startsWith('-') || raw.startsWith('+') ? raw[0] : '';
+  const body = sign ? raw.slice(1) : raw;
+  const [intPart, fracPart] = body.split('.');
+  const grouped = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return fracPart !== undefined ? `${sign}${grouped}.${fracPart}` : `${sign}${grouped}`;
+}
+
+export function formatWanNumber(val: unknown): { display: string; exact: string } | null {
+  const num = parseNumericValue(val);
+  if (num === null) return null;
+  const wan = num / 10000;
+  const display = wan.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  return {
+    display,
+    exact: formatExactNumber(val),
+  };
 }
 
 export function formatBytes(bytes: number): string {

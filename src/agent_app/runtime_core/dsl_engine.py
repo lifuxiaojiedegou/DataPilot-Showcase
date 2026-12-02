@@ -97,10 +97,12 @@ class _Table:
     has_currency: bool = False
 
 
-def _parse_cell(cell: str, kind: str, *, is_xlsx: bool = False) -> Cell:
+def _parse_cell(cell: str, kind: str, *, is_xlsx: bool = False, forced_text: bool = False) -> Cell:
     stripped = cell.strip()
     if not stripped or kind == "unknown":
         return None
+    if kind == "text" and forced_text:
+        return cell
     if kind == "integer" and _INTEGER.fullmatch(stripped):
         return int(stripped)
     if kind == "decimal":
@@ -136,6 +138,7 @@ def _load_dataset(
     if not _DATASET_ID.fullmatch(dataset_id) or profile["dataset_id"] != dataset_id:
         raise DslExecutionError("Invalid frozen dataset identifier")
     kinds = {item["id"]: item["kind"] for item in profile["columns"]}
+    text_columns = set(dataset.get("text_columns") or ())
     label_columns = {item["label"].strip().lower(): item["id"] for item in profile["columns"]}
     published_column = label_columns.get("published_at")
     period_end_column = label_columns.get("period_end")
@@ -154,6 +157,7 @@ def _load_dataset(
             in_dir / f"{dataset_id}.{extension}",
             parser_profile_id=parser_profile_id,
             sheet=dataset.get("sheet"),
+            header_row=dataset.get("header_row", 1),
         )
         with closing(reader):
             header = next(reader, None)
@@ -172,7 +176,9 @@ def _load_dataset(
                     raise DslExecutionError(f"{source_name} row does not match the frozen profile width")
                 cells.extend([TabularCell("")] * (len(kinds) - len(cells)))
                 parsed = {
-                    column: _parse_cell(cell.text, kind, is_xlsx=is_xlsx) if cell.issue is None else None
+                    column: _parse_cell(
+                        cell.text, kind, is_xlsx=is_xlsx, forced_text=column in text_columns,
+                    ) if cell.issue is None else None
                     for (column, kind), cell in zip(kinds.items(), cells)
                 }
                 published_at = parsed.get(published_column)

@@ -579,7 +579,9 @@ class SandboxExecutor:
     ):
         result = RunResult(run_id=run_id or uuid4().hex, image_digest=image_id)
         mode = ticket.get("mode")
-        max_timeout = config.TIMEOUT_PROFILE_SEC if mode in ("profile", "audit_source") else config.TIMEOUT_EXEC_SEC
+        max_timeout = (
+            config.TIMEOUT_PROFILE_SEC if mode in ("profile", "preview", "audit_source") else config.TIMEOUT_EXEC_SEC
+        )
         if timeout is not None and timeout < 0:
             raise PolicyDenied("Execution timeout must be non-negative")
         effective_timeout = max_timeout if timeout is None else min(timeout, max_timeout)
@@ -589,7 +591,7 @@ class SandboxExecutor:
         container = reader = None
         started = exited = recorded = False
         try:
-            if mode not in ("smoke", "profile", "audit_source", "dsl_run", "python_run", "render_chart"):
+            if mode not in ("smoke", "profile", "preview", "audit_source", "dsl_run", "python_run", "render_chart"):
                 raise PolicyDenied("Unknown ticket mode")
             if mode in ("dsl_run", "python_run"):
                 run_id = run_id or ticket.get("run_id", f"run_{result.run_id}")
@@ -694,6 +696,7 @@ class SandboxExecutor:
             else:
                 self._collect_and_finish(
                     result, recorded, finalize_on_success=finalize_on_success, python_run=mode == "python_run",
+                    preview=mode == "preview",
                 )
         return result
 
@@ -732,6 +735,7 @@ class SandboxExecutor:
 
     def _collect_and_finish(
         self, result: RunResult, recorded: bool, *, finalize_on_success: bool = True, python_run: bool = False,
+        preview: bool = False,
     ) -> None:
         try:
             if result.error_code is None and result.exit_code == 0 and result.staging_dir is not None:
@@ -741,6 +745,7 @@ class SandboxExecutor:
                         result.staging_dir / "out",
                         self.staging_root,
                         deadline=start + config.TIMEOUT_COLLECT_SEC,
+                        preview=preview,
                     )
                 except OutputRejected as exc:
                     if python_run and isinstance(exc, InvalidOutputFormat):

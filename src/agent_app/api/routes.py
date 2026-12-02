@@ -15,13 +15,13 @@ from starlette.responses import StreamingResponse
 from agent_app.interactive.evidence import inspect_published_row_evidence
 from agent_app.interactive.runtime import InteractiveRuntime
 from agent_app.interactive.schemas import BoundedText, ClarificationResponse, DatasetPointer, RowFollowupRequest
-from agent_app.runtime_core.profile import PROFILE_VERSION
+from agent_app.runtime_core.profile import profile_cache_version
 from agent_app.sandbox.executor import SandboxInfraError, SandboxRunnerError
-from agent_app.sandbox.profile_runner import run_profile_dataset
+from agent_app.sandbox.profile_runner import run_preview_dataset, run_profile_dataset
 from agent_app.schemas.common import Contract, IdStr, Text, unique_ids
 from agent_app.schemas.profile import ProfileOut
 from agent_app.storage.db import RunStore
-from agent_app.storage.intake import ingest_dataset
+from agent_app.storage.intake import ingest_dataset, register_dataset_options
 
 from .publications import ARTIFACT_MEDIA_TYPES, Publication, artifact_bytes, replay_datasets, replay_plan, run_detail, run_summary
 from .scenarios import DEMO_DATA_ROOT, SCENARIOS, SCENARIOS_BY_ID
@@ -44,6 +44,20 @@ class NewSession(Contract):
 
 class UpdateSession(Contract):
     title: BoundedText | None = None
+
+
+class PreviewDatasetOptions(Contract):
+    parser_profile_id: str | None = None
+    sheet: str | None = None
+    max_rows: Annotated[int, Field(ge=1, le=30)] = 15
+
+
+class UpdateDatasetOptions(Contract):
+    parser_profile_id: str | None = None
+    sheet: str | None = None
+    header_row: Annotated[int, Field(ge=1, le=100)] | None = None
+    text_columns: Annotated[list[IdStr], Field(max_length=64)] | None = None
+    auto_profile: bool = True
 
 
 class NewRun(Contract):
@@ -138,9 +152,11 @@ def _dataset_view(store: RunStore, row: Row) -> dict:
             "parser_profile_id", "sheet", "created_at_utc",
         )
     }
+    view["header_row"] = int(row["header_row"] or 1)
+    view["text_columns"] = json.loads(row["text_columns_json"] or "[]")
     cached = store.get_cached_profile(
         row["sha256"], sheet=row["sheet"], parser_profile_id=row["parser_profile_id"],
-        profile_version=PROFILE_VERSION,
+        profile_version=profile_cache_version(view["header_row"], view["text_columns"]),
     )
     profile = None
     if cached is not None:
@@ -314,6 +330,72 @@ def profile_dataset(session_id: str, dataset_id: str, session: OwnedSession, run
         runtime.finish_profile(lease, cleanup_confirmed=cleanup_confirmed)
 
 
+@router.post("/sessions/{session_id}/datasets/{dataset_id}/preview")
+def preview_dataset(
+    session_id: str, dataset_id: str, session: OwnedSession, runtime: Runtime, request: Request,
+    body: PreviewDatasetOptions | None = None,
+):
+    options = body or PreviewDatasetOptions()
+    store = runtime.store
+    row = store.get_dataset_for_session(session_id, dataset_id)
+    lease = runtime.execution_slot.try_acquire(f"preview_{uuid4().hex}", "preview")
+    cleanup_confirmed = True
+    try:
+        result = run_preview_dataset(
+            runtime.executor, store, runtime.image_id, session_id=session_id, dataset_id=dataset_id,
+            dataset_version=row["version"], parser_profile_id=options.parser_profile_id,
+            sheet=options.sheet if "sheet" in options.model_fields_set else ...,
+            max_rows=options.max_rows, inputs_root=request.app.state.inputs_root,
+        )
+        cleanup_confirmed = not result.container_triggered or result.cleanup_confirmed
+        if not cleanup_confirmed:
+            raise APIError(503, "INFRA_ERROR", "Sandbox cleanup could not be confirmed")
+        return {"dataset_id": dataset_id, "version": row["version"], **result.preview}
+    except (SandboxRunnerError, SandboxInfraError) as exc:
+        cleanup_confirmed = not exc.container_triggered or getattr(exc, "cleanup_confirmed", False)
+        raise
+    finally:
+        runtime.finish_profile(lease, cleanup_confirmed=cleanup_confirmed)
+
+
+@router.patch("/sessions/{session_id}/datasets/{dataset_id}/options")
+def update_dataset_options(
+    session_id: str, dataset_id: str, body: UpdateDatasetOptions,
+    session: OwnedSession, runtime: Runtime, request: Request,
+):
+    store = runtime.store
+    lease = runtime.execution_slot.try_acquire(f"profile_{uuid4().hex}", "profile") if body.auto_profile else None
+    cleanup_confirmed = True
+    try:
+        record = register_dataset_options(
+            store, session_id=session_id, dataset_id=dataset_id, parser_profile_id=body.parser_profile_id,
+            sheet=body.sheet if "sheet" in body.model_fields_set else ...,
+            header_row=body.header_row, text_columns=body.text_columns,
+        )
+        profile = None
+        if body.auto_profile:
+            try:
+                result = run_profile_dataset(
+                    runtime.executor, store, runtime.image_id, session_id=session_id, dataset_id=dataset_id,
+                    dataset_version=record.version, inputs_root=request.app.state.inputs_root,
+                    register_run_dataset_ref=False,
+                )
+                cleanup_confirmed = not result.container_triggered or result.cleanup_confirmed
+                if not cleanup_confirmed:
+                    raise APIError(503, "INFRA_ERROR", "Sandbox cleanup could not be confirmed")
+                profile = result.profile.model_dump(mode="json")
+            except Exception as exc:
+                if isinstance(exc, (SandboxRunnerError, SandboxInfraError)):
+                    cleanup_confirmed = not exc.container_triggered or getattr(exc, "cleanup_confirmed", False)
+                store.delete_dataset_version(session_id, dataset_id, record.version)
+                raise
+        row = store.get_dataset_for_session(session_id, dataset_id, record.version)
+        return {"dataset": _dataset_view(store, row), "profile": profile}
+    finally:
+        if lease is not None:
+            runtime.finish_profile(lease, cleanup_confirmed=cleanup_confirmed)
+
+
 @router.delete("/sessions/{session_id}/datasets/{dataset_id}")
 def delete_dataset(session_id: str, dataset_id: str, session: OwnedSession, runtime: Runtime):
     for path, sha256 in runtime.delete_dataset_for_session(session_id, dataset_id):
@@ -334,6 +416,7 @@ def submit_run(body: NewRun, request: Request, runtime: Runtime):
             pointers.append(DatasetPointer(
                 dataset_id=dataset_id, version=row["version"], sha256=row["sha256"],
                 parser_profile_id=row["parser_profile_id"], sheet=row["sheet"],
+                header_row=row["header_row"], text_columns=json.loads(row["text_columns_json"]),
             ))
     if body.rag_enabled and runtime.rag_retriever is None:
         raise APIError(503, "INFRA_ERROR", "Offline dictionary RAG is not loaded")

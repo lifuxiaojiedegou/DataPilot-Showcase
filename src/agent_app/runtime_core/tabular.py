@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -21,7 +22,7 @@ from decimal import (
     ROUND_HALF_UP,
     localcontext,
 )
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path
 from typing import BinaryIO
 
@@ -33,6 +34,7 @@ MAX_COLUMNS = 50
 MAX_CELLS = 2_000_000
 MAX_XLSX_UNCOMPRESSED_BYTES = 48 * 1024 * 1024
 MAX_XLSX_MEMBERS = 256
+_XLSX_WORKSHEET_COLUMNS = 16_384
 
 _CHUNK_SIZE = 64 * 1024
 _UNSAFE_XML = re.compile(rb"<!DOCTYPE|<!ENTITY", re.IGNORECASE)
@@ -146,18 +148,20 @@ def resolve_csv_format(path: Path, parser_profile_id: str) -> tuple[str, str]:
     return encoding, best_delimiter
 
 
-def _csv_rows(path: Path, parser_profile_id: str) -> Iterator[list[str] | list[TabularCell]]:
+def validate_header_row(header_row: int) -> None:
+    if not isinstance(header_row, int) or isinstance(header_row, bool) or not 1 <= header_row <= 100:
+        raise TabularInputError("Header row must be between 1 and 100")
+
+
+@contextmanager
+def _open_csv_rows(
+    path: Path, parser_profile_id: str
+) -> Iterator[tuple[Iterator[list[str]], str, str]]:
     encoding = None
     try:
         encoding, delimiter = resolve_csv_format(path, parser_profile_id)
         with path.open(encoding=encoding, newline="") as stream:
-            reader = csv.reader(stream, delimiter=delimiter, strict=True)
-            header = next(reader, None)
-            if not header:
-                raise TabularInputError("CSV header is missing or empty")
-            yield header
-            for row in reader:
-                yield [TabularCell(text) for text in row]
+            yield csv.reader(stream, delimiter=delimiter, strict=True), encoding, delimiter
     except UnicodeDecodeError:
         if encoding == "utf-8-sig":
             raise TabularInputError("CSV is not valid UTF-8") from None
@@ -166,6 +170,19 @@ def _csv_rows(path: Path, parser_profile_id: str) -> Iterator[list[str] | list[T
         raise TabularInputError("CSV encoding is invalid or corrupted") from None
     except csv.Error:
         raise TabularInputError("CSV could not be parsed") from None
+
+
+def _csv_rows(
+    path: Path, parser_profile_id: str, *, header_row: int = 1
+) -> Iterator[list[str] | list[TabularCell]]:
+    validate_header_row(header_row)
+    with _open_csv_rows(path, parser_profile_id) as (reader, _, _):
+        header = next(islice(reader, header_row - 1, None), None)
+        if not header:
+            raise TabularInputError("CSV header is missing or empty")
+        yield header
+        for row in reader:
+            yield [TabularCell(text) for text in row]
 
 
 class _XmlReader:
@@ -272,16 +289,21 @@ def _xml_elements(
         raise TabularInputError("Workbook XML could not be parsed") from None
 
 
-def _worksheet(workbook: _WorkbookZip, sheet: str | None) -> tuple[str, bool]:
+def _worksheet(workbook: _WorkbookZip, sheet: str | None) -> tuple[str, bool, str, list[str]]:
     selected = None
+    sheets = []
     date1904 = False
     for element in workbook.elements(
         "xl/workbook.xml", ("workbook", "workbookPr"), ("workbook", "sheets", "sheet")
     ):
         if _local_name(element.tag) == "workbookPr":
             date1904 = element.get("date1904") in {"1", "true"}
-        elif selected is None and (sheet is None or element.get("name") == sheet):
-            selected = dict(element.attrib)
+        else:
+            sheet_name = element.get("name")
+            if sheet_name is not None:
+                sheets.append(sheet_name)
+            if selected is None and (sheet is None or sheet_name == sheet):
+                selected = dict(element.attrib)
     if selected is None:
         if sheet is not None:
             raise TabularInputError(f"Worksheet not found: {sheet}")
@@ -305,7 +327,7 @@ def _worksheet(workbook: _WorkbookZip, sheet: str | None) -> tuple[str, bool]:
         raise TabularInputError("Unsafe worksheet relationship target")
     if name not in workbook.members:
         raise TabularInputError("Worksheet ZIP member is missing")
-    return name, date1904
+    return name, date1904, selected.get("name", ""), sheets
 
 
 def _rich_text(element: ET.Element | None) -> str:
@@ -429,7 +451,7 @@ def _xlsx_cell(
 
 
 def _xlsx_cells(
-    row: ET.Element, strings: list[str], date_styles: dict[int, bool], date1904: bool
+    row: ET.Element, strings: list[str], date_styles: dict[int, bool], date1904: bool, *, max_columns: int,
 ) -> dict[int, TabularCell]:
     cells = {}
     column = -1
@@ -444,68 +466,123 @@ def _xlsx_cells(
             if not match:
                 raise TabularInputError("Invalid worksheet cell reference")
             letters = match[1]
-            if len(letters) > 2:
-                raise TabularLimitError(f"Column count exceeds {MAX_COLUMNS}")
+            if len(letters) > 3:
+                raise TabularLimitError(f"Column count exceeds {max_columns}")
             column = 0
             for letter in letters:
                 column = 26 * column + ord(letter) - ord("A") + 1
             column -= 1
-        if column >= MAX_COLUMNS:
-            raise TabularLimitError(f"Column count exceeds {MAX_COLUMNS}")
+        if column >= max_columns:
+            raise TabularLimitError(f"Column count exceeds {max_columns}")
         if column in cells:
             raise TabularInputError("Duplicate worksheet cell reference")
         cells[column] = _xlsx_cell(element, strings, date_styles, date1904)
     return cells
 
 
-def _xlsx_rows(path: Path, sheet: str | None) -> Iterator[list[str] | list[TabularCell]]:
+def _xlsx_sheet_rows(
+    workbook: _WorkbookZip, sheet_path: str, date1904: bool, *, max_columns: int,
+) -> Iterator[dict[int, TabularCell]]:
+    strings = []
+    if "xl/sharedStrings.xml" in workbook.members:
+        strings = [
+            _rich_text(item)
+            for item in workbook.elements("xl/sharedStrings.xml", ("sst", "si"))
+        ]
+    date_styles = _date_styles(workbook)
+    for element in workbook.elements(sheet_path, ("worksheet", "sheetData", "row")):
+        cells = _xlsx_cells(element, strings, date_styles, date1904, max_columns=max_columns)
+        element.clear()
+        populated = {index: cell for index, cell in cells.items() if cell.text or cell.issue}
+        if populated:
+            yield populated
+
+
+@contextmanager
+def _open_xlsx_rows(
+    path: Path, sheet: str | None, *, max_columns: int = MAX_COLUMNS,
+) -> Iterator[tuple[Iterator[dict[int, TabularCell]], str, list[str]]]:
     try:
         with zipfile.ZipFile(path, "r") as archive:
             workbook = _WorkbookZip(archive)
-            sheet_name, date1904 = _worksheet(workbook, sheet)
-            strings = []
-            if "xl/sharedStrings.xml" in workbook.members:
-                strings = [
-                    _rich_text(item)
-                    for item in workbook.elements("xl/sharedStrings.xml", ("sst", "si"))
-                ]
-            date_styles = _date_styles(workbook)
-
-            width = 0
-            for element in workbook.elements(sheet_name, ("worksheet", "sheetData", "row")):
-                cells = _xlsx_cells(element, strings, date_styles, date1904)
-                element.clear()
-                if not width:
-                    if not any(cell.text or cell.issue for cell in cells.values()):
-                        continue
-                    if any(cell.issue is not None for cell in cells.values()):
-                        raise TabularInputError("Worksheet header contains an uncached or error formula")
-                    width = 1 + max(index for index, cell in cells.items() if cell.text)
-                    yield [cells.get(index, _EMPTY_CELL).text for index in range(width)]
-                else:
-                    last = max(
-                        (index for index, cell in cells.items() if cell.text or cell.issue), default=-1
-                    )
-                    if last >= 0:
-                        yield [cells.get(index, _EMPTY_CELL) for index in range(max(width, last + 1))]
-            if not width:
-                raise TabularInputError("Worksheet header is missing or empty")
+            sheet_path, date1904, resolved_sheet, sheets = _worksheet(workbook, sheet)
+            with closing(_xlsx_sheet_rows(workbook, sheet_path, date1904, max_columns=max_columns)) as reader:
+                yield reader, resolved_sheet, sheets
     except (zipfile.BadZipFile, OSError, EOFError, NotImplementedError, zlib.error):
         raise TabularInputError("Excel ZIP could not be read") from None
 
 
+def _xlsx_rows(
+    path: Path, sheet: str | None, *, header_row: int = 1
+) -> Iterator[list[str] | list[TabularCell]]:
+    validate_header_row(header_row)
+    with _open_xlsx_rows(path, sheet) as (reader, _, _):
+        header = next(islice(reader, header_row - 1, None), None)
+        if not header:
+            raise TabularInputError("Worksheet header is missing or empty")
+        if any(cell.issue is not None for cell in header.values()):
+            raise TabularInputError("Worksheet header contains an uncached or error formula")
+        width = 1 + max(index for index, cell in header.items() if cell.text)
+        yield [header.get(index, _EMPTY_CELL).text for index in range(width)]
+        for cells in reader:
+            yield [cells.get(index, _EMPTY_CELL) for index in range(max(width, max(cells) + 1))]
+
+
 def iter_tabular_rows(
-    path: Path, *, parser_profile_id: str, sheet: str | None = None
+    path: Path, *, parser_profile_id: str, sheet: str | None = None, header_row: int = 1
 ) -> Iterator[list[str] | list[TabularCell]]:
     """Yield the header first, followed by the decoded data rows."""
+    validate_header_row(header_row)
     if not isinstance(parser_profile_id, str) or parser_profile_id not in SUPPORTED_PARSER_PROFILES:
         raise TabularInputError("Unsupported parser profile")
     if parser_profile_id in XLSX_PARSER_PROFILES:
-        yield from _xlsx_rows(path, sheet)
+        yield from _xlsx_rows(path, sheet, header_row=header_row)
     else:
         if sheet is not None:
             raise TabularInputError("CSV inputs do not support worksheet selection")
-        yield from _csv_rows(path, parser_profile_id)
+        yield from _csv_rows(path, parser_profile_id, header_row=header_row)
+
+
+def preview_tabular_path(
+    path: Path, *, parser_profile_id: str, sheet: str | None = None,
+    max_rows: int = 15, max_cols: int = 30,
+) -> dict:
+    """Return a bounded sample before assigning header and data roles."""
+    if type(max_rows) is not int or not 1 <= max_rows <= 30:
+        raise TabularInputError("Preview row count must be between 1 and 30")
+    if type(max_cols) is not int or not 1 <= max_cols <= 40:
+        raise TabularInputError("Preview column count must be between 1 and 40")
+    if not isinstance(parser_profile_id, str) or parser_profile_id not in SUPPORTED_PARSER_PROFILES:
+        raise TabularInputError("Unsupported parser profile")
+
+    rows = []
+    truncated_cols = False
+    resolved_sheet, sheets = None, []
+    encoding = delimiter = None
+    if parser_profile_id in XLSX_PARSER_PROFILES:
+        with _open_xlsx_rows(path, sheet, max_columns=_XLSX_WORKSHEET_COLUMNS) as (reader, resolved_sheet, sheets):
+            for number, cells in enumerate(islice(reader, max_rows), 1):
+                width = max(cells) + 1
+                truncated_cols |= width > max_cols
+                values = [cells.get(index, _EMPTY_CELL).text[:120] for index in range(min(width, max_cols))]
+                rows.append({"row_number": number, "cells": values})
+    else:
+        if sheet is not None:
+            raise TabularInputError("CSV inputs do not support worksheet selection")
+        with _open_csv_rows(path, parser_profile_id) as (reader, encoding, delimiter):
+            for number, cells in enumerate(islice(reader, max_rows), 1):
+                truncated_cols |= len(cells) > max_cols
+                rows.append({"row_number": number, "cells": [cell[:120] for cell in cells[:max_cols]]})
+    return {
+        "parser_profile_id": parser_profile_id,
+        "resolved_sheet": resolved_sheet,
+        "sheets": sheets,
+        "resolved_encoding": encoding,
+        "resolved_delimiter": delimiter,
+        "rows": rows,
+        "total_preview_rows": len(rows),
+        "truncated_cols": truncated_cols,
+    }
 
 
 def source_column(header: list[str], name: str) -> int | None:

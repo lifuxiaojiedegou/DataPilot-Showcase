@@ -15,6 +15,7 @@ import {
   listScenarios,
   listSessions,
   loadScenario,
+  previewDataset,
   profileDataset,
   renameSession,
   replayRun,
@@ -22,16 +23,20 @@ import {
   submitRowFollowup,
   submitRun,
   subscribeRunEvents,
+  updateDatasetOptions,
   uploadDataset,
 } from './api';
 import ClarificationCard from './components/ClarificationCard';
 import Composer from './components/Composer';
 import DataDrawer from './components/DataDrawer';
 import EvidenceDrawer, { type ActiveEvidenceContext } from './components/EvidenceDrawer';
+import ImportPreviewModal from './components/ImportPreviewModal';
 import ReportCard, { type RowReturnTarget } from './components/ReportCard';
 import Sidebar from './components/Sidebar';
 import WelcomeView from './components/WelcomeView';
 import type {
+  DatasetPreviewResponse,
+  DatasetView,
   HealthStatus,
   ProfileOut,
   RunDetailResponse,
@@ -131,6 +136,7 @@ export default function App() {
   const [cancelingRunId, setCancelingRunId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [profilingId, setProfilingId] = useState<string | null>(null);
+  const [previewDatasetTarget, setPreviewDatasetTarget] = useState<DatasetView | null>(null);
   const [deletingSessionId, setDeletingSessionId] = useState<string | null>(null);
 
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -689,7 +695,9 @@ export default function App() {
       });
       await refreshSession(targetSid);
       if (activeSessionIdRef.current !== targetSid || sessionEpochRef.current !== epoch) return;
-      setNoticeBanner(`已上传 ${ds.original_name}，可在右上角“数据集”点击“探查结构”查看沙箱解析字段。`);
+      setNoticeBanner(
+        `已上传 ${ds.original_name}，可在右上角“数据集”点击“表头与编号”指定列名行或编号文本列，或直接提问。`,
+      );
     } catch (err) {
       if (activeSessionIdRef.current === targetSid) {
         const raw = err instanceof Error ? err.message : '上传表格失败';
@@ -732,6 +740,45 @@ export default function App() {
     } finally {
       setProfilingId((prev) => (prev === datasetId ? null : prev));
     }
+  };
+
+  const handlePreviewDataset = async (
+    datasetId: string,
+    opts: { parser_profile_id?: string; sheet?: string | null; max_rows?: number },
+  ): Promise<DatasetPreviewResponse> => {
+    const targetSid = sessionId;
+    if (!targetSid) {
+      throw new Error('当前没有活动会话');
+    }
+    return previewDataset(targetSid, datasetId, opts);
+  };
+
+  const handleApplyDatasetOptions = async (
+    datasetId: string,
+    opts: {
+      parser_profile_id?: string;
+      sheet?: string | null;
+      header_row: number;
+      text_columns: string[];
+      auto_profile: boolean;
+    },
+  ): Promise<{ dataset: DatasetView; profile: ProfileOut | null }> => {
+    const targetSid = sessionId;
+    const epoch = sessionEpochRef.current;
+    if (!targetSid) {
+      throw new Error('当前没有活动会话');
+    }
+    const res = await updateDatasetOptions(targetSid, datasetId, opts);
+    if (activeSessionIdRef.current === targetSid && sessionEpochRef.current === epoch) {
+      await refreshSession(targetSid);
+      const profileSummary = res.profile
+        ? `${res.profile.columns.length} 列、${res.profile.row_count} 条数据`
+        : `第 ${res.dataset.header_row ?? opts.header_row} 行作为列名`;
+      setNoticeBanner(
+        `已更新 ${res.dataset.original_name}（v${res.dataset.version}）：第 ${res.dataset.header_row ?? opts.header_row} 行作为列名 · ${profileSummary}。`,
+      );
+    }
+    return res;
   };
 
   const handleDeleteDataset = async (datasetId: string) => {
@@ -1285,11 +1332,25 @@ export default function App() {
             onToggleSelectDataset={handleToggleDatasetSelection}
             onUploadFile={handleUploadFile}
             onProfileDataset={handleProfileDataset}
+            onOpenPreviewDataset={(ds) => setPreviewDatasetTarget(ds)}
             onDeleteDataset={handleDeleteDataset}
             onLoadScenario={handleLoadScenario}
           />
         )}
       </div>
+
+      {previewDatasetTarget && (
+        <ImportPreviewModal
+          dataset={
+            datasets.find((d) => d.dataset_id === previewDatasetTarget.dataset_id) ??
+            previewDatasetTarget
+          }
+          busy={isBusy}
+          onClose={() => setPreviewDatasetTarget(null)}
+          onPreview={handlePreviewDataset}
+          onApply={handleApplyDatasetOptions}
+        />
+      )}
     </div>
   );
 }

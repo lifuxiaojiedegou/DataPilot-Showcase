@@ -5,6 +5,7 @@ import {
   Database,
   FileSpreadsheet,
   Search,
+  SlidersHorizontal,
   Trash2,
   Upload,
   X,
@@ -26,6 +27,7 @@ interface DataDrawerProps {
   onToggleSelectDataset: (datasetId: string) => void;
   onUploadFile: (file: File, opts: { parser_profile_id?: string; sheet?: string }) => Promise<void>;
   onProfileDataset: (datasetId: string) => Promise<ProfileOut | null>;
+  onOpenPreviewDataset: (dataset: DatasetView) => void;
   onDeleteDataset: (datasetId: string) => Promise<void>;
   onLoadScenario: (scenario: ScenarioView) => Promise<void>;
 }
@@ -44,6 +46,7 @@ export default function DataDrawer({
   onToggleSelectDataset,
   onUploadFile,
   onProfileDataset,
+  onOpenPreviewDataset,
   onDeleteDataset,
   onLoadScenario,
 }: DataDrawerProps) {
@@ -56,7 +59,7 @@ export default function DataDrawer({
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const profileCacheKey = (ds: DatasetView): string =>
-    `${ds.dataset_id}:v${ds.version}:${ds.sha256}:${ds.parser_profile_id}:${ds.sheet ?? ''}`;
+    `${ds.dataset_id}:v${ds.version}:${ds.sha256}:${ds.parser_profile_id}:${ds.sheet ?? ''}:h${ds.header_row ?? 1}:t${(ds.text_columns ?? []).join(',')}`;
 
   const handleFileChange = async (file: File | null) => {
     if (!file) return;
@@ -209,23 +212,40 @@ export default function DataDrawer({
                               <div className="dp-dataset-meta">
                                 {formatBytes(ds.byte_size)} · v{ds.version}
                                 {profile ? ` · ${profile.row_count} 行 / ${profile.columns.length} 列` : ''}
+                                {(ds.header_row ?? 1) > 1 ? ` · 表头第 ${ds.header_row} 行` : ''}
+                                {(ds.text_columns?.length ?? 0) > 0
+                                  ? ` · ${ds.text_columns?.length} 列编号文本`
+                                  : ''}
                               </div>
                             </span>
                           </label>
                         </div>
 
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                          <button
-                            type="button"
-                            className="dp-ghost-link"
-                            disabled={isProfiling || busy}
-                            onClick={() => void handleProfile(ds)}
-                          >
-                            <Search size={13} />
-                            <span>
-                              {isProfiling ? '沙箱探查中…' : expanded ? '收起列结构' : '探查结构'}
-                            </span>
-                          </button>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4, flexWrap: 'wrap' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                            <button
+                              type="button"
+                              className="dp-ghost-link"
+                              disabled={isProfiling || busy}
+                              onClick={() => void handleProfile(ds)}
+                            >
+                              <Search size={13} />
+                              <span>
+                                {isProfiling ? '沙箱探查中…' : expanded ? '收起列结构' : '探查结构'}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              className="dp-ghost-link"
+                              disabled={busy}
+                              onClick={() => onOpenPreviewDataset(ds)}
+                              title="点选表头行、切换编码或指定编号列为文本"
+                            >
+                              <SlidersHorizontal size={13} />
+                              <span>表头与编号</span>
+                            </button>
+                          </div>
 
                           <button
                             type="button"

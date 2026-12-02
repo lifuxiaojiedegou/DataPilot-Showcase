@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from agent_app.interactive.evidence import _json_object, _read_verified
 from agent_app.interactive.schemas import DatasetPointer
-from agent_app.runtime_core.profile import PROFILE_VERSION
+from agent_app.runtime_core.profile import profile_cache_version
 from agent_app.schemas.plan import PlanOut, PythonIntent
 from agent_app.schemas.profile import ProfileOut
 from agent_app.schemas.result import ResultManifest
@@ -164,6 +164,7 @@ def replay_datasets(replay: dict, manifest: ResultManifest) -> list[DatasetPoint
         DatasetPointer(
             dataset_id=entry["id"], version=entry["version"], sha256=entry["sha256"],
             sheet=entry["sheet"], parser_profile_id=entry["parser_profile_id"],
+            header_row=entry.get("header_row", 1), text_columns=entry.get("text_columns", []),
         )
         for entry in replay["datasets"]
     ]
@@ -184,7 +185,7 @@ def _column_labels(store: RunStore, datasets: list[DatasetPointer]) -> dict[str,
     for dataset in datasets:
         cached = store.get_cached_profile(
             dataset.sha256, sheet=dataset.sheet, parser_profile_id=dataset.parser_profile_id,
-            profile_version=PROFILE_VERSION,
+            profile_version=profile_cache_version(dataset.header_row, dataset.text_columns),
         )
         if cached is None:
             continue
@@ -225,6 +226,8 @@ def run_detail(store: RunStore, run: Row, pending_interrupt: dict | None) -> dic
             (current := active.get(pointer.dataset_id)) is None
             or (current["sha256"], current["sheet"], current["parser_profile_id"])
             != (pointer.sha256, pointer.sheet, pointer.parser_profile_id)
+            or current["header_row"] != pointer.header_row
+            or json.loads(current["text_columns_json"]) != pointer.text_columns
             for pointer in datasets
         )
         replay = {

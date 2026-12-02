@@ -637,6 +637,7 @@ def run_m1_graph(
             updates["dsl_outcome"] = run_dsl_plan(
                 executor, store, image_id, session_id=session_id, ctx=ctx,
                 validated=state["validated_plan"], profiles=state["profiles"], inputs_root=inputs_root,
+                dataset_records=records,
                 authorized_period_end_overrides=authorized_period_end_overrides,
                 allow_explicit_zero_risk_free=allow_explicit_zero_risk_free,
                 deadline_monotonic=global_deadline,
