@@ -1,8 +1,10 @@
 """Live provider integration over mock HTTP and the local sandbox entrypoint."""
 
 import json
+import re
 import runpy
 from decimal import Decimal
+from pathlib import Path
 from threading import Event, Thread
 
 import httpx
@@ -165,23 +167,64 @@ def test_custom_csv_publishes_verified_dsl_with_provider_usage(harness):
     _assert_usage(store, run["run_id"], ["PLAN"])
 
 
-def test_invalid_column_retries_with_feedback(harness):
+@pytest.mark.parametrize(("failure", "expected", "offending_id"), [
+    ("unknown_input", "Plan references columns outside the input schema", "c99"),
+    ("duplicate_output",
+     "[duplicate_aggregate_output] at steps[0].options.aggregations[1].output. "
+     "Give this aggregation a unique output name that does not collide with group_by or earlier aggregations in the same step.",
+     "secret_col"),
+    ("group_by_collision",
+     "[duplicate_aggregate_output] at steps[0].options.aggregations[0].output. "
+     "Give this aggregation a unique output name that does not collide with group_by or earlier aggregations in the same step.",
+     "c01"),
+    ("dsl_order_by", "[result_order_by_unknown_field] at result.order_by[0].column_id. "
+     "Reference an output field name declared in result.fields (not a raw input column ID or dropped step column).", "c99"),
+    ("python_order_by", "[result_order_by_unknown_field] at result.order_by[0].column_id. "
+     "Reference an output field name declared in result.fields (not a raw input column ID or dropped step column).", "c99"),
+])
+def test_invalid_plan_retries_with_feedback(harness, failure, expected, offending_id):
     create, store, calls, _ = harness
+    python = failure == "python_order_by"
+    markers = (offending_id, SECRET_CELL, "customer_name", "custom_sales")
 
-    def plan(_body, data):
+    def respond(body, data):
+        if body["model"] == "test-code":
+            assert python
+            return {"python": PYTHON_CODE}
+        proposal = _python_intent(data["python_approval_id"]) if python else _dsl_plan()
         if len(calls) == 1:
             assert not data.get("retry_feedback")
-            return _dsl_plan("c99")
+            if failure == "unknown_input":
+                return _dsl_plan(offending_id)
+            if failure in {"duplicate_output", "group_by_collision"}:
+                options = proposal["steps"][0]["options"]
+                options["aggregations"][0]["output"] = offending_id
+                if failure == "duplicate_output":
+                    options["aggregations"].append(options["aggregations"][0].copy())
+                else:
+                    options["group_by"] = [offending_id]
+            else:
+                proposal["result"]["order_by"] = [{"column_id": offending_id, "direction": "asc"}]
+            return proposal
         assert data["retry_index"] == 1
-        assert data["retry_feedback"].startswith("COLUMN_MISMATCH:")
-        return _dsl_plan()
+        feedback = data["retry_feedback"]
+        assert feedback == f"COLUMN_MISMATCH: {expected}"
+        assert len(feedback) <= 256
+        assert all(marker not in feedback for marker in markers)
+        return proposal
 
-    with TestClient(create(plan)) as client:
-        _, headers = _upload_custom(client)
-        run = _ok(_submit(client, headers, "Sum the amount.", ["custom_sales"]), 202)
-        _assert_published(client, headers, run["run_id"], "verified_dsl")
-    assert len(calls) == 2
-    _assert_usage(store, run["run_id"], ["PLAN", "PLAN"])
+    with TestClient(create(respond)) as client:
+        session, headers = _upload_custom(client)
+        question = "Compute the range of amount via Python." if python else "Sum the amount."
+        run = _ok(_submit(client, headers, question, ["custom_sales"], authorize_python=python), 202)
+        _assert_published(client, headers, run["run_id"], "sandbox_audited" if python else "verified_dsl")
+    assert len(calls) == 2 + int(python)
+    _assert_usage(store, run["run_id"], ["PLAN", "PLAN", "CODEGEN"] if python else ["PLAN", "PLAN"])
+    stored_run = store.get_run_for_session(run["run_id"], session["session_id"])
+    trace = Path(stored_run["trace_path"]).read_text(encoding="utf-8")
+    for marker in markers:
+        # Short column IDs can occur incidentally inside an opaque trace ID or digest.
+        assert not re.search(rf"\b{re.escape(marker)}\b", trace)
 
 
 def test_clarification_interrupt_resumes_with_selected_option(harness):

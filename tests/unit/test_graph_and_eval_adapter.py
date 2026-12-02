@@ -213,6 +213,97 @@ def test_graph_edges_and_trace(local_runner, tmp_path, mode, retry_count, dsl_ru
         assert options["store"].get_run(outcome.run_id)["status"] == "SUCCEEDED"
 
 
+@pytest.mark.parametrize(
+    ("mode", "reason", "location", "fix_hint", "offending_id"),
+    [
+        (
+            "duplicate", "duplicate_aggregate_output", "steps[1].options.aggregations[1].output",
+            "Give this aggregation a unique output name that does not collide with group_by or earlier aggregations in the same step.",
+            "secret_col",
+        ),
+        (
+            "group_by", "duplicate_aggregate_output", "steps[1].options.aggregations[1].output",
+            "Give this aggregation a unique output name that does not collide with group_by or earlier aggregations in the same step.",
+            "c04",
+        ),
+        (
+            "dsl_order_by", "result_order_by_unknown_field", "result.order_by[0].column_id",
+            "Reference an output field name declared in result.fields (not a raw input column ID or dropped step column).",
+            "c99",
+        ),
+        (
+            "python_order_by", "result_order_by_unknown_field", "result.order_by[0].column_id",
+            "Reference an output field name declared in result.fields (not a raw input column ID or dropped step column).",
+            "c99",
+        ),
+    ],
+)
+def test_graph_retries_with_actionable_column_feedback(
+    local_runner, tmp_path, mode, reason, location, fix_hint, offending_id,
+):
+    options, _, dsl_mock = local_runner
+    dataset_id = "private_retail_dataset"
+    private_cell, private_label = "private_customer_value", "private_customer_label"
+    source = tmp_path / "retail.csv"
+    source.write_text(
+        f"{private_label},ingest_seq,order_date,category,region,amount_cny,is_refunded\n"
+        f"{private_cell},1,2025-11-05,文具,华东,20.50,0\n",
+        encoding="utf-8",
+    )
+    record = ingest_csv(source, options["store"], options["inputs_root"], session_id="test", dataset_id=dataset_id)
+    fixture = L1FixturePlanner()
+
+    def propose(plan_in, *, retry_feedback, retry_index):
+        valid = fixture.propose_plan(plan_in)
+        if retry_index:
+            return valid
+        if mode == "python_order_by":
+            result = valid.result.model_dump()
+            result["source"] = dataset_id
+            result["order_by"][0]["column_id"] = offending_id
+            return {
+                "route": "python", "goal": "Compute category totals", "outside_dsl_reason": "custom_statistic",
+                "approval_id": "review_approved", "result": result, "invariants": ["finite_numbers"],
+                "basis_card": {
+                    "filters": [], "deduplication": None, "alignment": None, "denominator": None,
+                    "annualization_k": None, "warning_codes": [],
+                },
+            }
+        if mode == "dsl_order_by":
+            valid.result.order_by[0].column_id = offending_id
+        else:
+            aggregations = valid.steps[1].options.aggregations
+            if mode == "duplicate":
+                aggregations[0].output = offending_id
+            aggregations[1].output = offending_id
+        return valid
+
+    planner = Mock(model_metadata=offline_model_metadata)
+    planner.propose_plan.side_effect = propose
+    outcome = m1_graph.run_m1_graph(
+        **options, session_id="test", question="L1-02", planner=planner, dataset_records=[record],
+        run_id="run_graph_feedback", authorized_python_approvals=frozenset({"review_approved"}),
+    )
+
+    assert outcome.status == "completed"
+    assert outcome.plan_retry_count == 1
+    assert dsl_mock.call_count == 1
+    first, retry = planner.propose_plan.call_args_list
+    assert first.kwargs == {"retry_feedback": None, "retry_index": 0}
+    assert retry.kwargs["retry_index"] == 1
+    feedback = retry.kwargs["retry_feedback"]
+    assert feedback == f"COLUMN_MISMATCH: [{reason}] at {location}. {fix_hint}"
+    assert len(feedback) <= 256
+    trace = outcome.trace_path.read_text(encoding="utf-8")
+    events = [json.loads(line) for line in trace.splitlines()]
+    retry_event, = [event for event in events if event["event"] == "retry"]
+    assert retry_event["plan_retry_count"] == 1 and retry_event["reason_code"] == "COLUMN_MISMATCH"
+    for marker in (offending_id, private_cell, private_label, dataset_id):
+        assert marker not in feedback
+        # Match the identifier itself, which can otherwise occur inside a trace ID or digest.
+        assert not re.search(rf"\b{re.escape(marker)}\b", trace)
+
+
 @pytest.fixture
 def graph_args(local_runner):
     options, _, _ = local_runner

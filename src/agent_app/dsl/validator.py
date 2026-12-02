@@ -54,11 +54,24 @@ ColumnOrigin = ColumnRef | None
 UnitCheck = tuple[str, tuple[ColumnRef, ...], ColumnRef | None]
 
 
+@dataclass(frozen=True)
+class PlanFeedbackDetail:
+    """Planner-safe feedback made from static text and structural paths only."""
+
+    reason: str
+    location: str
+    fix_hint: str
+
+
 class PlanValidationError(ValueError):
-    def __init__(self, code: PlanErrorCode, hint: str, *, plan_retry_count: int = 0) -> None:
+    def __init__(
+        self, code: PlanErrorCode, hint: str, *, plan_retry_count: int = 0,
+        feedback: PlanFeedbackDetail | None = None,
+    ) -> None:
         self.code = code
         self.hint = hint[:512]
         self.plan_retry_count = plan_retry_count
+        self.feedback = feedback
         super().__init__(self.hint)
 
 
@@ -98,6 +111,34 @@ def is_numeric_key_for_text_column(field: ResultField, profile: ProfileOut) -> b
     )
 
 
+def _validate_result_field_references(result: OutputSpec, names: set[str]) -> None:
+    bad_key = next((idx for idx, key in enumerate(result.key_columns) if key not in names), None)
+    bad_order = next((idx for idx, key in enumerate(result.order_by) if key.column_id not in names), None)
+    if bad_key is not None and bad_order is not None:
+        detail = PlanFeedbackDetail(
+            reason="result_keys_and_order_unknown_field",
+            location="result.key_columns, result.order_by",
+            fix_hint="Ensure every entry in result.key_columns and result.order_by matches a field name declared in result.fields.",
+        )
+    elif bad_order is not None:
+        detail = PlanFeedbackDetail(
+            reason="result_order_by_unknown_field",
+            location=f"result.order_by[{bad_order}].column_id",
+            fix_hint="Reference an output field name declared in result.fields (not a raw input column ID or dropped step column).",
+        )
+    elif bad_key is not None:
+        detail = PlanFeedbackDetail(
+            reason="result_key_columns_unknown_field",
+            location=f"result.key_columns[{bad_key}]",
+            fix_hint="Reference output field names declared in result.fields (not raw input column IDs or dropped step columns).",
+        )
+    else:
+        return
+    raise PlanValidationError(
+        "COLUMN_MISMATCH", "Result keys and order must refer to output field names", feedback=detail,
+    )
+
+
 def _validate_python_output(result: OutputSpec) -> None:
     if result.kind == "decision":
         raise PlanValidationError("SCHEMA_INVALID", "Python requires scalar, table, or chart output")
@@ -108,9 +149,7 @@ def _validate_python_output(result: OutputSpec) -> None:
         field.unit is not None and field.type not in _NUMERIC_FIELD_TYPES for field in result.fields
     ):
         raise PlanValidationError("TYPE_ERROR", "Non-numeric scalar fields must have no unit")
-    keys = set(result.key_columns) | {key.column_id for key in result.order_by}
-    if not keys <= names:
-        raise PlanValidationError("COLUMN_MISMATCH", "Result keys and order must refer to output field names")
+    _validate_result_field_references(result, names)
     if result.kind == "table" and not result.key_columns:
         raise PlanValidationError("SCHEMA_INVALID", "A table result needs at least one key column")
     chart = result.chart
@@ -128,6 +167,7 @@ def _validate_python_output(result: OutputSpec) -> None:
         raise PlanValidationError("COLUMN_MISMATCH", "Each chart axis must map to exactly one output field")
     if y_fields[0].type not in _NUMERIC_FIELD_TYPES:
         raise PlanValidationError("TYPE_ERROR", "The chart y field must be numeric")
+    keys = set(result.key_columns) | {key.column_id for key in result.order_by}
     if not keys <= {x_fields[0].field, y_fields[0].field}:
         raise PlanValidationError("COLUMN_MISMATCH", "Chart keys and order must refer to plotted fields")
 
@@ -348,7 +388,9 @@ def _metric_schema(step: Step, schema: Mapping[str, Kind], calendar_schema: Mapp
     return result
 
 
-def _step_schema(step: Step, schema: dict[str, Kind], calendar_schema: Mapping[str, Kind]) -> dict[str, Kind]:
+def _step_schema(
+    step: Step, schema: dict[str, Kind], calendar_schema: Mapping[str, Kind], *, step_index: int,
+) -> dict[str, Kind]:
     options = step.options
     if step.op == "select":
         if not step.columns:
@@ -417,9 +459,17 @@ def _step_schema(step: Step, schema: dict[str, Kind], calendar_schema: Mapping[s
         return _metric_schema(step, schema, calendar_schema)
 
     result = {column_id: _column(schema, column_id) for column_id in options.group_by}
-    for item in options.aggregations:
+    for agg_index, item in enumerate(options.aggregations):
         if item.output in result:
-            raise PlanValidationError("COLUMN_MISMATCH", "Aggregate output columns must be unique")
+            raise PlanValidationError(
+                "COLUMN_MISMATCH", "Aggregate output columns must be unique",
+                feedback=PlanFeedbackDetail(
+                    reason="duplicate_aggregate_output",
+                    location=f"steps[{step_index}].options.aggregations[{agg_index}].output",
+                    fix_hint="Give this aggregation a unique output name that does not collide with "
+                    "group_by or earlier aggregations in the same step.",
+                ),
+            )
         _validate_filters(item.filters, schema)
         kind = _column(schema, item.column) if item.column is not None else None
         if item.reducer in {"count", "count_distinct"}:
@@ -469,8 +519,7 @@ def _validate_result(
             label = "ROE" if name == "roe" else name.replace("_", " ").capitalize()
             output_label = " and output" if output is not None else ""
             raise PlanValidationError("TYPE_ERROR", f"{label} operands{output_label} must have compatible units")
-    if not fields.issuperset(result.key_columns) or any(key.column_id not in fields for key in result.order_by):
-        raise PlanValidationError("COLUMN_MISMATCH", "Result keys and order must refer to output field names")
+    _validate_result_field_references(result, fields)
     if result.kind == "decision" and (result.key_columns or result.order_by):
         raise PlanValidationError("SCHEMA_INVALID", "Decision output cannot declare key_columns or order_by")
     if result.kind == "table" and not result.key_columns:
@@ -802,7 +851,7 @@ def validate_plan(
             raise PlanValidationError("SCHEMA_INVALID", "Step inputs must precede their consumers")
         raise PlanValidationError("POLICY_DENIED", "A step references an unauthorized input")
 
-    for step in plan.steps:
+    for step_index, step in enumerate(plan.steps):
         if step.op not in SUPPORTED_OPS:
             raise PlanValidationError("POLICY_DENIED", "The operation is outside the DSL allowlist")
         expected_inputs = 2 if step.op == "align" else 1
@@ -842,7 +891,7 @@ def validate_plan(
         else:
             calendar = _calendar(step)
             calendar_schema, calendar_origins = resolve(calendar.source_step) if calendar is not None else ({}, {})
-            output_schema = _step_schema(step, input_schema, calendar_schema)
+            output_schema = _step_schema(step, input_schema, calendar_schema, step_index=step_index)
             origins = _output_provenance(
                 step, output_schema, input_origins, calendar_origins, financial_published_at_origins,
             )

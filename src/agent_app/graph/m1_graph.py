@@ -525,6 +525,7 @@ def run_m1_graph(
             updates["plan_retry_count"] = count
             current["plan_retry_count"] = count
 
+        feedback_detail = None
         try:
             proposal = call_model(
                 planner, plan_in, prepare_send,
@@ -536,37 +537,35 @@ def run_m1_graph(
             return {**updates, "failure": _failure("PLAN", exc.code, exc.hint)}
         except PlanValidationError as exc:
             code = exc.code
+            feedback_detail = exc.feedback
         except ValidationError:
             code = "SCHEMA_INVALID"
         except Exception:
             return {**updates, "failure": _failure("PLAN", "PROVIDER_ERROR", "Planner provider failed")}
         else:
-            if isinstance(proposal, PythonIntent) or (isinstance(proposal, dict) and proposal.get("route") == "python"):
-                python_route = True
-                updates["route"] = "python"
-                raw = proposal.model_dump() if isinstance(proposal, PythonIntent) else proposal
-                approval_id = raw.get("approval_id")
-                if not isinstance(approval_id, str) or approval_id not in authorized_python_approvals:
-                    return {**updates, "failure": _failure(
-                        "PLAN", "POLICY_DENIED", "Python route requires explicit run-bound approval",
-                    )}
-                try:
+            python_route = isinstance(proposal, PythonIntent) or (
+                isinstance(proposal, dict) and proposal.get("route") == "python"
+            )
+            try:
+                if python_route:
+                    updates["route"] = "python"
+                    raw = proposal.model_dump() if isinstance(proposal, PythonIntent) else proposal
+                    approval_id = raw.get("approval_id")
+                    if not isinstance(approval_id, str) or approval_id not in authorized_python_approvals:
+                        return {**updates, "failure": _failure(
+                            "PLAN", "POLICY_DENIED", "Python route requires explicit run-bound approval",
+                        )}
                     validated_intent = validate_python_intent(
                         PythonIntent.model_validate(raw), ctx=ctx, profiles=state["profiles"],
                         authorized_python_approvals=authorized_python_approvals,
                         authorized_period_end_overrides=authorized_period_end_overrides,
                     )
-                except PlanValidationError as exc:
-                    return {**updates, "failure": _failure("PLAN", exc.code, exc.hint)}
-                except ValidationError:
-                    return {**updates, "failure": _failure("PLAN", "SCHEMA_INVALID", "Python intent failed validation")}
-                if remaining_ms() == 0:
-                    return {**updates, "failure": _budget_failure("PLAN")}
-                return {
-                    **updates, "validated_intent": validated_intent,
-                    "retry_feedback": None, "retry_code": None,
-                }
-            try:
+                    if remaining_ms() == 0:
+                        return {**updates, "failure": _budget_failure("PLAN")}
+                    return {
+                        **updates, "validated_intent": validated_intent,
+                        "retry_feedback": None, "retry_code": None,
+                    }
                 is_decision = isinstance(proposal, TerminalDecision) or (
                     isinstance(proposal, dict) and proposal.get("route") == "decision"
                 )
@@ -606,7 +605,12 @@ def run_m1_graph(
                 )
             except PlanValidationError as exc:
                 code = exc.code
+                feedback_detail = exc.feedback
+                if python_route and feedback_detail is None:
+                    return {**updates, "failure": _failure("PLAN", code, exc.hint)}
             except ValidationError:
+                if python_route:
+                    return {**updates, "failure": _failure("PLAN", "SCHEMA_INVALID", "Python intent failed validation")}
                 code = "SCHEMA_INVALID"
             except sqlite3.Error:
                 return {**updates, "failure": _failure("PLAN", "INFRA_ERROR", "Could not record the decision run")}
@@ -618,10 +622,11 @@ def run_m1_graph(
                     "retry_feedback": None, "retry_code": None,
                 }
 
-        feedback = safe_plan_feedback(code)
+        feedback = safe_plan_feedback(code, detail=feedback_detail)
         if remaining_ms() == 0 or code == "BUDGET_EXHAUSTED":
             return {**updates, "failure": _budget_failure("PLAN")}
         if count < max_plan_retries:
+            updates.pop("route", None)
             return {**updates, "pending_retry": True, "retry_feedback": feedback, "retry_code": code}
         return {**updates, "failure": _failure("PLAN", code, feedback)}
 

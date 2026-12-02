@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from agent_app.dsl.validator import (
-    PlanErrorCode, PlanValidationError, ValidatedPlan, validate_decision, validate_plan,
+    PlanErrorCode, PlanFeedbackDetail, PlanValidationError, ValidatedPlan, validate_decision, validate_plan,
 )
 from agent_app.schemas import BoundaryAnswer, PlanIn, PlanOut, ProfileOut, TerminalDecision
 
@@ -19,8 +19,10 @@ _RETRY_MESSAGES: dict[PlanErrorCode, str] = {
 }
 
 
-def safe_plan_feedback(code: PlanErrorCode) -> str:
-    return f"{code}: {_RETRY_MESSAGES[code]}"
+def safe_plan_feedback(code: PlanErrorCode, *, detail: PlanFeedbackDetail | None = None) -> str:
+    if detail is None:
+        return f"{code}: {_RETRY_MESSAGES[code]}"
+    return f"{code}: [{detail.reason}] at {detail.location}. {detail.fix_hint}"[:256]
 
 
 @dataclass(frozen=True)
@@ -70,8 +72,10 @@ def plan_with_retries(
             )
         except PlanValidationError as exc:
             if plan_retry_count >= max_retries:
-                raise PlanValidationError(exc.code, exc.hint, plan_retry_count=plan_retry_count) from None
-            feedback = safe_plan_feedback(exc.code)
+                raise PlanValidationError(
+                    exc.code, exc.hint, plan_retry_count=plan_retry_count, feedback=exc.feedback,
+                ) from None
+            feedback = safe_plan_feedback(exc.code, detail=exc.feedback)
             retry_errors.append(feedback)
             plan_retry_count += 1
         else:

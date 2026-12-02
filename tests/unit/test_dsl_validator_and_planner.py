@@ -3,10 +3,10 @@ import json
 
 import pytest
 
-from agent_app.dsl.validator import PlanValidationError, validate_plan
+from agent_app.dsl.validator import PlanFeedbackDetail, PlanValidationError, validate_plan, validate_python_intent
 from agent_app.planner.fixtures import L1FixturePlanner
-from agent_app.planner.service import plan_with_retries
-from agent_app.schemas import Column, Context, Dataset, PlanIn, PlanOut, ProfileOut
+from agent_app.planner.service import plan_with_retries, safe_plan_feedback
+from agent_app.schemas import Column, Context, Dataset, PlanIn, PlanOut, ProfileOut, PythonIntent
 
 
 @pytest.fixture
@@ -46,8 +46,6 @@ def _dump_plan(plan_in, task_id="L1-02"):
         pytest.param(("steps", 1, "id"), "s1", "SCHEMA_INVALID", id="duplicate-step-id"),
         pytest.param(("steps", 1, "options", "aggregations", 1, "column"), "c04", "TYPE_ERROR", id="sum-text"),
         pytest.param(("steps", 1, "options", "aggregations", 1, "column"), "c99", "COLUMN_MISMATCH", id="unknown-aggregate-column"),
-        pytest.param(("steps", 1, "options", "aggregations", 1, "output"), "c04", "COLUMN_MISMATCH", id="aggregate-group-name-collision"),
-        pytest.param(("steps", 1, "options", "aggregations", 1, "output"), "row_count", "COLUMN_MISMATCH", id="duplicate-aggregate-output"),
         pytest.param(("steps", 1, "options", "aggregations", 0, "filters"), [
             {"column_id": "c99", "operator": "is_null", "value": None},
         ], "COLUMN_MISMATCH", id="unknown-local-filter-column"),
@@ -71,8 +69,6 @@ def _dump_plan(plan_in, task_id="L1-02"):
         pytest.param(("result", "fields", 1, "field"), "category", "COLUMN_MISMATCH", id="duplicate-result-field"),
         pytest.param(("result", "fields", 1, "source_field"), "c99", "COLUMN_MISMATCH", id="unknown-result-source-field"),
         pytest.param(("result", "fields", 1, "type"), "boolean", "TYPE_ERROR", id="incompatible-result-field-type"),
-        pytest.param(("result", "order_by", 0, "column_id"), "c04", "COLUMN_MISMATCH", id="order-uses-output-names"),
-        pytest.param(("result", "key_columns"), ["c04"], "COLUMN_MISMATCH", id="key-uses-output-names"),
         pytest.param(("result", "key_columns"), [], "SCHEMA_INVALID", id="table-needs-key"),
         pytest.param(("result", "fields"), [], "SCHEMA_INVALID", id="required-fields"),
     ],
@@ -89,6 +85,11 @@ def test_plan_semantic_rejection(planning_inputs, path, replacement, code):
         validate_plan(PlanOut.model_validate(payload), ctx=plan_in.ctx, profiles=profiles)
 
     assert error.value.code == code
+    assert error.value.feedback is None
+    if code == "COLUMN_MISMATCH":
+        assert safe_plan_feedback(code, detail=error.value.feedback) == (
+            "COLUMN_MISMATCH: Plan references columns outside the input schema"
+        )
 
 
 @pytest.mark.parametrize(("columns", "code"), [([], "SCHEMA_INVALID"), (["c99"], "COLUMN_MISMATCH")])
@@ -99,6 +100,96 @@ def test_select_columns(planning_inputs, columns, code):
     with pytest.raises(PlanValidationError) as error:
         validate_plan(PlanOut.model_validate(payload), ctx=plan_in.ctx, profiles=profiles)
     assert error.value.code == code
+    assert error.value.feedback is None
+    if code == "COLUMN_MISMATCH":
+        assert safe_plan_feedback(code, detail=error.value.feedback) == (
+            "COLUMN_MISMATCH: Plan references columns outside the input schema"
+        )
+
+
+@pytest.mark.parametrize("collision", ["secret_col", "c04"], ids=["earlier-aggregation", "group-by"])
+def test_duplicate_aggregate_feedback_and_retry(planning_inputs, collision):
+    plan_in, profiles = planning_inputs
+    payload = _dump_plan(plan_in)
+    aggregations = payload["steps"][1]["options"]["aggregations"]
+    if collision == "secret_col":
+        aggregations[0]["output"] = collision
+    aggregations[1]["output"] = collision
+    invalid = PlanOut.model_validate(payload)
+    valid = PlanOut.model_validate(_dump_plan(plan_in))
+    expected = PlanFeedbackDetail(
+        reason="duplicate_aggregate_output",
+        location="steps[1].options.aggregations[1].output",
+        fix_hint="Give this aggregation a unique output name that does not collide with "
+        "group_by or earlier aggregations in the same step.",
+    )
+    with pytest.raises(PlanValidationError, match="Aggregate output columns must be unique") as error:
+        validate_plan(invalid, ctx=plan_in.ctx, profiles=profiles)
+    assert error.value.code == "COLUMN_MISMATCH"
+    assert error.value.feedback == expected
+
+    class InvalidOnce:
+        def propose_plan(self, current, *, retry_feedback, retry_index):
+            if retry_index == 0:
+                assert retry_feedback is None
+                return invalid
+            assert retry_index == current.ctx.plan_retry_count == 1
+            assert retry_feedback == f"COLUMN_MISMATCH: [{expected.reason}] at {expected.location}. {expected.fix_hint}"
+            assert collision not in retry_feedback
+            return valid
+
+    planner = InvalidOnce()
+    outcome = plan_with_retries(planner, plan_in, profiles=profiles)
+    assert outcome.plan_retry_count == 1
+    assert outcome.retry_errors == (safe_plan_feedback("COLUMN_MISMATCH", detail=expected),)
+    with pytest.raises(PlanValidationError) as exhausted:
+        plan_with_retries(planner, plan_in, profiles=profiles, max_retries=0)
+    assert exhausted.value.feedback == expected
+
+
+@pytest.mark.parametrize("route", ["dsl", "python"])
+@pytest.mark.parametrize(
+    ("bad_key", "bad_order", "reason", "location", "fix_hint"),
+    [
+        (False, True, "result_order_by_unknown_field", "result.order_by[0].column_id",
+         "Reference an output field name declared in result.fields (not a raw input column ID or dropped step column)."),
+        (True, False, "result_key_columns_unknown_field", "result.key_columns[1]",
+         "Reference output field names declared in result.fields (not raw input column IDs or dropped step columns)."),
+        (True, True, "result_keys_and_order_unknown_field", "result.key_columns, result.order_by",
+         "Ensure every entry in result.key_columns and result.order_by matches a field name declared in result.fields."),
+    ],
+)
+def test_result_field_reference_feedback(planning_inputs, route, bad_key, bad_order, reason, location, fix_hint):
+    plan_in, profiles = planning_inputs
+    payload = _dump_plan(plan_in)
+    result = payload["result"]
+    if bad_order:
+        result["order_by"] = [{"column_id": "c99", "direction": "asc"}, *result["order_by"]]
+    if bad_key:
+        result["key_columns"].extend(["secret_col", "c99"])
+
+    with pytest.raises(PlanValidationError, match="Result keys and order must refer to output field names") as error:
+        if route == "dsl":
+            validate_plan(PlanOut.model_validate(payload), ctx=plan_in.ctx, profiles=profiles)
+        else:
+            intent = PythonIntent(
+                route="python", goal="Compute category totals", outside_dsl_reason="custom_statistic",
+                approval_id="review_approved", result=result, invariants=["finite_numbers"],
+                basis_card={
+                    "filters": [], "deduplication": None, "alignment": None, "denominator": None,
+                    "annualization_k": None, "warning_codes": [],
+                },
+            )
+            validate_python_intent(
+                intent, ctx=plan_in.ctx, profiles=profiles,
+                authorized_python_approvals=frozenset({"review_approved"}),
+            )
+    assert error.value.code == "COLUMN_MISMATCH"
+    assert error.value.feedback == PlanFeedbackDetail(reason=reason, location=location, fix_hint=fix_hint)
+    feedback = safe_plan_feedback(error.value.code, detail=error.value.feedback)
+    assert feedback == f"COLUMN_MISMATCH: [{reason}] at {location}. {fix_hint}"
+    assert len(feedback) <= 256
+    assert "c99" not in feedback and "secret_col" not in feedback
 
 
 @pytest.mark.parametrize(
