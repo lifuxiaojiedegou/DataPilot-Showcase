@@ -45,6 +45,7 @@ Real business and financial spreadsheets break toy "LLM + Code Interpreter" demo
 | **Numeric hallucination** | LLM summarizes or computes figures directly in free-form text | **Zero-LLM `SYNTHESIZE` gate**: numbers are published only after independent verification; optional `AI Narration` runs asynchronously *after* publication on verified outputs |
 | **Messy Excel headers & encodings** | Parses row 1 blindly (`Sales Report` merged title breaks all columns) or fails on GB18030 CSV | **Sandboxed Import Preview**: host never parses `.xlsx`; users pick the true physical header row, switch sheets/encodings (`csv_auto_v1`), and preview live before versioning |
 | **Silent ID corruption (`00123` vs `123`)** | Infers numeric IDs as integers and silently merges distinct store/account codes | **Leading-zero protection + `text_columns` lock**: preserved across immutable dataset versions and enforced in *both* the DSL validator and Route B row-key audit |
+| **Look-ahead bias in financial backtests** | Aligns observations by `period_end`, silently leaking unpublished quarterly filings | **Point-in-time disclosure binding (`published_at_column`)**: bind custom disclosure columns (`published_at`, `disclosure_date`, `公告日`) in Import Preview or via plan-aware clarification; structurally forbids binding `period_end` as a disclosure column and normalizes timezone timestamps across CSV & XLSX audits |
 | **Hidden truncation & float drift** | Displays "Export full CSV" while exporting a capped preview; uses JS floats for currency scaling | **Honest truncation disclosure** (exact row cap + bounded pagination) and **exact `BigInt` decimal arithmetic** for `Exact / 万元 (10k)` views |
 | **Unsafe execution & secret leaks** | Executes generated Python on host or reads `.env` implicitly | **SHA-256 locked Docker container** (`network=none`, read-only rootfs, `cap_drop=ALL`, non-root `10001:10001`), human-in-the-loop Route B approval, and **0 `.env` reads** when `AGENT_LLM_ENABLED=false` is set in the process environment |
 
@@ -54,13 +55,13 @@ Real business and financial spreadsheets break toy "LLM + Code Interpreter" demo
 
 ### 1. Sandboxed Dirty-Data Import & Immutable Versioning
 - **Host never parses `.xlsx`**: all workbook inspection, sheet discovery, profiling, and execution run inside the locked `agent-sandbox:m1` container.
-- **Physical header-row selection & ID pinning**: skip merged title rows, auto-detect CSV encoding/delimiter from the chosen header row, and lock identifier columns as text (`text_columns`) without losing leading zeros.
-- **Atomic version evolution**: changing import options creates an immutable dataset version (`v+1`) only *after* sandbox validation succeeds, preserving historical run provenance and stale-input detection.
+- **Physical header-row selection, ID pinning & disclosure-date binding**: skip merged title rows, auto-detect CSV encoding/delimiter from the chosen header row, lock identifier columns as text (`text_columns`) without losing leading zeros, and bind custom financial disclosure columns (`published_at_column`) for point-in-time anti-look-ahead alignment (mutually exclusive with `text_columns` and structurally blocked from `period_end` columns).
+- **Atomic version evolution**: changing import options creates an immutable dataset version (`v+1`) only *after* sandbox validation succeeds (preserving out-of-window column bindings on wide-sheet preview truncation), keeping historical run provenance and stale-input detection exact.
 
 ![Import Preview Modal](assets/showcase/import-preview-modal.png)
 
 ### 2. Dual-Route Execution & Independent Verification
-- **Route A (`verified_dsl`)**: structured analytical plans validated against frozen dataset profiles, executed deterministically by a pure-Python stdlib DSL engine inside Docker, and supporting **deterministic plan replay**.
+- **Route A (`verified_dsl`)**: structured analytical plans validated against frozen dataset profiles (with privacy-safe actionable retry feedback on `COLUMN_MISMATCH` schema errors, `<= 256` chars and zero raw column/cell leaks), executed deterministically by a pure-Python stdlib DSL engine inside Docker, and supporting **deterministic plan replay**.
 - **Route B (`sandbox_audited`)**: for complex custom analytics beyond DSL operators, generates sandboxed Python that requires **explicit one-time user approval**, runs in the isolated container, and must pass schema, invariant, and (when `row_keys_in_source` is declared) source row-key audits before publication. Rerunning Route B regenerates the script against the frozen input to check reproducibility while keeping `sandbox_audited` scope.
 - **Auditable provenance**: every published result ships with a **Calculation Basis Card** (filter rules, deduplication sort keys, boundary notes); when published result rows exist, users can open the **Evidence Drawer** to inspect row values, metric basis, execution route, and source step, while the Row Evidence API also returns `artifact_sha256`. Source-row key existence is verified whenever `row_keys_in_source` is declared (scalar-only runs carry no table rows or row keys).
 
@@ -104,14 +105,16 @@ All metrics below are reproducible locally and enforced in [GitHub Actions CI](.
 
 | Gate | Scope | Verified Result |
 | :--- | :--- | :--- |
-| **Offline Unit Suite** | `tests/unit/` (30 test modules: DSL, tabular, verifier, sandbox policy, API, RAG, MCP, LLM budget/isolation) | **1,079 passed** |
-| **24-Task Benchmark (`eval-m3`)** | Offline fixed-planner benchmark on retail orders (20,120 rows), corporate financials, and daily NAV across L1–L4 (`21 verified_dsl` + `3 planning-stage boundary decisions (2 refusals, 1 clarification)`) | **24 / 24 passed (100%)** |
-| **Hallucination Metrics** | Task-level & claim-level numeric hallucination rate across offline `eval-m3` | **0.0% / 0.0%** |
+| **Offline Unit Suite** | `tests/unit/` (31 test modules: DSL, tabular, point-in-time disclosure binding, verifier, sandbox policy, API, RAG, MCP, LLM budget/isolation) | **1,164 passed** |
+| **24-Task Benchmark (`eval-m3`, offline)** | Fixed-planner regression suite on retail orders (20,120 rows), corporate financials, and daily NAV across L1–L4 (`21 verified_dsl` + `3 planning-stage boundary decisions`) | **24 / 24 passed (100%)** |
+| **Hallucination Metrics (offline)** | Task-level & claim-level numeric hallucination rate across offline `eval-m3` | **0.0% / 0.0%** |
+| **Live LLM 24-Task Eval (`deepseek-flash`)** | Real online `deepseek-flash` (`thinking=off`, strict RFC `6,000B / 1,800` caps) scored by frozen `evaluate.py` + `PostPublicationNarrator` grounding gate ([full report](reports/LIVE-EVAL-REPORT.md)) | **9 / 24 Pass@1** (up from `4/24` baseline) · **0 / 1,071 (0.0%)** evidence-missing & wrong matched claims · **68.8%** pre-exec validator interception · **11/12** ungrounded narrations blocked · **$0.043** total cost |
 | **Docker Security Smoke** | Live container checks: non-root `10001:10001`, `network=none`, read-only rootfs, `cap_drop=ALL`, PID/CPU/RAM limits, crash recovery | **All gates passed** |
 | **Offline Secret Isolation** | File-open hook on repo `.env` with process env `AGENT_LLM_ENABLED=false` (including Chroma & FastMCP startup) | **0 `.env` open attempts** |
-| **Frontend Build** | `tsc -b && vite build` (strict TypeScript + production bundle) | **Passed (0 errors)** |
+| **Frontend Tests & Build** | `npm test` (3 unit tests) + `tsc -b && vite build` (strict TypeScript + production bundle) | **Passed (0 errors)** |
 
-Architecture and evaluation design documents included in this repository:
+Architecture and evaluation reports included in this repository:
+- [Live LLM 24-Task Evaluation Report](reports/LIVE-EVAL-REPORT.md) — real `deepseek-flash` Pass@1, `v0 → v1` eval-driven fixes, thinking-chain ablation, latency/cost, guardrail interception & failure taxonomy
 - [OSS Architecture Benchmark](01-oss-architecture-benchmark.md) — comparative architecture study prior to implementation
 - [DataPilot Design RFC](02-my-agent-rfc.md) — threat model, execution boundaries, verification protocol, and MCP design
 - [Benchmark Evaluation Spec](benchmark/EVAL-SPEC.md) — 24-task scoring rubric and hallucination definitions
@@ -202,7 +205,7 @@ uv run python -m agent_app.cli serve --host 127.0.0.1 --port 8000
 
 ### 5. Run verification & benchmark suites
 ```bash
-# Unit test suite (1,079 tests, offline, no Docker needed)
+# Unit test suite (1,164 tests, offline, no Docker needed)
 uv run pytest tests/unit/ -q
 
 # Live Docker sandbox security smoke gates
@@ -223,6 +226,7 @@ uv run python -m agent_app.cli eval-m3 --output-dir tmp/eval-m3-run
 ├── benchmark/                      # 24-task financial/retail benchmark & evaluator (read-only)
 ├── docker/sandbox/                 # Locked Python 3.13 sandbox Dockerfile, entrypoint, SHA-256 image lock
 ├── frontend/                       # React 19 + TypeScript + Vite workbench (ImportPreviewModal, InteractiveChart, ReportCard)
+├── reports/                        # Live LLM 24-task benchmark evaluation report (LIVE-EVAL-REPORT.md)
 ├── src/agent_app/
 │   ├── api/                        # FastAPI routes, SSE streaming, publications, uploads, FastMCP server
 │   ├── dsl/                        # Deterministic planner & profile-aware schema validator
@@ -235,7 +239,7 @@ uv run python -m agent_app.cli eval-m3 --output-dir tmp/eval-m3-run
 │   ├── storage/                    # SQLite store, immutable versioned intake, content-addressed snapshots
 │   └── verify/                     # Independent verifier, source row-key auditor, atomic two-stage publisher
 └── tests/
-    ├── unit/                       # 1,079 fast offline unit tests
+    ├── unit/                       # 1,164 fast offline unit tests
     └── integration/                # Live Docker security, Route B, and M1–M3 benchmark gates
 ```
 
@@ -244,7 +248,7 @@ uv run python -m agent_app.cli eval-m3 --output-dir tmp/eval-m3-run
 ## Hard Engineering Invariants
 
 1. **Zero host `.xlsx` parsing**: every Excel read happens inside `agent-sandbox:m1` with strict memory/CPU/PID/filesystem quotas.
-2. **Pure-stdlib `runtime_core`**: `src/agent_app/runtime_core/` avoids heavy external dependencies (only lazy `matplotlib` for audit PNG rendering).
+2. **Pure-stdlib `runtime_core`**: `src/agent_app/runtime_core/` has zero third-party imports (audit PNG rendering via `matplotlib` is isolated in `docker/sandbox/entrypoint.py`).
 3. **Immutable dataset versions & Route A deterministic replay**: dataset option changes atomically publish `v+1` only after sandbox profiling succeeds; historical runs always bind to their original frozen snapshot and profile version (`v2`). Route A replays the audited DSL plan deterministically; Route B reruns regenerate sandbox Python for reproducibility checks under `sandbox_audited`.
 4. **Strict publish boundary**: `SYNTHESIZE` performs zero LLM calls; no candidate table or chart is published until independent verification passes.
 

@@ -45,6 +45,7 @@
 | **数值幻觉与口算偏差** | 模型在回复文本中直接做汇总或估算 | **零模型 `SYNTHESIZE` 发布闸门**：只有通过独立核验的结果才会发布；可选的 `AI 解读` 在发布*之后*异步生成，严格锚定已核验数值 |
 | **脏 Excel 合并标题与编码乱码** | 默认把第 1 行当列名（“销售月报”合并标题导致全表解析失败），或 GB18030 CSV 乱码 | **沙箱隔离导入预览**：宿主机零解析 `.xlsx`；支持点选真实物理表头行、切换工作表、自动识别编码与分隔符（`csv_auto_v1`） |
 | **前导零编号被静默合并（`00123` vs `123`）** | 类型推断将门店号/科目号转为数字，分组汇总时静默合并两家门店 | **前导零保护 + `text_columns` 文本锁**：跨不可变数据集版本持久化，并在 **DSL 校验器** 与 **Route B 行键审计** 双端强制拦截数值化合并 |
+| **财务回测前视偏差（Look-ahead Bias）** | 按报表期末 `period_end` 对齐，静默泄露观测日尚未披露的季报数据 | **自定义表显式披露日绑定（`published_at_column`）**：支持在导入预览或执行前计划感知澄清中绑定任意披露日列（`published_at`/`disclosure_date`/`公告日`）；结构级禁止将 `period_end` 兼作披露日，并跨 CSV/XLSX 统一 UTC 时间戳审计 |
 | **隐藏截断与浮点精度漂移** | 仅导出前 1,000 行却标注“完整导出”；金额换算使用 JS 浮点导致尾差 | **诚实截断披露**（展示总行数、已发布行数与分页上限）+ 基于字符串与 `BigInt` 的 **`精确原值 / 万元视图`** 无损格式化 |
 | **非可信代码执行与密钥泄露风险** | 直接在宿主机跑生成代码，或隐式读取 `.env` | **SHA-256 锁定 Docker 沙箱**（`network=none`、只读 rootfs、`cap_drop=ALL`、非 root `10001:10001`）、Route B 一次性人工授权、进程环境显式设 `AGENT_LLM_ENABLED=false` 时 **0 次 `.env` 读取** |
 
@@ -54,13 +55,13 @@
 
 ### 1. 沙箱隔离脏数据导入与不可变版本控制
 - **宿主机严禁解析 `.xlsx`**：工作表探测、前导行预览、画像生成与查询执行全部收敛在锁定的 `agent-sandbox:m1` 容器内。
-- **物理表头行选择与编号列锁定**：跳过合并标题与空行，从选定表头行起自动探测 CSV 分隔符与编码，并支持手动将任意列锁定为文本编号（`text_columns`）。
-- **原子版本演进**：修改导入选项时先在沙箱中完成画像校验，成功后才原子写入新版本 `v+1`，保证历史运行可回放、输入过期提醒准确。
+- **物理表头行选择、编号列锁定与显式披露日绑定**：跳过合并标题与空行，从选定表头行起自动探测 CSV 分隔符与编码；支持锁定文本编号列（`text_columns`），并为自定义财报表绑定显式披露日列（`published_at_column`，与文本锁互斥且结构级禁止绑定 `period_end` 列）。
+- **原子版本演进**：修改导入选项时先在沙箱中完成画像校验，成功后才原子写入新版本 `v+1`（宽表预览截断时自动保留视窗外既有绑定），保证历史运行可回放、输入过期提醒准确。
 
 ![沙箱导入预览弹窗](assets/showcase/import-preview-modal.png)
 
 ### 2. 双轨执行（Route A / Route B）与独立核验发布
-- **Route A（`verified_dsl`）**：基于冻结数据画像校验结构化 DSL 分析计划，由纯 Python 标准库引擎在 Docker 内确定性执行，支持**确定性计划重放**。
+- **Route A（`verified_dsl`）**：基于冻结数据画像校验结构化 DSL 分析计划（对 `COLUMN_MISMATCH` 提供脱敏的结构化定位重试反馈，长度 `<= 256` 字符且零原始列名/单元格泄露），由纯 Python 标准库引擎在 Docker 内确定性执行，支持**确定性计划重放**。
 - **Route B（`sandbox_audited`）**：面对超出 DSL 表达范围的复杂自定义分析，生成受控 Python 脚本并触发 **一次性人工授权审批**，在断网容器内执行，并通过结构、不变量与（声明 `row_keys_in_source` 时的）源表行键一致性审计后才允许发布；Route B 重跑会基于冻结输入重新生成脚本以核验可复现性，结果仍维持 `sandbox_audited` 级别。
 - **可审计溯源**：每份报告自带中文 **计算依据卡片**（筛选条件、去重排序键、边界说明）；当存在已发布结果行时，可点击打开 **证据抽屉（Evidence Drawer）** 查看行值、指标口径、执行路径与来源步骤，行证据 API 另提供工件 `artifact_sha256`；仅当任务声明 `row_keys_in_source` 时由核验器校验输出行键是否存在于源表（纯标量示例不含表格行与行键）。
 
@@ -104,14 +105,16 @@ flowchart LR
 
 | 验证维度 | 覆盖范围 | 实测结果 |
 | :--- | :--- | :--- |
-| **离线单元测试** | `tests/unit/`（30 个测试模块：DSL、表格解析、核验器、沙箱策略、API、RAG、MCP、LLM 预算与隔离） | **1,079 项全部通过** |
-| **24 题基准评测 (`eval-m3`)** | 固定确定性规划器的离线基准（20,120 行零售订单、企业财务、日度净值，L1–L4，含 `21 题 verified_dsl` + `3 题规划期边界判断`） | **24 / 24 通过（100%）** |
-| **幻觉率指标** | 离线固定规划器 `eval-m3` 的任务级与声明级数值幻觉率 | **0.0% / 0.0%** |
+| **离线单元测试** | `tests/unit/`（31 个测试模块：DSL、表格解析、时点防前视披露日绑定、核验器、沙箱策略、API、RAG、MCP、LLM 预算与隔离） | **1,164 项全部通过** |
+| **24 题基准评测 (`eval-m3` 离线)** | 固定确定性规划器的离线回归基准（20,120 行零售订单、企业财务、日度净值，L1–L4，含 `21 题 verified_dsl` + `3 题规划期边界判断`） | **24 / 24 通过（100%）** |
+| **幻觉率指标（离线）** | 离线固定规划器 `eval-m3` 的任务级与声明级数值幻觉率 | **0.0% / 0.0%** |
+| **真实 Live LLM 24 题评测 (`deepseek-flash`)** | 实时在线 `deepseek-flash`（`thinking=off`、严格守住 RFC `6,000B / 1,800` 上界），经冻结 `evaluate.py` 评分 + `PostPublicationNarrator` 锚定拦截实测（[完整报告](reports/LIVE-EVAL-REPORT.md)） | **9 / 24 Pass@1**（由基线 `4/24` 迭代提升）· **0 / 1,071 (0.0%)** 无证捏造与匹配项错数 · **68.8%** 执行前校验拦截 · **11/12** 未锚定解读拦截 · 总成本 **$0.043**（约 ¥0.31） |
 | **Docker 沙箱安全冒烟** | 真实容器验证：非 root `10001:10001`、断网、只读根文件系统、`cap_drop=ALL`、资源限额与崩溃回收 | **全部闸门通过** |
 | **离线密钥零读取隔离** | 进程环境显式设 `AGENT_LLM_ENABLED=false` 时监控仓库 `.env` 打开尝试（含 Chroma 与 FastMCP 启动） | **0 次 `.env` 打开** |
-| **前端构建验证** | `tsc -b && vite build`（严格 TypeScript 类型检查与生产打包） | **通过（0 错误）** |
+| **前端单测与构建** | `npm test`（3 项单测）+ `tsc -b && vite build`（严格 TypeScript 类型检查与生产打包） | **通过（0 错误）** |
 
-仓库内的架构与评测设计文档：
+仓库内的架构与评测报告文档：
+- [真实 Live LLM 24 题评测报告](reports/LIVE-EVAL-REPORT.md) — `deepseek-flash` 实测通过率、`v0 → v1` 实测驱动修复、思考链截断消融、延迟/成本、核验拦截率与失败归因分类
 - [开源架构调研对比](01-oss-architecture-benchmark.md) — 工程立项前的架构对标分析
 - [DataPilot 设计 RFC](02-my-agent-rfc.md) — 威胁模型、执行边界、核验协议与 MCP 规范
 - [基准评测规范](benchmark/EVAL-SPEC.md) — 24 题评分标准与幻觉定义
@@ -202,7 +205,7 @@ uv run python -m agent_app.cli serve --host 127.0.0.1 --port 8000
 
 ### 5. 运行测试与基准评测
 ```bash
-# 离线单元测试（1,079 项，无需启动 Docker）
+# 离线单元测试（1,164 项，无需启动 Docker）
 uv run pytest tests/unit/ -q
 
 # 真实 Docker 沙箱安全与恢复冒烟测试
@@ -223,6 +226,7 @@ uv run python -m agent_app.cli eval-m3 --output-dir tmp/eval-m3-run
 ├── benchmark/                      # 24 题商业/财务基准数据与评测器（只读红线）
 ├── docker/sandbox/                 # 锁定版 Python 3.13 沙箱镜像、入口脚本与 SHA-256 镜像锁
 ├── frontend/                       # React 19 + TypeScript + Vite 工作台
+├── reports/                        # 真实 Live LLM 24 题基准评测报告（LIVE-EVAL-REPORT.md）
 ├── src/agent_app/
 │   ├── api/                        # FastAPI 路由、SSE 推送、产物发布、上传校验、FastMCP 服务
 │   ├── dsl/                        # 确定性规划器与基于冻结画像的校验器
@@ -235,7 +239,7 @@ uv run python -m agent_app.cli eval-m3 --output-dir tmp/eval-m3-run
 │   ├── storage/                    # SQLite 状态库、不可变版本摄取与内容寻址快照
 │   └── verify/                     # 独立核验器、源表行键审计与原子两阶段发布器
 └── tests/
-    ├── unit/                       # 1,079 项快速离线单元测试
+    ├── unit/                       # 1,164 项快速离线单元测试
     └── integration/                # 真实 Docker 安全、Route B 与 M1–M3 基准门禁测试
 ```
 
@@ -244,7 +248,7 @@ uv run python -m agent_app.cli eval-m3 --output-dir tmp/eval-m3-run
 ## 核心工程红线
 
 1. **宿主机零 `.xlsx` 解析**：所有 Excel 读取均在具备严格 CPU/内存/PIDs/文件系统配额的 `agent-sandbox:m1` 内完成。
-2. **纯标准库 `runtime_core`**：`src/agent_app/runtime_core/` 不引入重型外部依赖（仅在生成审计 PNG 时惰性加载 `matplotlib`）。
+2. **纯标准库 `runtime_core`**：`src/agent_app/runtime_core/` 零第三方依赖（审计 PNG 的 `matplotlib` 渲染隔离在 `docker/sandbox/entrypoint.py`）。
 3. **不可变版本与 Route A 确定性回放**：数据集选项更新须先通过沙箱画像验证再原子发布 `v+1`，历史报告严格绑定原始快照与 `v2` 画像版本；Route A 支持确定性计划重放，Route B 重跑会重新生成沙箱脚本以核验可复现性并维持 `sandbox_audited` 级别。
 4. **严格发布边界**：`SYNTHESIZE` 阶段零模型调用，任何候选表格或图表未通过独立核验均不得对外发布。
 
