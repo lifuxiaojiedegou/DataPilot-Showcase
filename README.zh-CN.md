@@ -4,14 +4,14 @@
 
 **本地优先、可审计的商业与财务数据分析 Agent**
 
-确定性 DSL 执行 · SHA-256 锁定 Docker 沙箱 · 独立核验发布 · 零数值幻觉
+确定性 DSL 执行 · SHA-256 锁定 Docker 沙箱 · 独立核验发布 · 离线 `eval-m3` 0.0% 数值幻觉
 
 [![CI](https://github.com/lifuxiaojiedegou/DataPilot-Showcase/actions/workflows/ci.yml/badge.svg)](https://github.com/lifuxiaojiedegou/DataPilot-Showcase/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![React 19 + Vite](https://img.shields.io/badge/Frontend-React%2019%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
 [![Docker Sandbox](https://img.shields.io/badge/Sandbox-Docker%20Locked-2496ED?logo=docker&logoColor=white)](docker/sandbox/Dockerfile)
-[![Benchmark](https://img.shields.io/badge/eval--m3-24%2F24%20(100%25)-2EA043)](benchmark/EVAL-SPEC.md)
-[![Hallucination](https://img.shields.io/badge/Hallucination%20Rate-0.0%25-2EA043)](benchmark/EVAL-SPEC.md)
+[![Benchmark](https://img.shields.io/badge/eval--m3%20(offline)-24%2F24%20(100%25)-2EA043)](benchmark/EVAL-SPEC.md)
+[![Hallucination](https://img.shields.io/badge/eval--m3%20Hallucination-0.0%25-2EA043)](benchmark/EVAL-SPEC.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 [English](README.md) | **简体中文**
@@ -22,7 +22,7 @@
 
 ![DataPilot 工作台主视图](assets/showcase/hero-workbench.png)
 
-> **DataPilot 与普通数据分析 Chatbot 的本质区别**：大多数“LLM + Code Interpreter”演示允许模型在自然语言里直接算账，或在宿主机执行未核验代码。**DataPilot 将“规划”、“执行”与“发布”严格解耦**：所有计算都在无网络、只读根文件系统的锁定 Docker 沙箱内完成，经由独立 Verifier 审核通过后才允许发布，每一条结论都可追溯至源数据行与可复现回放记录。
+> **DataPilot 与普通数据分析 Chatbot 的本质区别**：大多数“LLM + Code Interpreter”演示允许模型在自然语言里直接算账，或在宿主机执行未核验代码。**DataPilot 将“规划”、“执行”与“发布”严格解耦**：所有计算都在无网络、只读根文件系统的锁定 Docker 沙箱内完成，经由独立 Verifier 审核通过后才允许发布，并提供已发布结果行证据、计算口径卡片与 Route A 确定性重放（Route B 重跑用于重新生成沙箱脚本核验可复现性）。
 
 ---
 
@@ -44,7 +44,7 @@
 | **脏 Excel 合并标题与编码乱码** | 默认把第 1 行当列名（“销售月报”合并标题导致全表解析失败），或 GB18030 CSV 乱码 | **沙箱隔离导入预览**：宿主机零解析 `.xlsx`；支持点选真实物理表头行、切换工作表、自动识别编码与分隔符（`csv_auto_v1`） |
 | **前导零编号被静默合并（`00123` vs `123`）** | 类型推断将门店号/科目号转为数字，分组汇总时静默合并两家门店 | **前导零保护 + `text_columns` 文本锁**：跨不可变数据集版本持久化，并在 **DSL 校验器** 与 **Route B 行键审计** 双端强制拦截数值化合并 |
 | **隐藏截断与浮点精度漂移** | 仅导出前 1,000 行却标注“完整导出”；金额换算使用 JS 浮点导致尾差 | **诚实截断披露**（展示总行数、已发布行数与分页上限）+ 基于字符串与 `BigInt` 的 **`精确原值 / 万元视图`** 无损格式化 |
-| **非可信代码执行与密钥泄露风险** | 直接在宿主机跑生成代码，或隐式读取 `.env` | **SHA-256 锁定 Docker 沙箱**（`network=none`、只读 rootfs、`cap_drop=ALL`、非 root `10001:10001`）、Route B 一次性人工授权、离线模式 **0 次 `.env` 读取** |
+| **非可信代码执行与密钥泄露风险** | 直接在宿主机跑生成代码，或隐式读取 `.env` | **SHA-256 锁定 Docker 沙箱**（`network=none`、只读 rootfs、`cap_drop=ALL`、非 root `10001:10001`）、Route B 一次性人工授权、进程环境显式设 `AGENT_LLM_ENABLED=false` 时 **0 次 `.env` 读取** |
 
 ---
 
@@ -58,16 +58,16 @@
 ![沙箱导入预览弹窗](assets/showcase/import-preview-modal.png)
 
 ### 2. 双轨执行（Route A / Route B）与独立核验发布
-- **Route A（`verified_dsl`）**：基于冻结数据画像校验结构化 DSL 分析计划，由纯 Python 标准库引擎在 Docker 内确定性执行。
-- **Route B（`sandbox_audited`）**：面对超出 DSL 表达范围的复杂自定义分析，生成受控 Python 脚本并触发 **一次性人工授权审批**，在断网容器内执行，并通过结构、不变量与源表行键一致性审计后才允许发布。
-- **行级可审计溯源**：每份报告自带中文 **计算依据卡片**（筛选条件、去重排序键、边界说明）和 **证据抽屉（Evidence Drawer）**，支持按行核对原始记录。
+- **Route A（`verified_dsl`）**：基于冻结数据画像校验结构化 DSL 分析计划，由纯 Python 标准库引擎在 Docker 内确定性执行，支持**确定性计划重放**。
+- **Route B（`sandbox_audited`）**：面对超出 DSL 表达范围的复杂自定义分析，生成受控 Python 脚本并触发 **一次性人工授权审批**，在断网容器内执行，并通过结构、不变量与（声明 `row_keys_in_source` 时的）源表行键一致性审计后才允许发布；Route B 重跑会基于冻结输入重新生成脚本以核验可复现性，结果仍维持 `sandbox_audited` 级别。
+- **可审计溯源**：每份报告自带中文 **计算依据卡片**（筛选条件、去重排序键、边界说明）和 **证据抽屉（Evidence Drawer）**，用于查看已发布结果行、指标口径与工件内容哈希；仅当任务声明 `row_keys_in_source` 时由核验器校验输出行键是否存在于源表（纯标量示例不含行键）。
 
 ![离线模式 Route B 沙箱授权执行与运行环境状态](assets/showcase/offline-route-b-approval.png)
 
 ### 3. 交互式图表与财务精度体验
 - **交互式 SVG 柱状图**：直接在前端切换 `原顺序 / 降序 / 升序`（基于规范十进制精确比较排序）、悬停查看精确数值，并支持一键切换或下载沙箱审计 PNG。
-- **精确原值 / 万元视图切换**：金额列支持在精确原值与 `万元` 视图间切换（`BigInt` `HALF_UP` 精确四舍五入），点击任意单元格即可复制完整原值。
-- **离线零 Key + 可插拔实时 LLM**：默认 `AGENT_LLM_ENABLED=false` 即可零成本体验完整工作流；开启后可接入 DeepSeek、通义千问（DashScope）、OpenAI 或本地 Ollama，并内置单次/单日费用与调用次数预算熔断。
+- **精确原值 / 万元视图切换**：金额列支持在精确原值与 `万元` 视图间切换（`BigInt` `HALF_UP` 精确四舍五入），点击已换算的金额单元格即可复制精确原值。
+- **离线零 Key + 可插拔实时 LLM**：在进程环境显式设置 `AGENT_LLM_ENABLED=false` 即可零 Key 启动且确保零 `.env` 读取；开启后可接入 DeepSeek、通义千问（DashScope）、OpenAI 或本地 Ollama，其中远程计费 API 内置单次/单日费用与调用次数预算熔断（本地回环端点默认按非计费运行；未知远程模型可在 [`.env.example`](.env.example) 中自定义单价）。
 
 ![交互式图表与证据抽屉](assets/showcase/interactive-chart-evidence.png)
 
@@ -102,11 +102,11 @@ flowchart LR
 
 | 验证维度 | 覆盖范围 | 实测结果 |
 | :--- | :--- | :--- |
-| **离线单元测试** | `tests/unit/`（30 个测试模块：DSL、表格解析、核验器、沙箱策略、API、RAG、MCP、LLM 预算与隔离） | **1,078 项全部通过** |
-| **24 题基准评测 (`eval-m3`)** | 20,120 行零售订单、企业财务表、净值日度数据，覆盖 L1–L4（去重、边界拒答、故障恢复） | **24 / 24 通过（100%）** |
-| **幻觉率指标** | `eval-m3` 任务级与声明级数值幻觉率 | **0.0% / 0.0%** |
+| **离线单元测试** | `tests/unit/`（30 个测试模块：DSL、表格解析、核验器、沙箱策略、API、RAG、MCP、LLM 预算与隔离） | **1,079 项全部通过** |
+| **24 题基准评测 (`eval-m3`)** | 固定确定性规划器的离线基准（20,120 行零售订单、企业财务、日度净值，L1–L4，含 `21 题 verified_dsl` + `3 题规划期边界判断`） | **24 / 24 通过（100%）** |
+| **幻觉率指标** | 离线固定规划器 `eval-m3` 的任务级与声明级数值幻觉率 | **0.0% / 0.0%** |
 | **Docker 沙箱安全冒烟** | 真实容器验证：非 root `10001:10001`、断网、只读根文件系统、`cap_drop=ALL`、资源限额与崩溃回收 | **全部闸门通过** |
-| **离线密钥零读取隔离** | 在 `AGENT_LLM_ENABLED=false` 下监控仓库 `.env` 打开尝试（含 Chroma 与 FastMCP 启动） | **0 次 `.env` 打开** |
+| **离线密钥零读取隔离** | 进程环境显式设 `AGENT_LLM_ENABLED=false` 时监控仓库 `.env` 打开尝试（含 Chroma 与 FastMCP 启动） | **0 次 `.env` 打开** |
 | **前端构建验证** | `tsc -b && vite build`（严格 TypeScript 类型检查与生产打包） | **通过（0 错误）** |
 
 仓库内的架构与评测设计文档：
@@ -124,12 +124,27 @@ flowchart LR
 - **Docker Desktop**（Linux 容器模式）
 
 ### 1. 克隆仓库并安装依赖
+> **Windows 注意**：出于沙箱安全边界（`src/agent_app/sandbox/policy.py`），系统禁止绑定挂载 `C:\Users\...` 下的目录。在 Windows 上请将仓库克隆到非 `Users` 路径，例如 `D:\work\DataPilot-Showcase` 或 `C:\work\DataPilot-Showcase`。
+
 ```bash
+# macOS / Linux / Git Bash
 git clone https://github.com/lifuxiaojiedegou/DataPilot-Showcase.git
 cd DataPilot-Showcase
-
 uv sync --dev
-cd frontend && npm ci && cd ..
+cd frontend
+npm ci
+cd ..
+```
+```powershell
+# Windows PowerShell 5.1 / 7（请在非 C:\Users\ 目录下执行）
+mkdir D:\work -Force
+cd D:\work
+git clone https://github.com/lifuxiaojiedegou/DataPilot-Showcase.git
+cd DataPilot-Showcase
+uv sync --dev
+cd frontend
+npm ci
+cd ..
 ```
 
 ### 2. 构建并锁定沙箱镜像
@@ -143,24 +158,32 @@ IMAGE_ID="$(docker image inspect --format '{{.Id}}' agent-sandbox:m1)"
 printf '{"image": "agent-sandbox:m1", "image_id": "%s"}' "$IMAGE_ID" > docker/sandbox/image-lock.json
 ```
 ```powershell
-# PowerShell (Windows)
+# PowerShell（Windows，写入无 BOM UTF-8；smoke.py 同时也兼容 UTF-8 BOM）
 $id = docker image inspect --format "{{.Id}}" agent-sandbox:m1
-"{`"image`": `"agent-sandbox:m1`", `"image_id`": `"$id`"}" | Set-Content -NoNewline -Encoding utf8 docker/sandbox/image-lock.json
+$json = "{`"image`": `"agent-sandbox:m1`", `"image_id`": `"$id`"}"
+[System.IO.File]::WriteAllText((Resolve-Path docker/sandbox/image-lock.json), $json, [System.Text.UTF8Encoding]::new($false))
 ```
 
 ### 3. 零 Key 离线模式启动（开箱体验）
-启动后端（终端 1）：
+在进程环境显式关闭实时 LLM 并启动后端（终端 1）：
 ```bash
+# macOS / Linux / Git Bash
+AGENT_LLM_ENABLED=false uv run python -m agent_app.cli serve --host 127.0.0.1 --port 8000
+```
+```powershell
+# PowerShell (Windows)
+$env:AGENT_LLM_ENABLED = "false"
 uv run python -m agent_app.cli serve --host 127.0.0.1 --port 8000
 ```
 启动前端工作台（终端 2）：
 ```bash
-cd frontend && npm run dev
+cd frontend
+npm run dev
 ```
-浏览器打开 `http://127.0.0.1:5173`。离线模式**无需配置任何 API Key**，即可体验完整沙箱上传预览、内置确定性演示、Route B 授权审批、交互式图表与证据抽屉。
+浏览器打开 `http://127.0.0.1:5173`。离线模式**无需配置任何 API Key**，即可体验完整沙箱上传预览、内置确定性演示、Route B 授权审批、交互式图表与已发布结果证据抽屉。
 
 ### 4. （可选）接入实时 OpenAI 兼容大模型
-复制 [`.env.example`](.env.example) 为 `.env`，将 `AGENT_LLM_ENABLED` 设为 `true` 并填入模型配置（支持 DeepSeek、通义千问、OpenAI 或本地 Ollama）：
+复制 [`.env.example`](.env.example) 为 `.env`，将 `AGENT_LLM_ENABLED` 设为 `true` 并填入模型配置（支持 DeepSeek、通义千问、OpenAI 或本地 Ollama；接入未知远程模型时还可配置 `AGENT_LLM_INPUT_PRICE_PER_1M_USD` 与 `AGENT_LLM_OUTPUT_PRICE_PER_1M_USD`）：
 ```dotenv
 AGENT_LLM_ENABLED=true
 AGENT_LLM_BASE_URL=https://api.deepseek.com/v1
@@ -168,11 +191,11 @@ AGENT_LLM_API_KEY=your-api-key
 AGENT_LLM_MODEL=deepseek-flash
 AGENT_LLM_NARRATE=true
 ```
-> `.env` 已被 `.gitignore` 忽略，且离线模式下绝不会被读取。
+> `.env` 已被 `.gitignore` 忽略。在**进程环境**显式设置 `AGENT_LLM_ENABLED=false` 时程序会直接跳过 `.env`（0 次文件打开）；若仅在 `.env` 文件内写入 `AGENT_LLM_ENABLED=false`，程序仍会先读取 `.env` 以检查该开关，随后保持离线模式运行。
 
 ### 5. 运行测试与基准评测
 ```bash
-# 离线单元测试（1,078 项，无需启动 Docker）
+# 离线单元测试（1,079 项，无需启动 Docker）
 uv run pytest tests/unit/ -q
 
 # 真实 Docker 沙箱安全与恢复冒烟测试
@@ -205,7 +228,7 @@ uv run python -m agent_app.cli eval-m3 --output-dir tmp/eval-m3-run
 │   ├── storage/                    # SQLite 状态库、不可变版本摄取与内容寻址快照
 │   └── verify/                     # 独立核验器、源表行键审计与原子两阶段发布器
 └── tests/
-    ├── unit/                       # 1,078 项快速离线单元测试
+    ├── unit/                       # 1,079 项快速离线单元测试
     └── integration/                # 真实 Docker 安全、Route B 与 M1–M3 基准门禁测试
 ```
 
@@ -215,7 +238,7 @@ uv run python -m agent_app.cli eval-m3 --output-dir tmp/eval-m3-run
 
 1. **宿主机零 `.xlsx` 解析**：所有 Excel 读取均在具备严格 CPU/内存/PIDs/文件系统配额的 `agent-sandbox:m1` 内完成。
 2. **纯标准库 `runtime_core`**：`src/agent_app/runtime_core/` 不引入重型外部依赖（仅在生成审计 PNG 时惰性加载 `matplotlib`）。
-3. **不可变版本与确定性回放**：数据集选项更新须先通过沙箱画像验证再原子发布 `v+1`，历史报告严格绑定原始快照与 `v2` 画像版本。
+3. **不可变版本与 Route A 确定性回放**：数据集选项更新须先通过沙箱画像验证再原子发布 `v+1`，历史报告严格绑定原始快照与 `v2` 画像版本；Route A 支持确定性计划重放，Route B 重跑会重新生成沙箱脚本以核验可复现性并维持 `sandbox_audited` 级别。
 4. **严格发布边界**：`SYNTHESIZE` 阶段零模型调用，任何候选表格或图表未通过独立核验均不得对外发布。
 
 ---

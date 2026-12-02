@@ -47,7 +47,7 @@ def ensure_image(client):
 def resolve_trusted_image(client, *, lock_path=config.IMAGE_LOCK_PATH):
     mismatch = "Sandbox image digest does not match docker/sandbox/image-lock.json"
     try:
-        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        lock = json.loads(lock_path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise SandboxInfraError("INFRA_ERROR", mismatch) from exc
     if not isinstance(lock, dict):

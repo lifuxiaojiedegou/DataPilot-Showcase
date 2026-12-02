@@ -49,3 +49,19 @@ def test_trusted_image_lock_mismatch_is_infra_error(tmp_path, tag_missing):
     assert error.value.code == "INFRA_ERROR"
     client.images.get.assert_any_call(image_id)
     client.images.get.assert_any_call(config.SANDBOX_IMAGE)
+
+
+def test_trusted_image_accepts_utf8_bom_lock_file(tmp_path):
+    image_id = "sha256:" + "b" * 64
+    lock = tmp_path / "image-lock.json"
+    lock.write_text(
+        json.dumps({"image": config.SANDBOX_IMAGE, "image_id": image_id}),
+        encoding="utf-8-sig",
+    )
+    expected = Mock(id=image_id)
+    client = Mock()
+    client.images.get.return_value = expected
+
+    assert resolve_trusted_image(client, lock_path=lock) is expected
+    client.images.get.assert_any_call(image_id)
+    client.images.get.assert_any_call(config.SANDBOX_IMAGE)

@@ -42,6 +42,7 @@ import {
   isNumericValue,
   parseNumericValue,
   renderBasisLines,
+  resolveTableColumnScaling,
 } from '../utils';
 
 type CardTab = 'overview' | 'table' | 'chart' | 'audit';
@@ -488,18 +489,25 @@ export default function ReportCard({
                 )}
               </div>
 
-              {manifest && !run?.stale_inputs && (
-                <button
-                  type="button"
-                  className="dp-ghost-link"
-                  disabled={busy}
-                  onClick={() => onReplay(runId)}
-                  title="基于同一份冻结输入重跑验核"
-                >
-                  <RefreshCw size={13} />
-                  <span>重放验证</span>
-                </button>
-              )}
+              {manifest && !run?.stale_inputs && (() => {
+                const isRouteB = effectiveLevel === 'sandbox_audited';
+                return (
+                  <button
+                    type="button"
+                    className="dp-ghost-link"
+                    disabled={busy}
+                    onClick={() => onReplay(runId)}
+                    title={
+                      isRouteB
+                        ? '基于同一冻结输入重新生成沙箱 Python 并运行（仅用于核验可复现性，结果维持 sandbox_audited）'
+                        : '基于同一冻结输入与已审 DSL 计划进行确定性重放验证'
+                    }
+                  >
+                    <RefreshCw size={13} />
+                    <span>{isRouteB ? '重新生成并运行' : '重放验证'}</span>
+                  </button>
+                );
+              })()}
             </div>
           </>
         )}
@@ -615,6 +623,14 @@ export default function ReportCard({
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 {(() => {
+                  const tableColMeta = tableData
+                    ? resolveTableColumnScaling(
+                        tableData.columns,
+                        tableData.rows,
+                        tableData.units,
+                        displayScale,
+                      )
+                    : {};
                   const hasMonetaryMetric = Boolean(
                     manifest.metrics.some(
                       (m) =>
@@ -623,11 +639,7 @@ export default function ReportCard({
                     ),
                   );
                   const hasMonetaryTableCol = Boolean(
-                    tableData?.columns.some(
-                      (col) =>
-                        isMonetaryColumn(col, tableData.units[col]) &&
-                        tableData.rows.some((r) => parseNumericValue(r[col]) !== null),
-                    ),
+                    tableData?.columns.some((col) => tableColMeta[col]?.isMonetary),
                   );
                   const hasMonetaryPlot = Boolean(
                     plotData && isMonetaryColumn(plotData.y, plotData.unit),
@@ -755,29 +767,25 @@ export default function ReportCard({
                   <div className="dp-hint-box">正在读取已验核结果表…</div>
                 )}
                 {tableError && <div className="dp-banner is-error">{tableError}</div>}
-                {tableData && (
+                {tableData && (() => {
+                  const tableColMeta = resolveTableColumnScaling(
+                    tableData.columns,
+                    tableData.rows,
+                    tableData.units,
+                    displayScale,
+                  );
+                  return (
                   <>
                     <div className="dp-table-wrap">
                       <table className="dp-table">
                         <thead>
                           <tr>
                             {tableData.columns.map((col) => {
-                              const firstVal = tableData.rows[0]?.[col];
-                              const isNum = isNumericValue(firstVal);
-                              const unit = tableData.units[col];
-                              const isMoneyCol =
-                                displayScale === 'wan' &&
-                                isNum &&
-                                isMonetaryColumn(col, unit);
-                              const headerUnit = isMoneyCol
-                                ? unit
-                                  ? `万元 · ${unit}`
-                                  : '万元'
-                                : unit;
+                              const colMeta = tableColMeta[col];
                               return (
-                                <th key={col} className={isNum ? 'is-num' : ''}>
+                                <th key={col} className={colMeta?.hasNumeric ? 'is-num' : ''}>
                                   {col}
-                                  {headerUnit ? ` (${headerUnit})` : ''}
+                                  {colMeta?.headerUnit ? ` (${colMeta.headerUnit})` : ''}
                                 </th>
                               );
                             })}
@@ -799,11 +807,10 @@ export default function ReportCard({
                                 {tableData.columns.map((col) => {
                                   const val = row[col];
                                   const isNum = isNumericValue(val);
-                                  const unit = tableData.units[col];
+                                  const colMeta = tableColMeta[col];
+                                  const unit = colMeta?.unit;
                                   const wan =
-                                    displayScale === 'wan' &&
-                                    isNum &&
-                                    isMonetaryColumn(col, unit)
+                                    colMeta?.useWan && isNum
                                       ? formatWanNumber(val)
                                       : null;
                                   return (
@@ -919,7 +926,8 @@ export default function ReportCard({
                       );
                     })()}
                   </>
-                )}
+                  );
+                })()}
               </div>
             )}
 
