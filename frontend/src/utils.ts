@@ -2,6 +2,8 @@ import type {
   BasisCard,
   BoundaryAnswer,
   CompletedAnswer,
+  DatasetView,
+  FilterRule,
   PaginatedTableResponse,
   RunEventRecord,
   SessionInfo,
@@ -138,27 +140,153 @@ export function formatRowKeyLabel(rowKey: string | unknown[]): string {
   return String(rowKey);
 }
 
-export function renderBasisLines(basis: BasisCard): [string, string][] {
+export function buildColumnLabelMap(
+  datasets: DatasetView[],
+  runColumnLabels?: Record<string, string> | null,
+): Record<string, string> {
+  if (runColumnLabels && Object.keys(runColumnLabels).length > 0) {
+    const resolved: Record<string, string> = {};
+    for (const [key, label] of Object.entries(runColumnLabels)) {
+      if (label && label.trim()) {
+        resolved[key] = label.trim();
+      }
+    }
+    return resolved;
+  }
+
+  const merged: Record<string, string> = {};
+  const bareCandidates = new Map<string, Set<string>>();
+
+  for (const ds of datasets) {
+    const cols = ds.cached_profile?.columns ?? [];
+    for (const col of cols) {
+      const label = (col.label ?? '').trim();
+      if (!label) continue;
+      merged[`${ds.dataset_id}.${col.id}`] = label;
+      let set = bareCandidates.get(col.id);
+      if (!set) {
+        set = new Set<string>();
+        bareCandidates.set(col.id, set);
+      }
+      set.add(label);
+    }
+  }
+
+  for (const [colId, labels] of bareCandidates.entries()) {
+    if (labels.size === 1) {
+      merged[colId] = Array.from(labels)[0];
+    }
+  }
+
+  return merged;
+}
+
+function resolveColumnName(columnId: string, columnLabels?: Record<string, string>): string {
+  if (!columnLabels) return columnId;
+  const direct = columnLabels[columnId];
+  if (direct) return direct;
+  if (columnId.includes('.')) {
+    const bare = columnId.split('.').pop();
+    if (bare && columnLabels[bare]) return columnLabels[bare];
+  }
+  return columnId;
+}
+
+function formatFilterValue(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (Array.isArray(value)) {
+    return value.map((item) => formatFilterValue(item)).join('、');
+  }
+  if (typeof value === 'boolean') return value ? '是' : '否';
+  return String(value);
+}
+
+function formatFilterRule(rule: FilterRule, columnLabels?: Record<string, string>): string {
+  const col = resolveColumnName(rule.column_id, columnLabels);
+  const val = formatFilterValue(rule.value);
+  switch (rule.operator) {
+    case 'eq':
+      return `${col} 等于 ${val}`;
+    case 'neq':
+      return `${col} 不等于 ${val}`;
+    case 'gt':
+      return `${col} 大于 ${val}`;
+    case 'gte':
+      return `${col} 大于等于 ${val}`;
+    case 'lt':
+      return `${col} 小于 ${val}`;
+    case 'lte':
+      return `${col} 小于等于 ${val}`;
+    case 'in':
+      return `${col} 属于 ${val}`;
+    case 'not_in':
+      return `${col} 不属于 ${val}`;
+    case 'is_null':
+      return `${col} 为空`;
+    case 'is_not_null':
+      return `${col} 不为空`;
+    case 'contains':
+      return `${col} 包含 ${val}`;
+    case 'starts_with':
+      return `${col} 以 ${val} 开头`;
+    case 'ends_with':
+      return `${col} 以 ${val} 结尾`;
+    default:
+      return `${col} ${rule.operator} ${val}`.trim();
+  }
+}
+
+export function renderBasisLines(
+  basis: BasisCard,
+  columnLabels?: Record<string, string>,
+): [string, string][] {
   const rows: [string, string][] = [];
   if (basis.filters.length) {
     rows.push([
       '筛选条件',
-      basis.filters.map((f) => `${f.column_id} ${f.operator} ${f.value ?? ''}`.trim()).join('；'),
+      basis.filters.map((f) => formatFilterRule(f, columnLabels)).join('；'),
     ]);
   } else {
     rows.push(['筛选条件', '无显式筛选']);
   }
   if (basis.deduplication) {
-    rows.push([
-      '去重规则',
-      `主键 ${basis.deduplication.keys.join('、')}，保留${basis.deduplication.keep === 'first' ? '首行' : '末行'}`,
-    ]);
+    const dedup = basis.deduplication;
+    const keys = dedup.keys.map((k) => resolveColumnName(k, columnLabels)).join('、');
+    const orderBy = dedup.order_by ?? [];
+    const keepFirst = dedup.keep === 'first';
+    let dedupText: string;
+    if (orderBy.length === 1) {
+      const sortCol = resolveColumnName(orderBy[0].column_id, columnLabels);
+      const isAsc = orderBy[0].direction !== 'desc';
+      if (isAsc && keepFirst) {
+        dedupText = `同一「${keys}」有多条记录时，保留「${sortCol}」最小的一条`;
+      } else if (!isAsc && keepFirst) {
+        dedupText = `同一「${keys}」有多条记录时，保留「${sortCol}」最大的一条`;
+      } else if (isAsc && !keepFirst) {
+        dedupText = `同一「${keys}」有多条记录时，按「${sortCol}」升序保留最后一条（最大）`;
+      } else {
+        dedupText = `同一「${keys}」有多条记录时，按「${sortCol}」降序保留最后一条（最小）`;
+      }
+    } else if (orderBy.length > 1) {
+      const orderDesc = orderBy
+        .map(
+          (item) =>
+            `「${resolveColumnName(item.column_id, columnLabels)}」${item.direction === 'desc' ? '降序' : '升序'}`,
+        )
+        .join('、');
+      dedupText = `同一「${keys}」有多条记录时，按 ${orderDesc}，保留${keepFirst ? '首条' : '末条'}记录`;
+    } else {
+      dedupText = `同一「${keys}」有多条记录时，按原表顺序保留${keepFirst ? '首条' : '末条'}记录`;
+    }
+    rows.push(['去重规则', dedupText]);
   }
   if (basis.alignment) {
     const a = basis.alignment;
+    const leftTime = resolveColumnName(a.left_time, columnLabels);
+    const rightTime = resolveColumnName(a.right_time, columnLabels);
     rows.push([
       '跨表对齐',
-      `${a.mode}（${a.left_time} vs ${a.right_time}${a.tolerance_calendar_days !== null ? `，容差 ${a.tolerance_calendar_days} 天` : ''}）`,
+      `${a.mode}（${leftTime} vs ${rightTime}${a.tolerance_calendar_days !== null ? `，容差 ${a.tolerance_calendar_days} 天` : ''}）`,
     ]);
   }
   if (basis.denominator) {

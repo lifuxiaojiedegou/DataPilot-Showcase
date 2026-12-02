@@ -155,6 +155,31 @@ def test_not_equal_excludes_nulls_and_preserves_exact_nonblank_text(tmp_path):
     assert _read_json(tmp_path / "table.json")["rows"] == [{"label": " x ", "value": 3}]
 
 
+def test_group_by_preserves_leading_zero_store_ids(tmp_path):
+    csv_path = tmp_path / "sample.csv"
+    csv_path.write_bytes(
+        b"store_id,amount,zero,signed_zero,fraction,decimal_zero\n"
+        b"00123,100,0,-0,0.50,0.00\n"
+        b"123,200,0,+0,-0.25,0.00\n"
+    )
+    context, profile = _plan_context(csv_path)
+    assert [column.kind for column in profile.columns] == [
+        "text", "integer", "integer", "integer", "decimal", "decimal",
+    ]
+    plan = _plan(
+        [_step("s1", "aggregate", "sample", group_by=["c01"],
+               aggregations=[_aggregation("total", "sum", "c02")])],
+        [_result_field("store_id", "c01", "string"), _result_field("total", "total", "integer")],
+        kind="table", key_columns=["store_id"],
+    )
+
+    _execute(plan, context, profile, tmp_path, tmp_path)
+
+    assert _read_json(tmp_path / "table.json")["rows"] == [
+        {"store_id": "00123", "total": 100}, {"store_id": "123", "total": 200},
+    ]
+
+
 def test_empty_group_retains_zero_count_and_null_mean(tmp_path):
     csv_path = tmp_path / "sample.csv"
     csv_path.write_bytes(b"label,val\nx,1.00\n")

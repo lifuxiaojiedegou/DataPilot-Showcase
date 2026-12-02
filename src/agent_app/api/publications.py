@@ -5,9 +5,13 @@ import io
 import json
 from sqlite3 import Row
 
+from pydantic import ValidationError
+
 from agent_app.interactive.evidence import _json_object, _read_verified
 from agent_app.interactive.schemas import DatasetPointer
+from agent_app.runtime_core.profile import PROFILE_VERSION
 from agent_app.schemas.plan import PlanOut, PythonIntent
+from agent_app.schemas.profile import ProfileOut
 from agent_app.schemas.result import ResultManifest
 from agent_app.storage.db import RunStore
 from agent_app.verify.verifier import VerificationError
@@ -108,11 +112,16 @@ class Publication:
             rows.append({**row, "row_key": key} if key_columns and "row_key" not in row else row)
         return {
             **data, "columns": columns, "rows": rows, "row_key_tokens": row_key_tokens,
+            **_table_metadata(data),
             "run_id": self.run["run_id"], "artifact_id": artifact_id,
             "artifact_sha256": record.sha256, "page": page, "page_size": page_size,
         }
 
     def table_csv(self, artifact_id: str | None) -> tuple[str, bytes]:
+        artifact_id, content, _ = self.table_csv_info(artifact_id)
+        return artifact_id, content
+
+    def table_csv_info(self, artifact_id: str | None) -> tuple[str, bytes, dict]:
         artifact_id, _, columns, data = self._verified_table(artifact_id)
         buffer = io.StringIO(newline="")
         writer = csv.writer(buffer, lineterminator="\r\n")
@@ -128,7 +137,18 @@ class Publication:
                 else:
                     formatted.append(str(value))
             writer.writerow(formatted)
-        return artifact_id, ("\ufeff" + buffer.getvalue()).encode("utf-8")
+        content = ("\ufeff" + buffer.getvalue()).encode("utf-8")
+        return artifact_id, content, _table_metadata(data)
+
+
+def _table_metadata(data: dict) -> dict:
+    published_rows = len(data["rows"])
+    total_rows = int(data.get("total_rows", published_rows))
+    return {
+        "published_rows": published_rows,
+        "total_rows": total_rows,
+        "truncated": bool(data.get("truncated", False) or published_rows < total_rows),
+    }
 
 
 def _row_key(row: dict, key_columns: list[str]) -> str | list | None:
@@ -158,19 +178,54 @@ def replay_plan(replay: dict) -> PlanOut | PythonIntent:
     return PythonIntent.model_validate(replay["intent"])
 
 
+def _column_labels(store: RunStore, datasets: list[DatasetPointer]) -> dict[str, str]:
+    labels: dict[str, str] = {}
+    bare_labels: dict[str, str | None] = {}
+    for dataset in datasets:
+        cached = store.get_cached_profile(
+            dataset.sha256, sheet=dataset.sheet, parser_profile_id=dataset.parser_profile_id,
+            profile_version=PROFILE_VERSION,
+        )
+        if cached is None:
+            continue
+        try:
+            profile = ProfileOut.model_validate_json(cached)
+        except ValidationError:
+            continue
+        for column in profile.columns:
+            if column.label.strip():
+                labels[f"{dataset.dataset_id}.{column.id}"] = column.label
+                if bare_labels.setdefault(column.id, column.label) != column.label:
+                    bare_labels[column.id] = None
+    labels.update({column_id: label for column_id, label in bare_labels.items() if label is not None})
+    return labels
+
+
+def _parent_replay_datasets(store: RunStore, run: Row) -> list[DatasetPointer]:
+    try:
+        parent_run = store.get_run_for_session(run["parent_run_id"], run["session_id"])
+        parent = Publication(store, parent_run)
+        manifest = parent.manifest()
+        return replay_datasets(parent.replay(manifest), manifest)
+    except (LookupError, PermissionError, TypeError, ValidationError, VerificationError):
+        return []
+
+
 def run_detail(store: RunStore, run: Row, pending_interrupt: dict | None) -> dict:
     publication = Publication(store, run)
     manifest = replay = None
+    datasets: list[DatasetPointer] = []
     stale = False
     if "manifest.json" in publication.artifacts:
         manifest = publication.manifest()
         replay = publication.replay(manifest)
+        datasets = replay_datasets(replay, manifest)
         active = {row["dataset_id"]: row for row in store.list_latest_datasets_for_session(run["session_id"])}
         stale = any(
             (current := active.get(pointer.dataset_id)) is None
             or (current["sha256"], current["sheet"], current["parser_profile_id"])
             != (pointer.sha256, pointer.sheet, pointer.parser_profile_id)
-            for pointer in replay_datasets(replay, manifest)
+            for pointer in datasets
         )
         replay = {
             key: replay[key] for key in (
@@ -179,6 +234,8 @@ def run_detail(store: RunStore, run: Row, pending_interrupt: dict | None) -> dic
             ) if key in replay
         }
         replay.setdefault("route", run["route"])
+    elif run["outcome_kind"] == "row_followup" and run["parent_run_id"]:
+        datasets = _parent_replay_datasets(store, run)
     answer = json.loads(run["answer_json"]) if run["answer_json"] else None
     evidence = answer if run["outcome_kind"] == "row_followup" else None
     rag_sources = json.loads(run["rag_sources_json"]) if run["rag_sources_json"] else []
@@ -193,6 +250,7 @@ def run_detail(store: RunStore, run: Row, pending_interrupt: dict | None) -> dic
         "row_evidence": evidence, "pending_interrupt": pending_interrupt,
         "manifest": manifest.model_dump(mode="json") if manifest else None,
         "basis_card": basis_card,
+        "column_labels": _column_labels(store, datasets),
         "rag_sources": rag_sources,
         "narration": narration,
         "replay_summary": replay,

@@ -463,13 +463,21 @@ def table_csv(
 ):
     session_id = _caller(request, query_fallback=True)
     run = runtime.store.get_run_for_session(run_id, session_id)
-    resolved_id, content = Publication(runtime.store, run).table_csv(artifact_id)
+    resolved_id, content, meta = Publication(runtime.store, run).table_csv_info(artifact_id)
     safe_id = "".join(ch if ch.isalnum() or ch in {"_", "-"} else "_" for ch in resolved_id)
     filename = f"datapilot_{run_id[:10]}_{safe_id}.csv"
     return StreamingResponse(
         iter((content,)),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-DataPilot-Total-Rows": str(meta["total_rows"]),
+            "X-DataPilot-Published-Rows": str(meta["published_rows"]),
+            "X-DataPilot-Truncated": "true" if meta["truncated"] else "false",
+            "Access-Control-Expose-Headers": (
+                "X-DataPilot-Total-Rows, X-DataPilot-Published-Rows, X-DataPilot-Truncated"
+            ),
+        },
     )
 
 

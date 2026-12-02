@@ -795,7 +795,7 @@ def test_python_requires_explicit_approval_bound_to_each_run(api):
     assert len(approvals) == 2
 
 
-def _publish_python_table(api, monkeypatch, headers, fields, key_columns, rows):
+def _publish_python_table(api, monkeypatch, headers, fields, key_columns, rows, *, total_rows=None):
     client, app, _, _ = api
     scenario = _scenario(client, headers, "python_audited_demo")
     runtime = app.state.runtime
@@ -808,15 +808,17 @@ def _publish_python_table(api, monkeypatch, headers, fields, key_columns, rows):
         )
         return intent
 
+    total_rows = len(rows) if total_rows is None else total_rows
+    truncated = len(rows) < total_rows
     table = {
         "columns": {field.field: {"type": field.type} for field in fields},
-        "key_columns": key_columns, "units": {}, "total_rows": len(rows), "truncated": False, "rows": rows,
+        "key_columns": key_columns, "units": {}, "total_rows": total_rows, "truncated": truncated, "rows": rows,
     }
-    summary = {"output": {"kind": "table", "status": "ok", "total_rows": len(rows), "truncated": False}}
+    summary = {"output": {"kind": "table", "status": "ok", "total_rows": total_rows, "truncated": truncated}}
     candidate = Candidate(python=(
         "def run(in_dir, out_dir, context):\n"
         f"    (out_dir / 'result.json').write_text({json.dumps(summary)!r}, encoding='utf-8')\n"
-        f"    (out_dir / 'table.json').write_text({json.dumps(table)!r}, encoding='utf-8')\n"
+        f"    (out_dir / 'table.json').write_text({json.dumps(table, separators=(',', ':'))!r}, encoding='utf-8')\n"
     ))
     monkeypatch.setattr(runtime.planner, "_python_intent", table_intent)
     monkeypatch.setattr(runtime._graph_options["codegen"], "generate_code", lambda _: candidate)
@@ -1028,6 +1030,8 @@ def test_table_csv_export_preserves_64bit_int_and_all_rows(api):
         params={"session_id": owner["session_id"]},
     )
     assert csv_resp.status_code == 200
+    assert csv_resp.headers["X-DataPilot-Truncated"] == "false"
+    assert csv_resp.headers["X-DataPilot-Total-Rows"] == csv_resp.headers["X-DataPilot-Published-Rows"]
     assert csv_resp.content.startswith(b"\xef\xbb\xbf")
     text = csv_resp.content.decode("utf-8-sig")
     lines = [line for line in text.splitlines() if line]
@@ -1052,6 +1056,31 @@ def test_table_csv_export_preserves_64bit_int_and_all_rows(api):
     assert "9007199254740993" in decoded
     assert "9007199254740994" in decoded
     assert '"a, ""b"""' in decoded
+
+
+def test_truncated_table_reports_published_row_count_on_pages_and_csv(api, monkeypatch):
+    client, _, _, _ = api
+    _, headers = _session(client)
+    fields = [ResultField(field="id", source_field="id", type="integer", unit=None, nullable=False)]
+    rows = [{"id": index} for index in range(1_000)]
+    run_id = _publish_python_table(api, monkeypatch, headers, fields, ["id"], rows, total_rows=2_400)
+    url = f"/api/runs/{run_id}"
+
+    page = _ok(client.get(f"{url}/table", headers=headers, params={"page": 2, "page_size": 5}))
+    assert [row["id"] for row in page["rows"]] == list(range(5, 10))
+    assert (page["published_rows"], page["total_rows"], page["truncated"]) == (1_000, 2_400, True)
+
+    response = client.get(f"{url}/table.csv", headers={**headers, "Origin": "http://localhost:5173"})
+    assert response.status_code == 200
+    expected_headers = {
+        "X-DataPilot-Total-Rows": "2400",
+        "X-DataPilot-Published-Rows": "1000",
+        "X-DataPilot-Truncated": "true",
+    }
+    assert {name: response.headers[name] for name in expected_headers} == expected_headers
+    assert set(response.headers["Access-Control-Expose-Headers"].split(", ")) == set(expected_headers)
+    csv_rows = list(csv.DictReader(StringIO(response.content.decode("utf-8-sig"))))
+    assert csv_rows == [{"id": str(row["id"])} for row in rows]
 
 
 def test_session_state_does_not_block_during_running_run(api):

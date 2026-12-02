@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { artifactUrl, getRunTable, getRunTrace, tableCsvUrl } from '../api';
 import type {
+  DatasetView,
   PaginatedTableResponse,
   RunDetailResponse,
   RunEventRecord,
@@ -23,6 +24,7 @@ import type {
 import {
   STAGE_STEPS,
   boundaryLabel,
+  buildColumnLabelMap,
   computeStageState,
   extractRowKey,
   formatBytes,
@@ -47,6 +49,7 @@ export interface RowReturnTarget {
 
 interface ReportCardProps {
   sessionId: string;
+  datasets: DatasetView[];
   summary: RunSummaryView;
   detail: RunDetailResponse | null;
   liveEvents: RunEventRecord[];
@@ -78,6 +81,7 @@ interface ReportCardProps {
 
 export default function ReportCard({
   sessionId,
+  datasets,
   summary,
   detail,
   liveEvents,
@@ -546,18 +550,28 @@ export default function ReportCard({
                 </button>
               </div>
 
-              {tab === 'table' && tableData && tableData.rows.length > 0 && (
-                <a
-                  className="dp-ghost-link"
-                  style={{ textDecoration: 'none' }}
-                  href={tableCsvUrl(sessionId, runId, tableData.artifact_id)}
-                  download={`datapilot_${runId.slice(0, 10)}_${tableData.artifact_id}.csv`}
-                  title={`无损导出全部 ${tableData.total_rows} 行已验核数据`}
-                >
-                  <Download size={14} />
-                  <span>导出完整 CSV</span>
-                </a>
-              )}
+              {tab === 'table' && tableData && tableData.rows.length > 0 && (() => {
+                const publishedRows = tableData.published_rows ?? tableData.total_rows;
+                const isTruncated = Boolean(tableData.truncated || publishedRows < tableData.total_rows);
+                const exportTitle = isTruncated
+                  ? `共 ${tableData.total_rows.toLocaleString()} 行，导出已发布的前 ${publishedRows.toLocaleString()} 行`
+                  : `无损导出全部 ${tableData.total_rows.toLocaleString()} 行已验核数据`;
+                const exportLabel = isTruncated
+                  ? `导出已发布前 ${publishedRows.toLocaleString()} 行 CSV`
+                  : '导出完整 CSV';
+                return (
+                  <a
+                    className="dp-ghost-link"
+                    style={{ textDecoration: 'none' }}
+                    href={tableCsvUrl(sessionId, runId, tableData.artifact_id)}
+                    download={`datapilot_${runId.slice(0, 10)}_${tableData.artifact_id}.csv`}
+                    title={exportTitle}
+                  >
+                    <Download size={14} />
+                    <span>{exportLabel}</span>
+                  </a>
+                );
+              })()}
             </div>
 
             {/* Tab 1: Overview & Basis Card */}
@@ -583,12 +597,14 @@ export default function ReportCard({
 
                 {basisCard && (
                   <div className="dp-basis-list">
-                    {renderBasisLines(basisCard).map(([k, v]) => (
-                      <div key={k} className="dp-basis-row">
-                        <span className="dp-basis-key">{k}</span>
-                        <span className="dp-basis-val">{v}</span>
-                      </div>
-                    ))}
+                    {renderBasisLines(basisCard, buildColumnLabelMap(datasets, run?.column_labels)).map(
+                      ([k, v]) => (
+                        <div key={k} className="dp-basis-row">
+                          <span className="dp-basis-key">{k}</span>
+                          <span className="dp-basis-val">{v}</span>
+                        </div>
+                      ),
+                    )}
                   </div>
                 )}
               </div>
@@ -689,33 +705,47 @@ export default function ReportCard({
                       </table>
                     </div>
 
-                    {tableData.total_rows > tableData.page_size && (
-                      <div className="dp-pagination">
-                        <span>
-                          第 {tableData.page} 页 · 共 {tableData.total_rows} 行
-                        </span>
-                        <div style={{ display: 'flex', gap: 6 }}>
-                          <button
-                            type="button"
-                            className="dp-btn-secondary"
-                            style={{ height: 30, padding: '0 12px', fontSize: 12.5 }}
-                            disabled={tablePage <= 1 || tableLoading}
-                            onClick={() => setTablePage((p) => Math.max(1, p - 1))}
-                          >
-                            上一页
-                          </button>
-                          <button
-                            type="button"
-                            className="dp-btn-secondary"
-                            style={{ height: 30, padding: '0 12px', fontSize: 12.5 }}
-                            disabled={tablePage * tableData.page_size >= tableData.total_rows || tableLoading}
-                            onClick={() => setTablePage((p) => p + 1)}
-                          >
-                            下一页
-                          </button>
+                    {(() => {
+                      const publishedRows = tableData.published_rows ?? tableData.total_rows;
+                      const isTruncated = Boolean(
+                        tableData.truncated || publishedRows < tableData.total_rows,
+                      );
+                      const maxPage = Math.max(1, Math.ceil(publishedRows / tableData.page_size));
+                      if (publishedRows <= tableData.page_size && !isTruncated) {
+                        return null;
+                      }
+                      return (
+                        <div className="dp-pagination">
+                          <span>
+                            {isTruncated
+                              ? `第 ${tableData.page} / ${maxPage} 页 · 共 ${tableData.total_rows.toLocaleString()} 行（已发布前 ${publishedRows.toLocaleString()} 行）`
+                              : `第 ${tableData.page} / ${maxPage} 页 · 共 ${tableData.total_rows.toLocaleString()} 行`}
+                          </span>
+                          {publishedRows > tableData.page_size && (
+                            <div style={{ display: 'flex', gap: 6 }}>
+                              <button
+                                type="button"
+                                className="dp-btn-secondary"
+                                style={{ height: 30, padding: '0 12px', fontSize: 12.5 }}
+                                disabled={tablePage <= 1 || tableLoading}
+                                onClick={() => setTablePage((p) => Math.max(1, p - 1))}
+                              >
+                                上一页
+                              </button>
+                              <button
+                                type="button"
+                                className="dp-btn-secondary"
+                                style={{ height: 30, padding: '0 12px', fontSize: 12.5 }}
+                                disabled={tablePage >= maxPage || tableLoading}
+                                onClick={() => setTablePage((p) => Math.min(maxPage, p + 1))}
+                              >
+                                下一页
+                              </button>
+                            </div>
+                          )}
                         </div>
-                      </div>
-                    )}
+                      );
+                    })()}
                   </>
                 )}
               </div>

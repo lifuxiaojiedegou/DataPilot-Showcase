@@ -41,7 +41,7 @@ import type {
   SessionInfo,
   SessionStateResponse,
 } from './types';
-import { nextSessionTitle, sessionDisplayTitle } from './utils';
+import { buildColumnLabelMap, nextSessionTitle, sessionDisplayTitle } from './utils';
 
 type RightDrawer =
   | { kind: 'none' }
@@ -692,9 +692,16 @@ export default function App() {
       setNoticeBanner(`已上传 ${ds.original_name}，可在右上角“数据集”点击“探查结构”查看沙箱解析字段。`);
     } catch (err) {
       if (activeSessionIdRef.current === targetSid) {
-        const msg = err instanceof Error ? err.message : '上传表格失败';
+        const raw = err instanceof Error ? err.message : '上传表格失败';
+        const isAmbiguousEncoding = /ambiguous between utf-8 and gb18030/i.test(raw);
+        const msg = isAmbiguousEncoding
+          ? '该 CSV 编码在 UTF-8 与 GB18030 之间存在歧义，请在右上角“数据集 → 高级解析选项”中手动指定编码后重新上传。'
+          : raw;
         setDataError(msg);
         setErrorBanner(msg);
+        if (isAmbiguousEncoding) {
+          setRightDrawer({ kind: 'data', tab: 'datasets' });
+        }
       }
     } finally {
       setUploading(false);
@@ -714,7 +721,12 @@ export default function App() {
       return res.profile;
     } catch (err) {
       if (activeSessionIdRef.current === targetSid) {
-        setDataError(err instanceof Error ? err.message : '沙箱探查失败');
+        const raw = err instanceof Error ? err.message : '沙箱探查失败';
+        const isAmbiguousEncoding = /ambiguous between utf-8 and gb18030/i.test(raw);
+        const msg = isAmbiguousEncoding
+          ? '该 CSV 编码在 UTF-8 与 GB18030 之间存在歧义，请展开上方“高级解析选项”手动指定 UTF-8 或 GB18030 后重新上传。'
+          : raw;
+        setDataError(msg);
       }
       return null;
     } finally {
@@ -1031,7 +1043,7 @@ export default function App() {
           if (file) {
             const isExcel = /\.xlsx$/i.test(file.name);
             void handleUploadFile(file, {
-              parser_profile_id: isExcel ? 'xlsx_ooxml_v1' : 'csv_utf8_v1',
+              parser_profile_id: isExcel ? 'xlsx_ooxml_v1' : 'csv_auto_v1',
             });
           }
           e.target.value = '';
@@ -1158,6 +1170,7 @@ export default function App() {
                     <ReportCard
                       key={runSummary.run_id}
                       sessionId={sessionId}
+                      datasets={datasets}
                       summary={runSummary}
                       detail={runDetails[runSummary.run_id] ?? null}
                       liveEvents={isLive ? liveEvents : []}
@@ -1226,6 +1239,10 @@ export default function App() {
         {rightDrawer.kind === 'evidence' && evidenceCtx && (
           <EvidenceDrawer
             context={evidenceCtx}
+            columnLabels={buildColumnLabelMap(
+              datasets,
+              runDetails[evidenceCtx.runId]?.column_labels,
+            )}
             busy={isBusy}
             onClose={() => setRightDrawer({ kind: 'none' })}
             onReturnToRow={() => {

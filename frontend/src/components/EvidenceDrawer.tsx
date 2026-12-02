@@ -17,6 +17,7 @@ export interface ActiveEvidenceContext {
 
 interface EvidenceDrawerProps {
   context: ActiveEvidenceContext;
+  columnLabels?: Record<string, string>;
   busy: boolean;
   onClose: () => void;
   onReturnToRow: () => void;
@@ -25,6 +26,7 @@ interface EvidenceDrawerProps {
 
 export default function EvidenceDrawer({
   context,
+  columnLabels,
   busy,
   onClose,
   onReturnToRow,
@@ -33,7 +35,7 @@ export default function EvidenceDrawer({
   const { data, loading, error } = context;
   const titleLabel = data ? formatRowKeyLabel(data.row_key) : context.rowLabel;
   const isVerifiedDsl = data?.verification_level === 'verified_dsl';
-  const basisLines = data ? renderBasisLines(data.basis_card) : [];
+  const basisLines = data ? renderBasisLines(data.basis_card, columnLabels) : [];
 
   return (
     <div className="dp-drawer-shell">

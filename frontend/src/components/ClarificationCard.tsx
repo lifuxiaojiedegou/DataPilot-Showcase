@@ -1,6 +1,37 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { AlertCircle } from 'lucide-react';
 import type { PendingInterruptView } from '../types';
+
+const CLARIFICATION_FIELD_META: Record<string, { label: string; example: string }> = {
+  date_range: { label: '统计期间', example: '例如：2025年1月1日至2025年3月31日' },
+  time_range: { label: '时间范围', example: '例如：2025年第一季度' },
+  period: { label: '统计周期', example: '例如：2025年全年 / 2025-Q1' },
+  start_date: { label: '起始日期', example: '例如：2025-01-01' },
+  end_date: { label: '截止日期', example: '例如：2025-12-31' },
+  metric: { label: '统计指标', example: '例如：净销售额（剔除退单）' },
+  compare_metric: { label: '比较指标', example: '例如：毛利率 / 订单总金额' },
+  denominator: { label: '分母口径', example: '例如：期初期末平均所有者权益' },
+  deduplication: { label: '去重口径', example: '例如：按订单号保留导入序号最小的一条' },
+  dedup_rule: { label: '去重口径', example: '例如：按订单号保留最新一条' },
+  group_by: { label: '分组维度', example: '例如：按城市 / 按门店品类' },
+  dimension: { label: '分析维度', example: '例如：按区域与月份分组' },
+  filter: { label: '筛选范围', example: '例如：仅统计已完成订单' },
+  scope: { label: '统计范围', example: '例如：全部直营门店' },
+  currency: { label: '币种口径', example: '例如：人民币（CNY）' },
+  region: { label: '区域范围', example: '例如：华东区' },
+  aggregation: { label: '汇总方式', example: '例如：求和 / 平均值' },
+  clarification: { label: '补充口径说明', example: '例如：仅统计未退款订单的 2025 年销售额' },
+};
+
+function getFieldMeta(field: string): { label: string; example: string } {
+  const normalized = field.trim().toLowerCase();
+  const known = CLARIFICATION_FIELD_META[normalized];
+  if (known) return known;
+  return {
+    label: field,
+    example: `请输入「${field}」的口径说明…`,
+  };
+}
 
 interface ClarificationCardProps {
   pending: PendingInterruptView;
@@ -32,6 +63,8 @@ export default function ClarificationCard({
     Object.fromEntries(fields.map((f) => [f, ''])),
   );
   const [submitting, setSubmitting] = useState(false);
+  const isComposingRef = useRef(false);
+  const inputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   const canSubmit = useSingleSelectOptions
     ? Boolean(selectedOption)
@@ -116,32 +149,58 @@ export default function ClarificationCard({
         </div>
       ) : (
         <div className="dp-clarify-row">
-          {fields.map((field) => (
-            <label key={field} className="dp-clarify-field">
-              {fields.length > 1 && <span className="dp-clarify-field-label">{field}</span>}
-              <input
-                type="text"
-                className="dp-clarify-input"
-                value={fieldValues[field] ?? ''}
-                onChange={(e) =>
-                  setFieldValues((prev) => ({
-                    ...prev,
-                    [field]: e.target.value,
-                  }))
-                }
-                placeholder={
-                  fields.length > 1 ? `请输入 ${field} 的口径说明…` : '请输入补充口径说明…'
-                }
-                disabled={busy || submitting}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    void handleConfirm();
+          {fields.map((field, idx) => {
+            const meta = getFieldMeta(field);
+            const showLabel = fields.length > 1 || field !== 'clarification';
+            return (
+              <label key={field} className="dp-clarify-field">
+                {showLabel && <span className="dp-clarify-field-label">{meta.label}</span>}
+                <input
+                  ref={(el) => {
+                    inputRefs.current[field] = el;
+                  }}
+                  type="text"
+                  className="dp-clarify-input"
+                  value={fieldValues[field] ?? ''}
+                  onChange={(e) =>
+                    setFieldValues((prev) => ({
+                      ...prev,
+                      [field]: e.target.value,
+                    }))
                   }
-                }}
-              />
-            </label>
-          ))}
+                  onCompositionStart={() => {
+                    isComposingRef.current = true;
+                  }}
+                  onCompositionEnd={() => {
+                    isComposingRef.current = false;
+                  }}
+                  placeholder={meta.example}
+                  disabled={busy || submitting}
+                  onKeyDown={(e) => {
+                    if (e.key !== 'Enter') return;
+                    if (
+                      isComposingRef.current ||
+                      e.nativeEvent.isComposing ||
+                      e.keyCode === 229
+                    ) {
+                      return;
+                    }
+                    e.preventDefault();
+                    if (canSubmit) {
+                      void handleConfirm();
+                      return;
+                    }
+                    const nextField = fields
+                      .slice(idx + 1)
+                      .find((f) => !(fieldValues[f] ?? '').trim());
+                    if (nextField) {
+                      inputRefs.current[nextField]?.focus();
+                    }
+                  }}
+                />
+              </label>
+            );
+          })}
           <div className="dp-clarify-actions">
             <button
               type="button"

@@ -285,6 +285,7 @@ export interface RunDetailResponse extends RunSummaryView {
   pending_interrupt: PendingInterruptView | null;
   manifest: ResultManifest | null;
   basis_card: BasisCard | null;
+  column_labels?: Record<string, string>;
   narration?: NarrationView | null;
   replay_summary: Record<string, unknown> | null;
   artifacts: ArtifactMeta[];
@@ -299,6 +300,7 @@ export interface PaginatedTableResponse {
   key_columns: string[];
   units: Record<string, string | null>;
   total_rows: number;
+  published_rows?: number;
   truncated: boolean;
   page: number;
   page_size: number;

@@ -23,6 +23,7 @@ from .tabular import (
 PROFILE_VERSION = "v1"
 
 _INTEGER = re.compile(r"[+-]?(0|[1-9][0-9]*)")
+_LEADING_ZERO_CODE = re.compile(r"[+-]?0[0-9]+")
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}")
 _NUMERIC_KINDS = {"integer", "decimal"}
@@ -39,6 +40,8 @@ class ProfileLimitError(ValueError):
 def _classify_cell(cell: str) -> tuple[str, str | None]:
     if _INTEGER.fullmatch(cell):
         return "integer", None
+    if _LEADING_ZERO_CODE.fullmatch(cell):
+        return "text", None
     if _DATE.fullmatch(cell):
         try:
             date.fromisoformat(cell)

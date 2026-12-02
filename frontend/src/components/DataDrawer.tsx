@@ -49,7 +49,7 @@ export default function DataDrawer({
 }: DataDrawerProps) {
   const [tab, setTab] = useState<'datasets' | 'scenarios'>(initialTab);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [parserProfile, setParserProfile] = useState('csv_utf8_v1');
+  const [parserProfile, setParserProfile] = useState('csv_auto_v1');
   const [sheetName, setSheetName] = useState('');
   const [expandedProfileKey, setExpandedProfileKey] = useState<string | null>(null);
   const [liveProfiles, setLiveProfiles] = useState<Record<string, ProfileOut>>({});
@@ -162,9 +162,9 @@ export default function DataDrawer({
                       value={parserProfile}
                       onChange={(e) => setParserProfile(e.target.value)}
                     >
-                      <option value="csv_utf8_v1">CSV (UTF-8 · 逗号分隔)</option>
-                      <option value="csv_gb18030_v1">CSV (GB18030 中文 · 逗号分隔)</option>
-                      <option value="csv_auto_v1">CSV (自动识别编码与逗号/分号/制表符)</option>
+                      <option value="csv_auto_v1">CSV (自动识别 UTF-8 / GB18030 与分隔符 · 推荐)</option>
+                      <option value="csv_utf8_v1">CSV (强制 UTF-8 · 逗号分隔)</option>
+                      <option value="csv_gb18030_v1">CSV (强制 GB18030 中文 · 逗号分隔)</option>
                       <option value="xlsx_ooxml_v1">Excel (.xlsx)</option>
                     </select>
                     <input
