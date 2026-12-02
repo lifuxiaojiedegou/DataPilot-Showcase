@@ -175,6 +175,7 @@ export function updateDatasetOptions(
     sheet?: string | null;
     header_row?: number;
     text_columns?: string[];
+    published_at_column?: string | null;
     auto_profile?: boolean;
   },
 ): Promise<{ dataset: DatasetView; profile: ProfileOut | null }> {
@@ -235,7 +236,12 @@ export function cancelRun(
 export function resumeClarification(
   sessionId: string,
   threadId: string,
-  body: { interrupt_id: string; selected_option?: string; clarifications?: Record<string, string> },
+  body: {
+    interrupt_id: string;
+    selected_option?: string;
+    clarifications?: Record<string, string>;
+    authorize_python?: boolean;
+  },
 ): Promise<{ run_id: string; session_id: string; thread_id: string; interrupt_id: string; status: string }> {
   return requestJson(`/api/threads/${encodeURIComponent(threadId)}/resume`, {
     method: 'POST',

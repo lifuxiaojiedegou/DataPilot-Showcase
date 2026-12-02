@@ -10,6 +10,12 @@ from math import isfinite
 from typing import Literal
 
 from agent_app.runtime_core.metrics import METRIC_REGISTRY, metric_output_kind
+from agent_app.runtime_core.profile import (
+    ProfileInputError,
+    is_period_end_label,
+    resolve_disclosure_column,
+    validate_published_at_column_override,
+)
 from agent_app.runtime_core.tabular import NUMERIC_KEY_TYPES
 from agent_app.schemas import (
     Alignment, BasisCard, BoundaryAnswer, BoundaryDetails, BoundaryPair, BoundaryRule, Calendar, Context, Filter,
@@ -43,10 +49,12 @@ _OPTIONS_BY_OP = {
     "period_shift": {"period_shift"},
 }
 SUPPORTED_OPS = M2_SUPPORTED_OPS = M1_SUPPORTED_OPS = frozenset(_OPTIONS_BY_OP)
-REGISTERED_PYTHON_INVARIANTS: frozenset[str] = frozenset({
+DISCLOSURE_AUDIT_INVARIANTS = frozenset({"published_at_alignment", "disclosure_dates_verified"})
+NO_FILING_AT_CUTOFF_PUBLISHED_AT = "no_filing_at_cutoff_published_at"
+REGISTERED_PYTHON_INVARIANTS = DISCLOSURE_AUDIT_INVARIANTS | {
     "finite_numbers", "non_negative", "bounded_0_1", "bounded_neg1_1",
-    "monotonic_non_decreasing", "sum_equals_one", "row_keys_in_source", "published_at_alignment",
-})
+    "monotonic_non_decreasing", "sum_equals_one", "row_keys_in_source",
+}
 
 PlanErrorCode = Literal["SCHEMA_INVALID", "COLUMN_MISMATCH", "TYPE_ERROR", "POLICY_DENIED", "BUDGET_EXHAUSTED"]
 ColumnRef = tuple[str, str]
@@ -92,6 +100,8 @@ class ValidatedPlan:
     basis_card: BasisCard
     step_schemas: dict[str, dict[str, Kind]]
     used_dataset_ids: tuple[str, ...]
+    step_datasets: dict[str, frozenset[str]]
+    step_origins: Mapping[str, Mapping[str, ColumnOrigin]]
     zero_average_equity_refs: ZeroAverageEquityColumnRefs | None = None
 
 
@@ -172,6 +182,19 @@ def _validate_python_output(result: OutputSpec) -> None:
         raise PlanValidationError("COLUMN_MISMATCH", "Chart keys and order must refer to plotted fields")
 
 
+def _validate_frozen_disclosure_bindings(ctx: Context, profiles: Mapping[str, ProfileOut]) -> None:
+    for dataset in ctx.datasets:
+        if dataset.id in profiles and dataset.published_at_column is not None:
+            try:
+                validate_published_at_column_override(
+                    dataset.published_at_column,
+                    [column.model_dump() for column in profiles[dataset.id].columns],
+                    dataset.text_columns,
+                )
+            except ProfileInputError as exc:
+                raise PlanValidationError("POLICY_DENIED", str(exc)) from exc
+
+
 def validate_python_intent(
     intent: PythonIntent, *, ctx: Context, profiles: Mapping[str, ProfileOut],
     authorized_python_approvals: frozenset[str] = frozenset(),
@@ -187,6 +210,7 @@ def validate_python_intent(
         raise PlanValidationError("POLICY_DENIED", "Python intent declares an unregistered invariant")
     if set(dataset_ids) != profiles.keys():
         raise PlanValidationError("SCHEMA_INVALID", "An authorized dataset is missing its profile")
+    _validate_frozen_disclosure_bindings(ctx, profiles)
     result = intent.result
     _validate_python_output(result)
     source_profiles = (profiles[result.source],) if result.source in profiles else profiles.values()
@@ -198,12 +222,14 @@ def validate_python_intent(
         raise PlanValidationError("SCHEMA_INVALID", "Text key column cannot be declared as a numeric key")
     basis = intent.basis_card
     alignment = basis.alignment
+    invariants = tuple(dict.fromkeys(
+        "published_at_alignment" if name in DISCLOSURE_AUDIT_INVARIANTS else name for name in intent.invariants
+    ))
     if alignment is not None and any(
-        {"period_end", "published_at"} <= {
-            name for column in profile.columns for name in (column.id, column.label.strip().lower())
-        }
-        for profile in profiles.values()
-    ) and "published_at_alignment" not in intent.invariants:
+        resolve_disclosure_column(profiles[dataset.id].columns, dataset.published_at_column) is not None
+        and any(is_period_end_label(column.label) for column in profiles[dataset.id].columns)
+        for dataset in ctx.datasets
+    ) and "published_at_alignment" not in invariants:
         raise PlanValidationError("POLICY_DENIED", "Financial alignment requires the published_at_alignment invariant")
     override = alignment.period_end_override_id if alignment is not None else None
     if override is not None and (alignment.mode != "asof_backward" or alignment.right_time != "period_end"):
@@ -216,7 +242,7 @@ def validate_python_intent(
         intent.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
     )
     return ValidatedPythonIntent(
-        intent, hashlib.sha256(canonical.encode("utf-8")).hexdigest(), basis, dataset_ids, tuple(intent.invariants),
+        intent, hashlib.sha256(canonical.encode("utf-8")).hexdigest(), basis, dataset_ids, invariants,
     )
 
 
@@ -283,7 +309,8 @@ def _calendar_groups(
 def _validate_alignment(
     alignment: Alignment, left_schema: Mapping[str, Kind], right_schema: Mapping[str, Kind],
     right_origin: ColumnOrigin, right_datasets: frozenset[str],
-    profiles: Mapping[str, ProfileOut], authorized_overrides: frozenset[str],
+    financial_dataset_ids: set[str], financial_published_at_origins: set[ColumnRef],
+    period_end_origins: set[ColumnRef], authorized_overrides: frozenset[str],
 ) -> None:
     if len(alignment.left_keys) != len(alignment.right_keys):
         raise PlanValidationError("SCHEMA_INVALID", "Alignment key lists must have equal lengths")
@@ -299,22 +326,14 @@ def _validate_alignment(
     override = alignment.period_end_override_id
     if right_origin is not None:
         right_datasets = right_datasets | {right_origin[0]}
-    has_financial_dataset = False
-    right_label = None
-    for dataset_id in right_datasets:
-        labels = {column.id: column.label.strip().lower() for column in profiles[dataset_id].columns}
-        if {"period_end", "published_at"}.issubset(labels.values()):
-            has_financial_dataset = True
-            if right_origin is not None and right_origin[0] == dataset_id:
-                right_label = labels[right_origin[1]]
     if override is not None:
-        if not (has_financial_dataset and alignment.mode == "asof_backward" and right_label == "period_end"):
+        if alignment.mode != "asof_backward" or right_origin not in period_end_origins:
             raise PlanValidationError(
                 "POLICY_DENIED", "period_end_override_id is only permitted for period_end asof_backward alignment",
             )
         if override not in authorized_overrides:
             raise PlanValidationError("POLICY_DENIED", "period_end_override_id is not authorized for this run")
-    elif has_financial_dataset and right_label != "published_at":
+    elif right_datasets & financial_dataset_ids and right_origin not in financial_published_at_origins:
         raise PlanValidationError(
             "POLICY_DENIED", "Financial alignment must use published_at rather than period_end or alternate dates",
         )
@@ -721,7 +740,7 @@ def _validate_boundary(
     step_datasets: Mapping[str, frozenset[str]],
     published_at_upper_filtered: set[str],
     published_at_restricted_lower_or_eq: set[str],
-    profiles: Mapping[str, ProfileOut],
+    financial_dataset_ids: set[str],
 ) -> ZeroAverageEquityColumnRefs | None:
     if boundary.step_id not in step_schemas or boundary.step_id not in reachable_ids:
         raise PlanValidationError("SCHEMA_INVALID", "BoundaryRule must reference a reachable plan step")
@@ -768,19 +787,18 @@ def _validate_boundary(
     if boundary.observed_field is not None:
         raise PlanValidationError("SCHEMA_INVALID", f"{boundary.when} requires null observed_field")
     if boundary.when == "no_filing_at_cutoff":
-        has_financial = any(
-            {"period_end", "published_at"}.issubset(
-                column.label.strip().lower() for column in profiles[dataset_id].columns
-            )
-            for dataset_id in step_datasets[boundary.step_id]
-        )
         if (
-            not has_financial
+            not step_datasets[boundary.step_id] & financial_dataset_ids
             or boundary.step_id not in published_at_upper_filtered
             or boundary.step_id in published_at_restricted_lower_or_eq
         ):
             raise PlanValidationError(
                 "POLICY_DENIED", "no_filing_at_cutoff requires an upper cutoff on published_at without equality or lower bounds",
+                feedback=PlanFeedbackDetail(
+                    reason=NO_FILING_AT_CUTOFF_PUBLISHED_AT,
+                    location="boundary.step_id",
+                    fix_hint="Use an upper cutoff on the disclosure date column without equality or lower bounds.",
+                ),
             )
     return None
 
@@ -794,6 +812,7 @@ def validate_plan(
     for dataset_id, profile in profiles.items():
         if dataset_id not in authorized or profile.dataset_id != dataset_id:
             raise PlanValidationError("POLICY_DENIED", "A profile does not match an authorized dataset")
+    _validate_frozen_disclosure_bindings(ctx, profiles)
 
     step_schemas: dict[str, dict[str, Kind]] = {}
     step_provenance: dict[str, dict[str, ColumnOrigin]] = {}
@@ -819,21 +838,24 @@ def validate_plan(
     single_row_steps: set[str] = set()
     published_at_upper_filtered: set[str] = set()
     published_at_restricted_lower_or_eq: set[str] = set()
+    disclosure_columns = {
+        dataset.id: resolve_disclosure_column(profiles[dataset.id].columns, dataset.published_at_column)
+        for dataset in ctx.datasets if dataset.id in profiles
+    }
     published_at_origins = {
-        (dataset_id, column.id)
-        for dataset_id, profile in profiles.items()
-        for column in profile.columns
-        if column.label.strip().lower() == "published_at"
+        (dataset_id, column_id) for dataset_id, column_id in disclosure_columns.items() if column_id is not None
     }
     period_end_origins = {
         (dataset_id, column.id)
         for dataset_id, profile in profiles.items()
-        if any((dataset_id, item.id) in published_at_origins for item in profile.columns)
+        if disclosure_columns[dataset_id] is not None
         for column in profile.columns
-        if column.label.strip().lower() == "period_end"
+        if is_period_end_label(column.label)
     }
     financial_dataset_ids = {dataset_id for dataset_id, _ in period_end_origins}
-    financial_published_at_origins = {origin for origin in published_at_origins if origin[0] in financial_dataset_ids}
+    financial_published_at_origins = {
+        origin for origin in published_at_origins if origin[0] in financial_dataset_ids
+    } - period_end_origins
     protected_date_origins = published_at_origins | period_end_origins
     plan_step_ids = {step.id for step in plan.steps}
     if len(plan_step_ids) != len(plan.steps) or plan_step_ids & authorized:
@@ -879,8 +901,11 @@ def validate_plan(
             right_schema, right_origins = resolve(right_source)
             right_datasets = step_datasets[right_source]
             alignment = step.options.alignment
-            _validate_alignment(alignment, input_schema, right_schema, right_origins.get(alignment.right_time),
-                                right_datasets, profiles, authorized_period_end_overrides)
+            _validate_alignment(
+                alignment, input_schema, right_schema, right_origins.get(alignment.right_time), right_datasets,
+                financial_dataset_ids, financial_published_at_origins, period_end_origins,
+                authorized_period_end_overrides,
+            )
             datasets |= right_datasets
             output_schema = _align_schema(step, input_schema, right_schema)
             right_columns = step.columns or right_schema
@@ -935,6 +960,10 @@ def validate_plan(
                             unit_checks.append((call.name, operands, output if call.name == "difference" else None))
             elif step.op == "period_shift":
                 shift = step.options.period_shift
+                if input_origins.get(shift.period_column) in published_at_origins:
+                    raise PlanValidationError(
+                        "POLICY_DENIED", "Disclosure date column cannot also be used as period_shift period_column",
+                    )
                 company_origins = {
                     (dataset_id, column.id) for dataset_id in datasets for column in profiles[dataset_id].columns
                     if column.label.strip().lower() == "company_id"
@@ -978,7 +1007,7 @@ def validate_plan(
         zero_average_equity_refs = _validate_boundary(
             plan.boundary, plan=plan, reachable_ids=reachable_ids, step_schemas=step_schemas,
             column_refs=column_refs,
-            step_datasets=step_datasets, profiles=profiles,
+            step_datasets=step_datasets, financial_dataset_ids=financial_dataset_ids,
             published_at_upper_filtered=published_at_upper_filtered,
             published_at_restricted_lower_or_eq=published_at_restricted_lower_or_eq,
         )
@@ -988,5 +1017,7 @@ def validate_plan(
         raise PlanValidationError("SCHEMA_INVALID", "Scalar output requires a whole-table aggregate or metric without group_by")
     basis_card = _basis_card(plan, reachable_steps)
     canonical_plan = json.dumps(plan.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return ValidatedPlan(plan, hashlib.sha256(canonical_plan.encode("utf-8")).hexdigest(),
-                         basis_card, step_schemas, tuple(used_datasets), zero_average_equity_refs)
+    return ValidatedPlan(
+        plan, hashlib.sha256(canonical_plan.encode("utf-8")).hexdigest(), basis_card, step_schemas,
+        tuple(used_datasets), step_datasets, {**dataset_provenance, **step_provenance}, zero_average_equity_refs,
+    )

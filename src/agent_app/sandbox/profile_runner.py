@@ -11,7 +11,9 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from agent_app import config
-from agent_app.runtime_core.profile import profile_cache_version
+from agent_app.runtime_core.profile import (
+    ProfileInputError, profile_cache_version, validate_published_at_column_override,
+)
 from agent_app.runtime_core.tabular import XLSX_PARSER_PROFILES
 from agent_app.sandbox.executor import RunResult, SandboxExecutor, SandboxInfraError, SandboxRunnerError
 from agent_app.schemas import Column, ProfileOut
@@ -138,6 +140,12 @@ def run_profile_dataset(
             profile = ProfileOut.model_validate_json(cached)
         except ValidationError as exc:
             raise ProfileExecutionError("SCHEMA_INVALID", "Cached profile failed validation") from exc
+        try:
+            validate_published_at_column_override(
+                record.published_at_column, [column.model_dump() for column in profile.columns], record.text_columns,
+            )
+        except ProfileInputError as exc:
+            raise ProfileExecutionError("INPUT_INVALID", str(exc)) from exc
         profile = profile.model_copy(update={
             "dataset_id": record.dataset_id,
             "columns": [
@@ -159,6 +167,7 @@ def run_profile_dataset(
                 "sheet": record.sheet,
                 "header_row": record.header_row,
                 "text_columns": list(record.text_columns),
+                **({"published_at_column": record.published_at_column} if record.published_at_column is not None else {}),
             },
             image_id=image_id,
             inputs={input_name: raw_bytes},
@@ -187,6 +196,12 @@ def run_profile_dataset(
         raise _import_failure(
             store, result, ProfileExecutionError, "SCHEMA_INVALID", "PROFILE dataset ID does not match the snapshot",
         )
+    try:
+        validate_published_at_column_override(
+            record.published_at_column, [column.model_dump() for column in profile.columns], record.text_columns,
+        )
+    except ProfileInputError as exc:
+        raise _import_failure(store, result, ProfileExecutionError, "INPUT_INVALID", str(exc)) from exc
     if candidate is None:
         store.put_cached_profile(record.sha256, profile.model_dump_json(), **cache_key)
     return ProfileRunResult(

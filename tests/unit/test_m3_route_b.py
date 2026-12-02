@@ -122,7 +122,7 @@ class LocalExecutor:
 
     def run_container(self, ticket, *, image_id, inputs, session_id, dataset_id, dataset_version,
                       attempt=None, finalize_on_success, run_id=None, timeout=None, deadline_monotonic=None):
-        if ticket["mode"] == "audit_source":
+        if ticket["mode"] == "audit_source" or "xlsx_disclosure_audit" in ticket:
             assert finalize_on_success and run_id is None
             run_id = uuid4().hex
             staging = self.root / f"audit_{run_id}"
@@ -879,7 +879,8 @@ DISCLOSURE = {"company_id": "A", "period_end": "2024-03-31", "published_at": "20
 @pytest.mark.parametrize("use_excel", [False, True])
 @pytest.mark.parametrize("date_matches", [False, True])
 def test_disclosure_requires_frozen_left_company_date(scenario, monkeypatch, use_excel, date_matches):
-    left_rows = [("A", "2024-04-17" if date_matches else "2024-04-14"), ("B", "2024-04-17")]
+    matching_date = " 2024-04-17T08:00:00+0800 "
+    left_rows = [("A", matching_date if date_matches else "2024-04-14T00:00:00Z"), ("B", matching_date)]
     columns = ["ticker", "observed_on"]
     source = scenario.root / "observations.csv"
     source.write_text(",".join(columns) + "\n" + "\n".join(",".join(row) for row in left_rows), encoding="utf-8")
@@ -906,8 +907,11 @@ def test_disclosure_requires_frozen_left_company_date(scenario, monkeypatch, use
             return run_container(ticket, **kwargs)
         assert use_excel and kwargs["inputs"] == {"dataset.xlsx": source.read_bytes()}
         assert ticket["action"] == "row_keys"
-        assert ticket["key_specs"] == [{"source_field": column, "type": "string"} for column in ("c01", "c02")]
-        assert list(map(json.loads, ticket["targets"])) == [["A", "2024-04-17"]]
+        assert ticket["key_specs"] == [
+            {"source_field": "c01", "type": "string"},
+            {"source_field": "c02", "type": "disclosure_instant"},
+        ]
+        assert list(map(json.loads, ticket["targets"])) == [["A", "2024-04-17T00:00:00+00:00"]]
         audit_calls.append(ticket)
         staging = scenario.root / "observations_audit"
         out = staging / "out"

@@ -2,10 +2,10 @@
 
 from typing import Annotated, Literal, Self
 
-from pydantic import AfterValidator, Field, StringConstraints, field_validator, model_validator
+from pydantic import AfterValidator, Field, StringConstraints, field_validator, model_serializer, model_validator
 
 from agent_app.schemas.common import (
-    Contract, Count, FiniteNumber, FourIds, Ids, IdStr, Sha256Str, ShortStr, Text, TextColumnIds,
+    Contract, Count, FiniteNumber, FourIds, Ids, IdStr, PublishedAtColumnId, Sha256Str, ShortStr, Text, TextColumnIds,
     VerificationLevel,
 )
 from agent_app.schemas.plan import BasisCard
@@ -30,6 +30,14 @@ class DatasetPointer(Contract):
     parser_profile_id: IdStr
     header_row: Annotated[int, Field(ge=1, le=100)] = 1
     text_columns: TextColumnIds = Field(default_factory=list)
+    published_at_column: PublishedAtColumnId | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_default_disclosure_column(self, serialize):
+        data = serialize(self)
+        if self.published_at_column is None:
+            data.pop("published_at_column", None)
+        return data
 
 
 class PublishedArtifactPointer(Contract):
@@ -59,7 +67,7 @@ class SessionSummary(Contract):
 
 class ClarificationOption(Contract):
     id: IdStr
-    label: BoundedText
+    label: Annotated[str, StringConstraints(min_length=1, max_length=134), AfterValidator(_nonblank)]
     impact: BoundedText
 
 
@@ -69,8 +77,24 @@ class ClarificationPrompt(Contract):
     source_run_id: IdStr
     clarification_fields: Annotated[Ids, Field(min_length=1, max_length=16)]
     prompt_text: Text
-    options: Annotated[list[ClarificationOption], Field(max_length=16)] = Field(default_factory=list)
+    options: Annotated[list[ClarificationOption], Field(max_length=51)] = Field(default_factory=list)
     question: Text
+    authorize_python_requested: bool = False
+
+    @model_serializer(mode="wrap")
+    def _omit_default_python_authorization(self, serialize):
+        data = serialize(self)
+        if not self.authorize_python_requested:
+            data.pop("authorize_python_requested", None)
+        return data
+
+    @model_validator(mode="after")
+    def _limit_metric_options(self) -> Self:
+        if self.clarification_fields != ["published_at_column"] and (
+            len(self.options) > 16 or any(len(option.label) > 128 for option in self.options)
+        ):
+            raise ValueError("Metric clarification options exceed the allowed limits")
+        return self
 
 
 class ClarificationResponse(Contract):

@@ -8,6 +8,7 @@ import builtins
 import csv
 import errno
 import json
+import math
 import os
 import re
 import shutil
@@ -23,12 +24,13 @@ from pathlib import Path
 
 from runtime_core import PROXY_ENV_KEYS
 from runtime_core.dsl_engine import (
-    DslExecutionError, DslInputError, DslLimitError, execute_dsl_job, render_bar_chart,
+    DslExecutionError, DslInputError, DslLimitError, execute_dsl_job,
 )
 from runtime_core.profile import (
     SUPPORTED_PARSER_PROFILES,
     ProfileInputError,
     ProfileLimitError,
+    canonical_disclosure_value,
     profile_dataset_path,
 )
 from runtime_core.tabular import (
@@ -166,6 +168,32 @@ def probe_extra_file(ticket):
     (OUT_DIR / "extra.txt").write_bytes(b"extra")
 
 
+def render_bar_chart(plot_data: dict, path: Path) -> None:
+    with warnings.catch_warnings(record=True) as plot_warnings:
+        warnings.simplefilter("always")
+        import matplotlib
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+        from matplotlib.font_manager import findfont
+
+        findfont(CJK_FONT, fallback_to_default=False)
+        x, y = plot_data["x"], plot_data["y"]
+        points = plot_data["points"]
+        positions = range(len(points))
+        stride = max(1, math.ceil(len(points) / 25))
+        ticks = positions[::stride]
+        with matplotlib.rc_context({"font.family": CJK_FONT, "text.usetex": False, "text.parse_math": False}):
+            figure = Figure(figsize=(8, 4.5), dpi=120, layout="constrained")
+            canvas = FigureCanvasAgg(figure)
+            axes = figure.subplots()
+            axes.bar(positions, [float(point[y]) for point in points])
+            axes.set_xticks(ticks, [str(points[index][x]) for index in ticks], rotation=30 if len(ticks) > 8 else 0)
+            axes.set(xlabel=x, ylabel=y)
+            canvas.print_png(path)
+    if plot_warnings:
+        raise DslExecutionError("Bar chart renderer emitted warnings")
+
+
 def probe_png(ticket):
     import matplotlib
     from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -297,14 +325,19 @@ def _match_source_keys(rows, indices, key_types, targets):
 
 
 def _match_disclosures(rows, indices, fields, entries):
+    date_fields = {"period_end", "published_at"}
     pending = {}
     for index, entry in enumerate(entries):
-        values = tuple(entry[name] for name in fields)
-        pending.setdefault(entry["source_row_index"], []).append((index, values))
+        values = tuple(canonical_disclosure_value(entry[name]) if name in date_fields else entry[name] for name in fields)
+        if None not in values:
+            pending.setdefault(entry["source_row_index"], []).append((index, values))
     for row_index, cells in rows:
         expected = pending.get(row_index)
         if expected:
-            observed = tuple(source_value(cells, column) for column in indices)
+            observed = tuple(
+                canonical_disclosure_value(value) if name in date_fields else value
+                for name, value in zip(fields, (source_value(cells, column) for column in indices))
+            )
             yield from (index for index, values in expected if values == observed)
 
 
@@ -411,6 +444,7 @@ def _run_ticket(ticket, mode):
                 sheet=ticket.get("sheet"),
                 header_row=ticket.get("header_row", 1),
                 text_columns=ticket.get("text_columns", ()),
+                published_at_column=ticket.get("published_at_column"),
             ))
         except (ProfileInputError, ProfileLimitError) as exc:
             code, status = (
@@ -443,7 +477,7 @@ def _run_ticket(ticket, mode):
                     raise DslExecutionError("Unsupported parser profile")
             if ticket["plan"]["result"]["kind"] == "chart":
                 prepare_matplotlib()
-            execute_dsl_job(ticket, IN_DIR, OUT_DIR)
+            execute_dsl_job(ticket, IN_DIR, OUT_DIR, render_chart=render_bar_chart)
         except DslLimitError as exc:
             print(f"DSL_ERROR:RESOURCE_LIMIT:{exc}", file=sys.stderr)
             raise SystemExit(3) from None

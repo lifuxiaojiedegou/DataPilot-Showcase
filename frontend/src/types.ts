@@ -60,6 +60,7 @@ export interface DatasetView {
   sheet: string | null;
   header_row?: number;
   text_columns?: string[];
+  published_at_column?: string | null;
   created_at_utc: string;
   cached_profile: ProfileOut | null;
 }
@@ -194,6 +195,7 @@ export interface PendingInterruptView {
   prompt_text: string;
   options: ClarificationOption[];
   question: string;
+  authorize_python_requested?: boolean;
 }
 
 export interface SessionSummary {

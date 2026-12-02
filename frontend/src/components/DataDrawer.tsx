@@ -216,6 +216,9 @@ export default function DataDrawer({
                                 {(ds.text_columns?.length ?? 0) > 0
                                   ? ` · ${ds.text_columns?.length} 列编号文本`
                                   : ''}
+                                {ds.published_at_column
+                                  ? ` · 披露日 ${ds.published_at_column}`
+                                  : ''}
                               </div>
                             </span>
                           </label>
@@ -240,7 +243,7 @@ export default function DataDrawer({
                               className="dp-ghost-link"
                               disabled={busy}
                               onClick={() => onOpenPreviewDataset(ds)}
-                              title="点选表头行、切换编码或指定编号列为文本"
+                              title="点选表头行、切换编码、锁定编号列或指定财报披露日期列"
                             >
                               <SlidersHorizontal size={13} />
                               <span>表头与编号</span>

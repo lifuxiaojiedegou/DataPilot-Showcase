@@ -4,7 +4,6 @@ import json
 import math
 import operator
 import re
-import warnings
 from bisect import bisect_right
 from collections import Counter
 from collections.abc import Callable
@@ -24,7 +23,16 @@ from .metrics import (
     calculate_series,
     metric_output_kind,
 )
-from .profile import _HEADER_CONTROLS, _INTEGER, _classify_cell
+from .profile import (
+    _HEADER_CONTROLS,
+    _INTEGER,
+    ProfileInputError,
+    _classify_cell,
+    canonical_disclosure_value,
+    is_period_end_label,
+    resolve_disclosure_column,
+    validate_published_at_column_override,
+)
 from .tabular import (
     MAX_CELLS,
     MAX_COLUMNS,
@@ -35,11 +43,13 @@ from .tabular import (
     TabularLimitError,
     format_timestamp,
     iter_tabular_rows,
+    source_column,
+    source_value,
 )
 
 
 MAX_OUTPUT_ROWS = 1_000
-CJK_FONT = "WenQuanYi Zen Hei"
+render_bar_chart: Callable[[dict, Path], None] | None = None
 _DATASET_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 _UNAVAILABLE_PRIOR_REASONS = {"unpublished_prior_period", "currency_mismatch"}
 _PERIOD_PATTERNS = {
@@ -95,6 +105,7 @@ class _Table:
     has_period_end: bool = False
     has_company_id: bool = False
     has_currency: bool = False
+    published_at_columns: frozenset[str] = frozenset()
 
 
 def _parse_cell(cell: str, kind: str, *, is_xlsx: bool = False, forced_text: bool = False) -> Cell:
@@ -139,9 +150,16 @@ def _load_dataset(
         raise DslExecutionError("Invalid frozen dataset identifier")
     kinds = {item["id"]: item["kind"] for item in profile["columns"]}
     text_columns = set(dataset.get("text_columns") or ())
-    label_columns = {item["label"].strip().lower(): item["id"] for item in profile["columns"]}
-    published_column = label_columns.get("published_at")
-    period_end_column = label_columns.get("period_end")
+    label_columns = {item["label"].strip().casefold(): item["id"] for item in profile["columns"]}
+    explicit_column = dataset.get("published_at_column")
+    if explicit_column is not None:
+        try:
+            validate_published_at_column_override(explicit_column, profile["columns"], tuple(text_columns))
+        except ProfileInputError as exc:
+            message = str(exc)
+            raise DslExecutionError(f"Frozen {message[0].lower()}{message[1:]}" if message else "Invalid frozen disclosure date column") from exc
+    published_column = resolve_disclosure_column(profile["columns"], explicit_column)
+    period_end_column = next((item["id"] for item in profile["columns"] if is_period_end_label(item["label"])), None)
     company_column = label_columns.get("company_id")
     currency_column = label_columns.get("currency")
     if list(kinds) != [f"c{index:02d}" for index in range(1, len(kinds) + 1)]:
@@ -196,6 +214,7 @@ def _load_dataset(
     return _Table(
         kinds, rows, has_published_at=published_column is not None, has_period_end=period_end_column is not None,
         has_company_id=company_column is not None, has_currency=currency_column is not None,
+        published_at_columns=frozenset({published_column}) if published_column is not None else frozenset(),
     ), cells_consumed
 
 
@@ -347,7 +366,10 @@ def _aggregate(table: _Table, options: dict, *, group_limit: int) -> _Table:
             column_kind = table.kinds[item["column"]] if item["column"] is not None else None
             cells[output], sizes[output] = _reduce(rows, item, predicates, column_kind=column_kind)
         result.append(_Row(cells, sizes, **_group_metadata(table, rows)))
-    return replace(table, kinds=kinds, rows=result, removed_rows=())
+    return replace(
+        table, kinds=kinds, rows=result, removed_rows=(),
+        published_at_columns=table.published_at_columns & frozenset(group_by),
+    )
 
 
 def timestamp_sort_key(value: datetime) -> datetime:
@@ -497,6 +519,8 @@ def _published_by(prior: date | datetime | None, current: date | datetime | None
 
 def _period_shift(table: _Table, options: dict) -> _Table:
     period_column, unit = options["period_column"], options["unit"]
+    if period_column in table.published_at_columns:
+        raise DslExecutionError("period_shift period_column cannot also be the disclosure date column")
     group_keys, offset = options["group_keys"], options["offset"]
     index, keys = {}, []
     for row in table.rows:
@@ -559,7 +583,10 @@ def _calendar_diff(table: _Table, options: dict, tables: dict[str, _Table]) -> _
                 if len(rows) >= row_limit:
                     raise DslLimitError("Calendar difference exceeds the execution row or cell limit")
                 rows.append(_Row({**group_cells, date_column: day}, **metadata))
-    return replace(table, kinds=kinds, rows=rows, removed_rows=())
+    return replace(
+        table, kinds=kinds, rows=rows, removed_rows=(),
+        published_at_columns=table.published_at_columns & frozenset(kinds),
+    )
 
 
 def _serialize_audit_value(value: Cell) -> int | str | bool | None:
@@ -722,6 +749,10 @@ def _align(left: _Table, right: _Table, columns: list[str], options: dict) -> tu
         has_period_end=left.has_period_end or right.has_period_end,
         has_company_id=left.has_company_id or right.has_company_id,
         has_currency=left.has_currency or right.has_currency,
+        published_at_columns=(
+            (left.published_at_columns & frozenset(kinds))
+            | frozenset(f"right__{col}" for col in right.published_at_columns if f"right__{col}" in kinds)
+        ),
     ), matched_rows
 
 
@@ -795,8 +826,11 @@ def _row_metrics(table, columns, calls, kinds, group_by, date_column, dates, pos
             _write_metric_cells(cells, sizes, reasons, call, result, samples)
         return replace(row, cells=cells, sample_sizes=sizes, reason_codes=reasons or None)
 
-    return replace(table, kinds=kinds, rows=[project(row) for row in table.rows],
-                   removed_rows=tuple(map(project, table.removed_rows)))
+    return replace(
+        table, kinds=kinds, rows=[project(row) for row in table.rows],
+        removed_rows=tuple(map(project, table.removed_rows)),
+        published_at_columns=table.published_at_columns & frozenset(columns),
+    )
 
 
 def _series_metrics(table, calls, kinds, group_by, date_column, dates, positions, group_limit) -> _Table:
@@ -838,7 +872,10 @@ def _series_metrics(table, calls, kinds, group_by, date_column, dates, positions
                 )
             _write_metric_cells(cells, sizes, reasons, call, result, result.samples)
         output.append(_Row(cells, sizes, reason_codes=reasons or None, **_group_metadata(table, rows)))
-    return replace(table, kinds=kinds, rows=output, removed_rows=())
+    return replace(
+        table, kinds=kinds, rows=output, removed_rows=(),
+        published_at_columns=table.published_at_columns & frozenset(group_by),
+    )
 
 
 def _metrics(table: _Table, columns: list[str], options: dict, tables: dict[str, _Table], *, group_limit: int) -> _Table:
@@ -885,6 +922,7 @@ def _run_step(
         return replace(
             table, kinds=kinds, rows=[project(row) for row in table.rows],
             removed_rows=tuple(map(project, table.removed_rows)),
+            published_at_columns=table.published_at_columns & frozenset(columns),
         )
     if op == "sort":
         return replace(
@@ -990,32 +1028,6 @@ def _metric(row: _Row, field: dict, source: str, *, default_reason: str = "no_va
     }
 
 
-def render_bar_chart(plot_data: dict, path: Path) -> None:
-    with warnings.catch_warnings(record=True) as plot_warnings:
-        warnings.simplefilter("always")
-        import matplotlib
-        from matplotlib.backends.backend_agg import FigureCanvasAgg
-        from matplotlib.figure import Figure
-        from matplotlib.font_manager import findfont
-
-        findfont(CJK_FONT, fallback_to_default=False)
-        x, y = plot_data["x"], plot_data["y"]
-        points = plot_data["points"]
-        positions = range(len(points))
-        stride = max(1, math.ceil(len(points) / 25))
-        ticks = positions[::stride]
-        with matplotlib.rc_context({"font.family": CJK_FONT, "text.usetex": False, "text.parse_math": False}):
-            figure = Figure(figsize=(8, 4.5), dpi=120, layout="constrained")
-            canvas = FigureCanvasAgg(figure)
-            axes = figure.subplots()
-            axes.bar(positions, [float(point[y]) for point in points])
-            axes.set_xticks(ticks, [str(points[index][x]) for index in ticks], rotation=30 if len(ticks) > 8 else 0)
-            axes.set(xlabel=x, ylabel=y)
-            canvas.print_png(path)
-    if plot_warnings:
-        raise DslExecutionError("Bar chart renderer emitted warnings")
-
-
 def _write_outputs(
     ticket: dict,
     result: dict,
@@ -1024,6 +1036,7 @@ def _write_outputs(
     step_audit: list[dict],
     *,
     boundary_outcome: dict | None = None,
+    render_chart: Callable[[dict, Path], None] | None = None,
 ) -> None:
     source, kind, fields = result["source"], result["kind"], result["fields"]
     if boundary_outcome is None and kind == "decision":
@@ -1114,7 +1127,10 @@ def _write_outputs(
             raise DslExecutionError("Bar chart requires non-null coordinates")
         plot_data = {"type": "bar", "x": x, "y": y, "series_column": None, "unit": y_field["unit"], "points": points}
         plot_path, image_path = out_dir / "plot-data.json", out_dir / "chart.png"
-        render_bar_chart(plot_data, image_path)
+        renderer = render_chart if render_chart is not None else render_bar_chart
+        if renderer is None:
+            raise DslExecutionError("Bar charts require a renderer")
+        renderer(plot_data, image_path)
         _write_json(plot_path, plot_data)
         output.update(type="bar", x=x, y=y, point_count=total)
         tables.append(_artifact(plot_path, "plot_data", source))
@@ -1171,9 +1187,52 @@ def _published_source(plan: dict) -> str | None:
     return source
 
 
-def execute_dsl_job(ticket: dict, in_dir: Path, out_dir: Path) -> None:
+def _write_xlsx_disclosure_audit(ticket: dict, in_dir: Path, out_dir: Path) -> None:
+    dataset, = ticket["datasets"]
+    audit = ticket["xlsx_disclosure_audit"]
+    fields = audit["fields"]
+    date_fields = {"period_end", "published_at"}
+    pending = {}
+    for index, entry in enumerate(audit["pending"]):
+        values = tuple(canonical_disclosure_value(entry[name]) if name in date_fields else entry[name] for name in fields)
+        if None not in values:
+            pending.setdefault(entry["source_row_index"], []).append((index, values))
+    matched = []
+    try:
+        with closing(iter_tabular_rows(
+            in_dir / "dataset.xlsx", parser_profile_id=dataset["parser_profile_id"],
+            sheet=dataset.get("sheet"), header_row=dataset.get("header_row", 1),
+        )) as rows:
+            header = next(rows)
+            indices = [
+                source_column(header, dataset["published_at_column"] if name == "published_at" else name)
+                for name in fields
+            ]
+            header_matched = None not in indices
+            for row_index, cells in enumerate(rows, 1):
+                if row_index > MAX_ROWS:
+                    raise DslLimitError("Source audit row limit exceeded")
+                if header_matched and row_index in pending:
+                    observed = tuple(
+                        canonical_disclosure_value(value) if name in date_fields else value
+                        for name, value in zip(fields, (source_value(cells, column) for column in indices))
+                    )
+                    matched.extend(index for index, values in pending[row_index] if values == observed)
+    except TabularInputError as exc:
+        raise DslInputError("Could not parse the frozen audit dataset") from exc
+    except TabularLimitError as exc:
+        raise DslLimitError("The audit dataset exceeds parser limits") from exc
+    _write_json(out_dir / "result.json", {"header_matched": header_matched, "matched_indices": sorted(matched)})
+
+
+def execute_dsl_job(
+    ticket: dict, in_dir: Path, out_dir: Path, *, render_chart: Callable[[dict, Path], None] | None = None,
+) -> None:
     """Execute the frozen ticket. The host independently audits all output artifacts."""
     try:
+        if "xlsx_disclosure_audit" in ticket:
+            _write_xlsx_disclosure_audit(ticket, in_dir, out_dir)
+            return
         plan = ticket["plan"]
         sources_by_step = {step["id"]: _step_sources(step) for step in plan["steps"]}
         remaining = Counter(source for sources in sources_by_step.values() for source in sources)
@@ -1227,7 +1286,7 @@ def execute_dsl_job(ticket: dict, in_dir: Path, out_dir: Path) -> None:
                     del tables[source]
         _write_outputs(
             ticket, plan["result"], tables.pop(plan["result"]["source"]), out_dir, step_audit,
-            boundary_outcome=boundary_outcome,
+            boundary_outcome=boundary_outcome, render_chart=render_chart,
         )
     except DslExecutionError:
         raise

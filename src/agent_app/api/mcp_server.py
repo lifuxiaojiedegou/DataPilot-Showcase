@@ -488,6 +488,7 @@ def build_mcp_server(
                     parser_profile_id=row["parser_profile_id"],
                     header_row=row["header_row"],
                     text_columns=json.loads(row["text_columns_json"]),
+                    published_at_column=row["published_at_column"],
                 ),
                 version=row["version"],
                 stored_path=Path(row["stored_path"]),

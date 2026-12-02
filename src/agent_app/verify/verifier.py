@@ -28,7 +28,15 @@ from agent_app.runtime_core.dsl_engine import (
     reachable_source_ids, timestamp_sort_key,
 )
 from agent_app.runtime_core.metrics import METRIC_REGISTRY
-from agent_app.runtime_core.profile import profile_cache_version
+from agent_app.runtime_core.profile import (
+    ProfileInputError,
+    canonical_disclosure_value,
+    is_period_end_label,
+    parse_disclosure_instant,
+    profile_cache_version,
+    resolve_disclosure_column,
+    validate_published_at_column_override,
+)
 from agent_app.runtime_core.tabular import (
     MAX_ROWS, NUMERIC_KEY_TYPES, SUPPORTED_PARSER_PROFILES, XLSX_PARSER_PROFILES, TabularInputError,
     TabularLimitError, iter_tabular_rows, result_key, source_column, source_key, source_value,
@@ -1198,9 +1206,19 @@ def _run_xlsx_audit(
             raise VerificationError("BUDGET_EXHAUSTED", "Run budget exhausted during Excel source auditing")
         timeout = min(timeout, remaining)
     try:
+        ticket = {
+            "mode": "audit_source", "parser_profile_id": record.parser_profile_id,
+            "sheet": record.sheet, "header_row": record.header_row, **request,
+        }
+        if request["action"] == "disclosures" and record.published_at_column is not None:
+            # The legacy source audit resolves the canonical field name against the raw header.
+            ticket = {
+                "mode": "dsl_run", "plan": {"result": {"kind": "scalar"}},
+                "datasets": [record.dataset.model_dump(mode="json")],
+                "xlsx_disclosure_audit": request,
+            }
         result = executor.run_container(
-            {"mode": "audit_source", "parser_profile_id": record.parser_profile_id,
-             "sheet": record.sheet, "header_row": record.header_row, **request},
+            ticket,
             image_id=image_id, inputs={"dataset.xlsx": raw}, session_id=session_id,
             dataset_id=record.dataset_id, dataset_version=record.version,
             timeout=timeout, deadline_monotonic=deadline_monotonic, finalize_on_success=True,
@@ -1301,27 +1319,35 @@ _DISCLOSURE_COLUMNS = ("company_id", "period_end", "published_at")
 _DISCLOSURE_DATES = ("period_end", "published_at", "as_of_date")
 
 
+def _disclosure_instant(value: object) -> datetime:
+    return parse_disclosure_instant(value)
+
+
+def _disclosure_key(reference: str, value: str) -> str | None:
+    return canonical_disclosure_value(value) if reference in _DISCLOSURE_DATES else value
+
+
 def _audit_observation_dates(
     entries: list[dict], key_values: Sequence[tuple[str, ...]], validated: ValidatedPythonIntent,
-    record: DatasetRecord | None, fields: Sequence[str], single_source_columns: Mapping[str, str] | None,
+    record: DatasetRecord | None, fields: Sequence[str], single_source_disclosure_refs: frozenset[str],
     open_source: Callable, audit_xlsx_source: Callable, check_budget: Callable[[], None] | None,
 ) -> None:
-    if single_source_columns is not None:
+    if single_source_disclosure_refs:
         for rule in validated.basis_card.filters:
             if (
-                single_source_columns.get(rule.column_id) != "published_at"
+                rule.column_id not in single_source_disclosure_refs
                 or rule.operator not in {"lt", "lte", "eq", "in"}
             ):
                 continue
             try:
                 values = rule.value if isinstance(rule.value, list) else [rule.value]
-                allowed = {date.fromisoformat(str(value)) for value in values}
+                allowed = {_disclosure_instant(value) for value in values}
                 upper = max(allowed)
-            except ValueError as exc:
+            except (OverflowError, ValueError) as exc:
                 raise VerificationError("INVARIANT_VIOLATION", "The approved disclosure cutoff is invalid") from exc
             for entry in entries:
-                observed = date.fromisoformat(entry["as_of_date"])
-                published = date.fromisoformat(entry["published_at"])
+                observed = _disclosure_instant(entry["as_of_date"])
+                published = _disclosure_instant(entry["published_at"])
                 latest = max(observed, published)
                 if latest > upper or (rule.operator == "lt" and latest == upper) or (
                     rule.operator in {"eq", "in"} and published not in allowed
@@ -1331,13 +1357,16 @@ def _audit_observation_dates(
                     )
     if record is None:
         return
-    remaining = {(*keys, entry["as_of_date"]) for keys, entry in zip(key_values, entries)}
+    remaining = {(*keys, canonical_disclosure_value(entry["as_of_date"])) for keys, entry in zip(key_values, entries)}
 
     if record.parser_profile_id in XLSX_PARSER_PROFILES:
         targets = sorted(remaining)
         matches = audit_xlsx_source(record, {
             "action": "row_keys",
-            "key_specs": [{"source_field": field, "type": "string"} for field in fields],
+            "key_specs": [
+                *({"source_field": field, "type": "string"} for field in fields[:-1]),
+                {"source_field": fields[-1], "type": "disclosure_instant"},
+            ],
             "targets": [_canonical_json(target).decode("utf-8") for target in targets],
         }, len(targets))
         remaining.difference_update(targets[index] for index in matches)
@@ -1349,7 +1378,10 @@ def _audit_observation_dates(
                 for index, cells in enumerate(source):
                     if check_budget is not None and index % 1024 == 0:
                         check_budget()
-                    remaining.discard(tuple(source_value(cells, column) for column in indices))
+                    observed_time = canonical_disclosure_value(source_value(cells, indices[-1]))
+                    if observed_time is not None:
+                        observed_keys = tuple(source_value(cells, column) for column in indices[:-1])
+                        remaining.discard((*observed_keys, observed_time))
                     if not remaining:
                         break
     if remaining:
@@ -1365,9 +1397,12 @@ def _match_financial_disclosures(
     pending: dict[int, dict[tuple[str, ...], list[int]]] = {}
     for index in sorted(remaining):
         entry = entries[index]
-        expected = {name: entry[name] for name in _DISCLOSURE_COLUMNS}
+        expected = {name: _disclosure_key(name, entry[name]) for name in _DISCLOSURE_COLUMNS}
+        if None in expected.values():
+            continue
         for name, key in zip(right_fields, key_values[index]):
-            if expected.setdefault(name, key) != key:
+            match_key = _disclosure_key(name, key) if name in _DISCLOSURE_COLUMNS else key
+            if expected.setdefault(name, match_key) != match_key:
                 break
         else:
             values = tuple(expected[name] for name in fields)
@@ -1389,7 +1424,8 @@ def _match_financial_disclosures(
     matched = set()
     with open_source(record) as source:
         header = next(source)
-        columns = [source_column(header, name) for name in fields]
+        disclosure_source = record.published_at_column or "published_at"
+        columns = [source_column(header, disclosure_source if name == "published_at" else name) for name in fields]
         if None in columns:
             return matched
         last = max(pending)
@@ -1398,7 +1434,10 @@ def _match_financial_disclosures(
                 check_budget()
             expected = pending.get(index)
             if expected:
-                observed = tuple(source_value(cells, column) for column in columns)
+                observed = tuple(
+                    canonical_disclosure_value(value) if name in {"period_end", "published_at"} else value
+                    for name, value in zip(fields, (source_value(cells, column) for column in columns))
+                )
                 matched.update(expected.get(observed, ()))
             if index >= last:
                 break
@@ -1406,14 +1445,18 @@ def _match_financial_disclosures(
 
 
 def _financial_key_fields(
-    keys: Sequence[str], labels: Sequence[str], columns: Mapping[str, str],
+    keys: Sequence[str], labels: Sequence[str], columns: Mapping[str, str], disclosure_refs: frozenset[str],
 ) -> tuple[str, ...] | None:
     fields = []
     for key, label in zip(keys, labels):
+        if key in disclosure_refs:
+            fields.append("published_at")
+            continue
         column_ids = [column_id for column_id, name in columns.items() if name == label]
-        if key in columns and (len(column_ids) != 1 or label in columns or label == "source_row_index"):
+        reserved = label in {"published_at", "source_row_index"}
+        if key in columns and (len(column_ids) != 1 or label in columns or reserved):
             fields.append(key)
-        elif label == "source_row_index":
+        elif reserved:
             if len(column_ids) != 1:
                 return None
             fields.append(column_ids[0])
@@ -1424,7 +1467,8 @@ def _financial_key_fields(
 
 def _audit_published_disclosures(
     rows: Sequence[dict], fields: Sequence[ResultField], entries: list[dict], key_values: Sequence[tuple[str, ...]],
-    alignment: Alignment | None, left_labels: Mapping[str, str], right_profiles: Sequence[Mapping[str, str]],
+    alignment: Alignment | None, left_labels: Mapping[str, str],
+    right_profiles: Sequence[tuple[Mapping[str, str], frozenset[str]]],
 ) -> None:
     aliases: dict[str, set[str | int]] = {}
     base_ids: dict[str, set[str]] = {}
@@ -1436,15 +1480,21 @@ def _audit_published_disclosures(
 
     for name in (*_DISCLOSURE_COLUMNS, "as_of_date"):
         add_aliases(name, name, {})
-    for columns in right_profiles:
+    for columns, disclosure_refs in right_profiles:
         for column, label in columns.items():
-            if _COLUMN_ID.fullmatch(column) and label in _DISCLOSURE_COLUMNS:
-                base_ids.setdefault(column, set()).add(label)
+            if _COLUMN_ID.fullmatch(column):
+                if column in disclosure_refs:
+                    base_ids.setdefault(column, set()).add("published_at")
+                elif label in {"company_id", "period_end"}:
+                    base_ids.setdefault(column, set()).add(label)
+        for name in disclosure_refs:
+            if not _COLUMN_ID.fullmatch(name):
+                add_aliases(name, "published_at", {})
     if alignment is not None:
         add_aliases(alignment.left_time, "as_of_date", left_labels)
         for index, (left_key, right_key) in enumerate(zip(alignment.left_keys, alignment.right_keys)):
             add_aliases(left_key, index, left_labels)
-            for columns in right_profiles:
+            for columns, _ in right_profiles:
                 add_aliases(right_key, index, columns)
 
     visible = []
@@ -1460,11 +1510,16 @@ def _audit_published_disclosures(
     if not visible:
         return
     matched = {
-        tuple(keys[reference] if isinstance(reference, int) else entry[reference] for _, reference in visible)
+        tuple(keys[reference] if isinstance(reference, int) else _disclosure_key(reference, entry[reference])
+              for _, reference in visible)
         for entry, keys in zip(entries, key_values)
     }
     for row in rows:
-        if tuple(str(row[column]) for column, _ in visible) not in matched:
+        observed = tuple(
+            str(row[column]) if isinstance(reference, int) else _disclosure_key(reference, str(row[column]))
+            for column, reference in visible
+        )
+        if None in observed or observed not in matched:
             raise VerificationError("INVARIANT_VIOLATION", "A published company row lacks verified disclosure evidence")
 
 
@@ -1492,22 +1547,18 @@ def _audit_disclosures(
         ):
             raise VerificationError("INVARIANT_VIOLATION", "A disclosure audit entry has invalid fields")
         try:
-            dates = [entry[key] for key in _DISCLOSURE_DATES]
-            if any(not isinstance(value, str) or _DATE.fullmatch(value) is None for value in dates):
-                raise ValueError
-            period_end, published_at, cutoff = map(date.fromisoformat, dates)
-        except ValueError as exc:
+            period_end, published_at, cutoff = (_disclosure_instant(entry[key]) for key in _DISCLOSURE_DATES)
+        except (OverflowError, ValueError) as exc:
             raise VerificationError("INVARIANT_VIOLATION", "A disclosure audit date is invalid") from exc
-        days = (cutoff - published_at).days
         if alignment is not None and alignment.mode == "exact":
-            if days != 0:
+            if cutoff != published_at:
                 raise VerificationError(
                     "INVARIANT_VIOLATION", "Exact alignment requires published_at to equal as_of_date",
                 )
         else:
-            if overridden:
-                days = (cutoff - period_end).days
-            if days < 0 or (tolerance is not None and days > tolerance):
+            matched_at = period_end if overridden else published_at
+            days = (cutoff.date() - matched_at.date()).days
+            if cutoff < matched_at or (tolerance is not None and days > tolerance):
                 raise VerificationError("INVARIANT_VIOLATION", "A disclosure falls outside the approved time window")
     if any(record.dataset_id not in profiles for record in records):
         raise VerificationError("INFRA_ERROR", "Disclosure auditing requires frozen dataset profiles")
@@ -1521,8 +1572,24 @@ def _audit_disclosures(
         dataset_id: {**{label: label for label in columns.values()}, **columns}
         for dataset_id, columns in profile_columns.items()
     }
+    disclosure_refs = {}
+    for record in records:
+        dataset_id = record.dataset_id
+        columns = profile_columns[dataset_id]
+        if record.published_at_column is not None and is_period_end_label(columns.get(record.published_at_column)):
+            raise VerificationError("INVARIANT_VIOLATION", "Disclosure date column cannot be period_end")
+        disclosure_id = resolve_disclosure_column(profiles[dataset_id].columns, record.published_at_column)
+        if disclosure_id is None or disclosure_id not in columns:
+            continue
+        label = columns[disclosure_id]
+        if is_period_end_label(label):
+            continue
+        references = {disclosure_id}
+        if label not in columns and list(columns.values()).count(label) == 1:
+            references.add(label)
+        disclosure_refs[dataset_id] = frozenset(references)
     financial_ids = {
-        dataset_id for dataset_id, names in labels.items() if {"period_end", "published_at"} <= names.keys()
+        dataset_id for dataset_id in disclosure_refs if "period_end" in labels[dataset_id]
     }
     if len(records) == 1 and not financial_ids:
         raise VerificationError("INVARIANT_VIOLATION", "Disclosure auditing requires a frozen financial dataset")
@@ -1547,6 +1614,14 @@ def _audit_disclosures(
             "INVARIANT_VIOLATION",
             "Disclosure auditing requires a frozen right financial dataset distinct from the left observation dataset",
         )
+    if alignment is not None and not overridden:
+        right_records = [
+            record for record in right_records if alignment.right_time in disclosure_refs[record.dataset_id]
+        ]
+        if not right_records:
+            raise VerificationError(
+                "INVARIANT_VIOLATION", "Financial alignment must use the frozen disclosure date column",
+            )
     right_keys = alignment.right_keys if alignment is not None else ["company_id"]
     right_labels = {
         record.dataset_id: tuple(labels[record.dataset_id][key] for key in right_keys)
@@ -1555,9 +1630,16 @@ def _audit_disclosures(
     }
     if not right_labels:
         raise VerificationError("INVARIANT_VIOLATION", "The frozen right alignment keys could not be identified")
+    semantic_right_keys = [
+        tuple(
+            "published_at" if key in disclosure_refs[dataset_id] else label if label != "published_at" else None
+            for key, label in zip(right_keys, names)
+        )
+        for dataset_id, names in right_labels.items()
+    ]
     known_keys = [
         next(iter(names)) if len(names) == 1 and names.issubset(_DISCLOSURE_COLUMNS) else None
-        for names in map(set, zip(*right_labels.values()))
+        for names in map(set, zip(*semantic_right_keys))
     ]
     key_values = []
     for entry in entries:
@@ -1567,14 +1649,18 @@ def _audit_disclosures(
         if (
             not isinstance(keys, list) or len(keys) != len(right_keys)
             or any(not isinstance(key, str) or not key for key in keys)
-            or any(name is not None and key != entry[name] for name, key in zip(known_keys, keys))
+            or any(
+                name is not None and _disclosure_key(name, key) != _disclosure_key(name, entry[name])
+                for name, key in zip(known_keys, keys)
+            )
         ):
             raise VerificationError("INVARIANT_VIOLATION", "A disclosure audit entry has invalid left keys")
         key_values.append(tuple(keys))
 
     _audit_observation_dates(
         entries, key_values, validated, left_record, left_fields,
-        labels[records[0].dataset_id] if len(records) == 1 else None, open_source, audit_xlsx_source, check_budget,
+        disclosure_refs[records[0].dataset_id] if len(records) == 1 else frozenset(),
+        open_source, audit_xlsx_source, check_budget,
     )
     remaining = set(range(len(entries)))
     for record in right_records:
@@ -1583,7 +1669,9 @@ def _audit_disclosures(
         resolved = right_labels.get(record.dataset_id)
         if resolved is None:
             continue
-        fields = _financial_key_fields(right_keys, resolved, profile_columns[record.dataset_id])
+        fields = _financial_key_fields(
+            right_keys, resolved, profile_columns[record.dataset_id], disclosure_refs[record.dataset_id],
+        )
         if fields is None:
             continue
         remaining.difference_update(_match_financial_disclosures(
@@ -1599,7 +1687,7 @@ def _audit_disclosures(
         _audit_published_disclosures(
             table["rows"] if table is not None else chart["points"], fields, entries, key_values,
             alignment, labels[left_id] if left_id is not None else {},
-            [labels[dataset_id] for dataset_id in right_labels],
+            [(labels[dataset_id], disclosure_refs[dataset_id]) for dataset_id in right_labels],
         )
 
 
@@ -1714,6 +1802,24 @@ def _render_verified_chart(
     return CollectedOutput(png, _sha256(png))
 
 
+def _audit_frozen_disclosure_bindings(
+    frozen: Sequence[tuple[Dataset, int]], profiles: Mapping[str, ProfileOut] | None,
+) -> None:
+    for dataset, _ in frozen:
+        if dataset.published_at_column is None:
+            continue
+        if profiles is None or dataset.id not in profiles:
+            raise VerificationError("INVARIANT_VIOLATION", "Frozen disclosure date binding requires dataset profile")
+        try:
+            validate_published_at_column_override(
+                dataset.published_at_column,
+                [column.model_dump() for column in profiles[dataset.id].columns],
+                dataset.text_columns,
+            )
+        except ProfileInputError as exc:
+            raise VerificationError("INVARIANT_VIOLATION", str(exc)) from exc
+
+
 def verify_and_publish_python(
     run_outcome: PythonRunOutcome,
     *,
@@ -1753,6 +1859,7 @@ def verify_and_publish_python(
         ):
             raise VerificationError("INVARIANT_VIOLATION", "The executed Python intent changed before verification")
         frozen = _frozen_datasets(run_outcome, validated, dataset_records)
+        _audit_frozen_disclosure_bindings(frozen, profiles)
         engine_digest = run_outcome.image_digest.removeprefix("sha256:")
         if (
             re.fullmatch(r"[0-9a-f]{64}", engine_digest) is None

@@ -1,10 +1,10 @@
 """Bounded tabular profiling shared by the sandbox image and host tests."""
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -53,6 +53,81 @@ def normalize_text_columns(text_columns: Sequence[str] | None) -> tuple[str, ...
         return len(digits), digits, value
 
     return tuple(sorted(set(text_columns), key=index_key))
+
+
+def normalize_published_at_column(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) != 3 or not _COLUMN_ID.fullmatch(value):
+        raise ProfileInputError("Invalid disclosure date column ID")
+    return value
+
+
+_PERIOD_END_SEP = re.compile(r"[\s_-]+")
+
+
+def is_period_end_label(label: object) -> bool:
+    return isinstance(label, str) and _PERIOD_END_SEP.sub("_", label.strip().casefold()) == "period_end"
+
+
+def validate_published_at_column_override(
+    published_at_column: str | None,
+    columns: Sequence[Mapping[str, object]],
+    text_columns: Sequence[str] = (),
+) -> None:
+    if published_at_column is None:
+        return
+    column_id = normalize_published_at_column(published_at_column)
+    normalized_text_columns = normalize_text_columns(text_columns)
+    column = next((column for column in columns if column.get("id") == column_id), None)
+    if column is None:
+        raise ProfileInputError(f"Unknown disclosure date column: {column_id}")
+    if is_period_end_label(column.get("label")):
+        raise ProfileInputError("Disclosure date column cannot be period_end")
+    if column_id in normalized_text_columns:
+        raise ProfileInputError("Disclosure date column cannot also be locked as text")
+    if column.get("kind") not in ("date", "timestamp"):
+        raise ProfileInputError("Disclosure date column must have date or timestamp kind")
+
+
+def resolve_disclosure_column(
+    columns: Sequence[Mapping[str, object]] | Sequence[object],
+    explicit_column: str | None = None,
+) -> str | None:
+    for column in columns:
+        if isinstance(column, Mapping):
+            label, column_id = column.get("label"), column.get("id")
+        else:
+            label, column_id = getattr(column, "label", None), getattr(column, "id", None)
+        if explicit_column is not None:
+            if column_id == explicit_column:
+                return None if is_period_end_label(label) else explicit_column
+        elif isinstance(label, str) and label.strip().casefold() == "published_at" and isinstance(column_id, str):
+            return column_id
+    return explicit_column
+
+
+def parse_disclosure_instant(value: object) -> datetime:
+    """Parse a profiled date or timestamp into a UTC-normalized datetime."""
+    if not isinstance(value, str):
+        raise ValueError("Invalid disclosure date")
+    stripped = value.strip()
+    if _DATE.fullmatch(stripped):
+        parsed_date = date.fromisoformat(stripped)
+        return datetime(parsed_date.year, parsed_date.month, parsed_date.day, tzinfo=timezone.utc)
+    if _TIMESTAMP.match(stripped):
+        parsed_dt = datetime.fromisoformat(stripped)
+        return parsed_dt.replace(tzinfo=timezone.utc) if parsed_dt.tzinfo is None else parsed_dt.astimezone(timezone.utc)
+    raise ValueError("Invalid disclosure date")
+
+
+def canonical_disclosure_value(value: object) -> str | None:
+    if value is None:
+        return None
+    try:
+        return parse_disclosure_instant(value).isoformat()
+    except (OverflowError, ValueError):
+        return None
 
 
 def profile_cache_version(
@@ -137,6 +212,7 @@ def profile_dataset_path(
     sheet: str | None = None,
     header_row: int = 1,
     text_columns: Sequence[str] = (),
+    published_at_column: str | None = None,
 ) -> dict:
     normalized_text_columns = normalize_text_columns(text_columns)
     issues: set[str] = set()
@@ -198,22 +274,24 @@ def profile_dataset_path(
 
     if row_count == 0:
         issues.add("empty_dataset")
+    profiled_columns = [
+        {
+            "id": f"c{index:02d}",
+            "label": column.label,
+            "kind": column.kind,
+            "nullable": column.null_count > 0,
+            "null_count": column.null_count,
+            "parse_errors": column.parse_errors,
+            "dataset_id": dataset_id,
+        }
+        for index, column in enumerate(columns, 1)
+    ]
+    validate_published_at_column_override(published_at_column, profiled_columns, normalized_text_columns)
     return {
         "profile_id": profile_id,
         "dataset_id": dataset_id,
         "row_count": row_count,
-        "columns": [
-            {
-                "id": f"c{index:02d}",
-                "label": column.label,
-                "kind": column.kind,
-                "nullable": column.null_count > 0,
-                "null_count": column.null_count,
-                "parse_errors": column.parse_errors,
-                "dataset_id": dataset_id,
-            }
-            for index, column in enumerate(columns, 1)
-        ],
+        "columns": profiled_columns,
         "issue_codes": sorted(issues)[:32],
     }
 

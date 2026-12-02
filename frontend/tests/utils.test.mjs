@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   formatWanNumber,
   isMonetaryColumn,
+  resolveImportOptionsSubmission,
   resolveTableColumnScaling,
 } from '../src/utils.ts';
 
@@ -45,4 +46,54 @@ test('resolveTableColumnScaling keeps header unit aligned with Wan cells when fi
   assert.equal(allNullMeta.amount.hasNumeric, false);
   assert.equal(allNullMeta.amount.useWan, false);
   assert.equal(allNullMeta.amount.headerUnit, 'CNY');
+});
+
+test('resolveImportOptionsSubmission preserves out-of-window bindings when preview columns are truncated', () => {
+  const truncated = resolveImportOptionsSubmission({
+    activeHeaderCount: 30,
+    isHeaderInPreview: true,
+    truncatedCols: true,
+    textColumns: ['c01', 'c31'],
+    publishedAtColumn: 'c32',
+  });
+  assert.deepEqual(truncated, {
+    text_columns: ['c01', 'c31'],
+    published_at_column: 'c32',
+  });
+
+  const nonTruncated = resolveImportOptionsSubmission({
+    activeHeaderCount: 4,
+    isHeaderInPreview: true,
+    truncatedCols: false,
+    textColumns: ['c01', 'c31'],
+    publishedAtColumn: 'c31',
+  });
+  assert.deepEqual(nonTruncated, {
+    text_columns: ['c01'],
+    published_at_column: null,
+  });
+
+  const cleared = resolveImportOptionsSubmission({
+    activeHeaderCount: 30,
+    isHeaderInPreview: true,
+    truncatedCols: true,
+    textColumns: [],
+    publishedAtColumn: null,
+  });
+  assert.deepEqual(cleared, {
+    text_columns: [],
+    published_at_column: null,
+  });
+
+  const mutuallyExclusive = resolveImportOptionsSubmission({
+    activeHeaderCount: 30,
+    isHeaderInPreview: true,
+    truncatedCols: true,
+    textColumns: ['c31'],
+    publishedAtColumn: 'c31',
+  });
+  assert.deepEqual(mutuallyExclusive, {
+    text_columns: ['c31'],
+    published_at_column: null,
+  });
 });

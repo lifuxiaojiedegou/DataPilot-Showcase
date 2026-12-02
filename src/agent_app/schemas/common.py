@@ -4,7 +4,7 @@ from pydantic import (
     AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_serializer,
 )
 
-from agent_app.runtime_core.profile import normalize_text_columns
+from agent_app.runtime_core.profile import normalize_published_at_column, normalize_text_columns
 
 
 IdStr = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,63}$")]
@@ -47,6 +47,15 @@ def _text_column_ids(ids: list[str]) -> list[str]:
 TextColumnIds = Annotated[list[IdStr], Field(max_length=64), AfterValidator(_text_column_ids)]
 
 
+def _published_at_column_id(value: str) -> str:
+    normalized = normalize_published_at_column(value)
+    assert normalized is not None
+    return normalized
+
+
+PublishedAtColumnId = Annotated[IdStr, AfterValidator(_published_at_column_id)]
+
+
 class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -72,6 +81,7 @@ class Dataset(Contract):
     parser_profile_id: IdStr
     header_row: Annotated[int, Field(ge=1, le=100)] = 1
     text_columns: TextColumnIds = Field(default_factory=list)
+    published_at_column: PublishedAtColumnId | None = None
 
     @model_serializer(mode="wrap")
     def _omit_default_import_options(self, serialize):
@@ -80,6 +90,8 @@ class Dataset(Contract):
             data.pop("header_row", None)
         if not self.text_columns:
             data.pop("text_columns", None)
+        if self.published_at_column is None:
+            data.pop("published_at_column", None)
         return data
 
 

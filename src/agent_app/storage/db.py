@@ -11,7 +11,9 @@ import sqlite3
 from typing import TypedDict, Unpack
 from uuid import uuid4
 
-from agent_app.runtime_core.profile import PROFILE_VERSION, normalize_text_columns, profile_cache_version
+from agent_app.runtime_core.profile import (
+    PROFILE_VERSION, normalize_published_at_column, normalize_text_columns, profile_cache_version,
+)
 from agent_app.runtime_core.tabular import validate_header_row
 from agent_app.schemas import Dataset
 
@@ -149,6 +151,7 @@ _DATASET_METADATA = {
     "parser_profile_id": "TEXT NOT NULL DEFAULT 'csv_utf8_v1'",
     "header_row": "INTEGER NOT NULL DEFAULT 1 CHECK (header_row >= 1 AND header_row <= 100)",
     "text_columns_json": "TEXT NOT NULL DEFAULT '[]'",
+    "published_at_column": "TEXT",
 }
 
 _RUN_METADATA_COLUMNS = (
@@ -632,12 +635,14 @@ class RunStore:
         media_type: str = "text/csv",
         header_row: int = 1,
         text_columns: Sequence[str] = (),
+        published_at_column: str | None = None,
         prepare_snapshot: Callable[[], None] | None = None,
         require_session: bool = False,
         expected_version: int | None = None,
         profile_json: str | None = None,
     ) -> int:
         validate_header_row(header_row)
+        published_at_column = normalize_published_at_column(published_at_column)
         text_columns_json = json.dumps(list(normalize_text_columns(text_columns)), separators=(",", ":"))
         with self._connect() as connection:
             if require_session or prepare_snapshot is not None:
@@ -653,9 +658,9 @@ class RunStore:
                 INSERT INTO datasets (
                     session_id, dataset_id, version, sha256, sheet, created_at_utc,
                     stored_path, byte_size, original_name, parser_profile_id, media_type,
-                    header_row, text_columns_json
+                    header_row, text_columns_json, published_at_column
                 )
-                SELECT ?, ?, COALESCE(MAX(version), 0) + 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                SELECT ?, ?, COALESCE(MAX(version), 0) + 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 FROM datasets WHERE session_id = ? AND dataset_id = ?
                 HAVING ? IS NULL OR MAX(version) = ?
                 RETURNING version
@@ -663,7 +668,8 @@ class RunStore:
                 (
                     session_id, dataset_id, sha256, sheet, _utc_now(), str(stored_path),
                     byte_size, original_name, parser_profile_id, media_type,
-                    header_row, text_columns_json, session_id, dataset_id, expected_version, expected_version,
+                    header_row, text_columns_json, published_at_column,
+                    session_id, dataset_id, expected_version, expected_version,
                 ),
             ).fetchone()
             if row is None:
@@ -810,11 +816,12 @@ class RunStore:
                 SELECT version FROM datasets
                 WHERE session_id = ? AND dataset_id = ? AND sha256 = ?
                     AND sheet IS ? AND parser_profile_id = ? AND header_row = ? AND text_columns_json = ?
+                    AND published_at_column IS ?
                 ORDER BY version DESC LIMIT 1
                 """,
                 (
                     session_id, dataset.id, dataset.sha256, dataset.sheet, dataset.parser_profile_id,
-                    dataset.header_row, text_columns_json,
+                    dataset.header_row, text_columns_json, dataset.published_at_column,
                 ),
             ).fetchone()
         return row["version"] if row is not None else None

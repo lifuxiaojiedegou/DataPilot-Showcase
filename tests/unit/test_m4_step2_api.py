@@ -268,7 +268,7 @@ def test_dataset_upload_profile_cache_and_shared_snapshot_cleanup(api):
         "dataset_id": "retail_orders", "version": 1, "sha256": sha256(RETAIL).hexdigest(),
         "original_name": "retail_orders.csv", "byte_size": len(RETAIL), "media_type": "text/csv",
         "parser_profile_id": "csv_utf8_v1", "sheet": None, "created_at_utc": view["created_at_utc"],
-        "header_row": 1, "text_columns": [], "cached_profile": None,
+        "header_row": 1, "text_columns": [], "published_at_column": None, "cached_profile": None,
     }
     assert _ok(client.get(path, headers=headers)) == {"datasets": [view]}
     _error(_upload(client, headers, filename="orders.txt"), 400, "INPUT_INVALID")

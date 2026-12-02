@@ -641,6 +641,10 @@ def source_value(cells: list[TabularCell], index: int) -> str | None:
 
 
 def result_key(value: object, field_type: str) -> object:
+    if field_type == "disclosure_instant":
+        from .profile import canonical_disclosure_value
+
+        return canonical_disclosure_value(value)
     if value is not None and field_type in NUMERIC_KEY_TYPES:
         return Decimal(str(value))
     if value is not None and field_type == "array":
@@ -649,6 +653,11 @@ def result_key(value: object, field_type: str) -> object:
 
 
 def source_key(value: str | None, field_type: str) -> object:
+    if field_type == "disclosure_instant":
+        normalized = result_key(value, field_type)
+        if normalized is None:
+            raise ValueError("Invalid disclosure date source key")
+        return normalized
     if value is None or not value.strip():
         return None
     if field_type == "string":

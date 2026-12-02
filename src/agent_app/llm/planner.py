@@ -35,6 +35,7 @@ _SYSTEM_PROMPT = (
     "Out={kind:scalar|table|chart|decision,source:id,fields:[{field:id,source_field:id,type:decimal|number|integer|string|boolean|array,unit:string|null,nullable:bool}],key_columns:[id],order_by:[SK],chart:null|{kind:bar,step_id:id,x:id,y:id}} "
     "(DSL source=step; Python source=dataset; scalar=1 row; table needs key_columns; keys/order use output field names; chart step_id=source & chart.x/y=source_field IDs from step_id).\n"
     "Bnd={when:empty_rows|zero_average_equity|no_filing_at_cutoff,step_id:id,observed_field:id|null,outcome:BP} -> empty/no_matching_rows, undefined/zero_denominator (observed_field=avg equity alias), unavailable/no_published_report.\n"
+    "Use a dataset's published_at_column ID as its financial disclosure date when present.\n"
     "Python:{route:python,goal:str,outside_dsl_reason:id,approval_id:python_approval_id,result:Out,basis_card:BC,invariants:[id]}(1..12 python_invariants; result kind scalar|table|chart). "
     "BC={filters:[F],deduplication:Ded|null,alignment:Aln|null,denominator:str|null,annualization_k:1..366|null,warning_codes:[id],step_id?:id,per_item_filters?:[{output:id,filters:[F]}],rag_sources?:[str]}.\n"
     "Decision:{route:decision,decision:BP,detail_ids:[id]}. BP={status,reason_code}: refused/missing_field(absent IDs in question), refused/unsupported_forecast([]), clarification/ambiguous_metric(missing basis IDs). "
@@ -194,7 +195,7 @@ class OpenAICompatiblePlanner(_Provider):
             "question": plan_in.question,
             "catalog_id": plan_in.catalog_id,
             "datasets": [
-                dataset.model_dump(mode="json", include={"id", "sheet", "parser_profile_id"})
+                dataset.model_dump(mode="json", include={"id", "sheet", "parser_profile_id", "published_at_column"})
                 for dataset in plan_in.ctx.datasets
             ],
             "available_columns": [

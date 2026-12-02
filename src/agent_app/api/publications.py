@@ -165,6 +165,7 @@ def replay_datasets(replay: dict, manifest: ResultManifest) -> list[DatasetPoint
             dataset_id=entry["id"], version=entry["version"], sha256=entry["sha256"],
             sheet=entry["sheet"], parser_profile_id=entry["parser_profile_id"],
             header_row=entry.get("header_row", 1), text_columns=entry.get("text_columns", []),
+            published_at_column=entry.get("published_at_column"),
         )
         for entry in replay["datasets"]
     ]
@@ -235,6 +236,7 @@ def run_detail(store: RunStore, run: Row, pending_interrupt: dict | None) -> dic
             != (pointer.sha256, pointer.sheet, pointer.parser_profile_id)
             or current["header_row"] != pointer.header_row
             or json.loads(current["text_columns_json"]) != pointer.text_columns
+            or current["published_at_column"] != pointer.published_at_column
             for pointer in datasets
         )
         replay = {

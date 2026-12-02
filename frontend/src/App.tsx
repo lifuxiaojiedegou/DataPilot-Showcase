@@ -765,6 +765,7 @@ export default function App() {
       sheet?: string | null;
       header_row: number;
       text_columns: string[];
+      published_at_column: string | null;
       auto_profile: boolean;
     },
   ): Promise<{ dataset: DatasetView; profile: ProfileOut | null }> => {
@@ -778,8 +779,11 @@ export default function App() {
       const profileSummary = res.profile
         ? `${res.profile.columns.length} 列、${res.profile.row_count} 条数据`
         : `第 ${res.dataset.header_row ?? opts.header_row} 行作为列名`;
+      const disclosureSummary = res.dataset.published_at_column
+        ? ` · 披露日 ${res.dataset.published_at_column}`
+        : '';
       setNoticeBanner(
-        `已更新 ${res.dataset.original_name}（v${res.dataset.version}）：第 ${res.dataset.header_row ?? opts.header_row} 行作为列名 · ${profileSummary}。`,
+        `已更新 ${res.dataset.original_name}（v${res.dataset.version}）：第 ${res.dataset.header_row ?? opts.header_row} 行作为列名 · ${profileSummary}${disclosureSummary}。`,
       );
     }
     return res;
@@ -896,6 +900,7 @@ export default function App() {
     interrupt_id: string;
     selected_option?: string;
     clarifications?: Record<string, string>;
+    authorize_python?: boolean;
   }) => {
     const targetSid = sessionId;
     const epoch = sessionEpochRef.current;

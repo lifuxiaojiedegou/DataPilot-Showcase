@@ -16,7 +16,10 @@ from types import EllipsisType
 from pydantic import ValidationError
 
 from agent_app import config
-from agent_app.runtime_core.profile import ProfileInputError, normalize_text_columns, validate_text_column_overrides
+from agent_app.runtime_core.profile import (
+    ProfileInputError, normalize_published_at_column, normalize_text_columns, profile_cache_version,
+    validate_published_at_column_override, validate_text_column_overrides,
+)
 from agent_app.runtime_core.tabular import (
     CSV_PARSER_PROFILES, XLSX_PARSER_PROFILES, TabularInputError, validate_header_row,
 )
@@ -69,6 +72,10 @@ class DatasetRecord:
     @property
     def text_columns(self) -> list[str]:
         return self.dataset.text_columns
+
+    @property
+    def published_at_column(self) -> str | None:
+        return self.dataset.published_at_column
 
 
 @contextmanager
@@ -303,6 +310,7 @@ def _dataset_record(row: sqlite3.Row) -> DatasetRecord:
             id=row["dataset_id"], sha256=row["sha256"], sheet=row["sheet"],
             parser_profile_id=row["parser_profile_id"],
             header_row=row["header_row"], text_columns=json.loads(row["text_columns_json"]),
+            published_at_column=row["published_at_column"],
         )
     except ValueError as exc:
         raise IntakeError("INFRA_ERROR", "Dataset integrity mismatch") from exc
@@ -333,6 +341,7 @@ def prepare_dataset_options(
     sheet: str | None | EllipsisType = ...,
     header_row: int | None = None,
     text_columns: Sequence[str] | None = None,
+    published_at_column: str | None | EllipsisType = ...,
 ) -> DatasetRecord:
     row = store.get_dataset_for_session(session_id, dataset_id)
     current = _dataset_record(row)
@@ -347,9 +356,18 @@ def prepare_dataset_options(
         effective_header, current.text_columns if text_columns is None else text_columns,
     )
     try:
+        disclosure_column = normalize_published_at_column(
+            current.published_at_column if published_at_column is ... else published_at_column,
+        )
+    except ProfileInputError as exc:
+        raise IntakeError("INPUT_INVALID", str(exc)) from exc
+    if disclosure_column in normalized_text_columns:
+        raise IntakeError("INPUT_INVALID", "Disclosure date column cannot also be locked as text")
+    try:
         dataset = Dataset(
             id=dataset_id, sha256=current.sha256, sheet=effective_sheet, parser_profile_id=effective_profile,
             header_row=effective_header, text_columns=normalized_text_columns,
+            published_at_column=disclosure_column,
         )
     except ValidationError as exc:
         raise IntakeError("INPUT_INVALID", "Invalid dataset import options") from exc
@@ -360,7 +378,27 @@ def register_dataset_options(
     store: RunStore, *, session_id: str, candidate: DatasetRecord, profile: ProfileOut | None = None,
 ) -> DatasetRecord:
     dataset = candidate.dataset
-    if profile is None and dataset.text_columns:
+    if dataset.published_at_column is not None:
+        disclosure_profile = profile
+        if disclosure_profile is None:
+            cached = store.get_cached_profile(
+                dataset.sha256, sheet=dataset.sheet, parser_profile_id=dataset.parser_profile_id,
+                profile_version=profile_cache_version(dataset.header_row, dataset.text_columns),
+            )
+            if cached is None:
+                raise IntakeError("INPUT_INVALID", "A matching profile is required to bind a disclosure date column")
+            try:
+                disclosure_profile = ProfileOut.model_validate_json(cached)
+            except ValidationError as exc:
+                raise IntakeError("SCHEMA_INVALID", "Cached profile failed validation") from exc
+        try:
+            validate_published_at_column_override(
+                dataset.published_at_column, [column.model_dump() for column in disclosure_profile.columns],
+                dataset.text_columns,
+            )
+        except ProfileInputError as exc:
+            raise IntakeError("INPUT_INVALID", str(exc)) from exc
+    elif profile is None and dataset.text_columns:
         cached = store.get_cached_profile_for_header(dataset)
         if cached is not None:
             try:
@@ -375,6 +413,7 @@ def register_dataset_options(
         session_id, dataset.id, dataset.sha256, candidate.stored_path, candidate.byte_size, row["original_name"],
         parser_profile_id=dataset.parser_profile_id, sheet=dataset.sheet, media_type=row["media_type"],
         header_row=dataset.header_row, text_columns=dataset.text_columns, expected_version=candidate.version,
+        published_at_column=dataset.published_at_column,
         profile_json=profile.model_dump_json() if profile is not None else None,
     )
     return DatasetRecord(dataset, version, candidate.stored_path, candidate.byte_size)

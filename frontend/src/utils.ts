@@ -510,3 +510,31 @@ export function friendlyReasonHint(reasonCode: string | null | undefined, errorH
       return `系统返回边界码：${reasonCode}`;
   }
 }
+
+export function resolveImportOptionsSubmission(params: {
+  activeHeaderCount: number;
+  isHeaderInPreview: boolean;
+  truncatedCols: boolean;
+  textColumns: readonly string[];
+  publishedAtColumn: string | null;
+}): { text_columns: string[]; published_at_column: string | null } {
+  const validColIds = new Set(
+    Array.from({ length: params.activeHeaderCount }, (_, idx) => `c${String(idx + 1).padStart(2, '0')}`),
+  );
+  const isColumnAllowed = (colId: string): boolean =>
+    !params.isHeaderInPreview ||
+    validColIds.size === 0 ||
+    validColIds.has(colId) ||
+    params.truncatedCols;
+  const filteredTextCols = params.textColumns.filter(isColumnAllowed);
+  const filteredPublishedAtCol =
+    params.publishedAtColumn &&
+    isColumnAllowed(params.publishedAtColumn) &&
+    !filteredTextCols.includes(params.publishedAtColumn)
+      ? params.publishedAtColumn
+      : null;
+  return {
+    text_columns: filteredTextCols,
+    published_at_column: filteredPublishedAtCol,
+  };
+}

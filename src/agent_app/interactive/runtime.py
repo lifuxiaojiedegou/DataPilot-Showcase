@@ -2,6 +2,7 @@
 
 import inspect
 import json
+import re
 import sqlite3
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
@@ -23,15 +24,18 @@ from langgraph.types import Command, interrupt
 from pydantic import TypeAdapter
 
 from agent_app.budget import UsageSource, offline_model_metadata
+from agent_app.dsl.validator import NO_FILING_AT_CUTOFF_PUBLISHED_AT, _reachable_steps
 from agent_app.graph.m1_graph import GraphRunOutcome, _State, _build_core_graph, _failure, _needs_clarification, run_m1_graph
 from agent_app.graph.trace import StateName, TraceWriter
 from agent_app.planner.base import PlannerProvider
 from agent_app.rag.dictionary import RagQueryError
+from agent_app.runtime_core.profile import is_period_end_label, resolve_disclosure_column
 from agent_app.sandbox.executor import SandboxExecutor
-from agent_app.schemas import PlanOut, PythonIntent
+from agent_app.schemas import PlanOut, ProfileOut, PythonIntent
 from agent_app.schemas.common import Dataset, Text
+from agent_app.schemas.result import BoundaryAnswer
 from agent_app.storage.db import InterruptConflictError, RunStore, SessionInUseError
-from agent_app.storage.intake import DatasetRecord
+from agent_app.storage.intake import DatasetRecord, IntakeError, prepare_dataset_options, register_dataset_options
 from agent_app.verify.verifier import VerificationError
 
 from .evidence import RowEvidenceResult, build_dynamic_turn_context, build_published_artifact_pointer, inspect_published_row_evidence
@@ -94,6 +98,19 @@ RunResult = GraphRunOutcome | RowEvidenceResult
 _QUESTION = TypeAdapter(Text)
 _SESSION_IDENTIFIER = TypeAdapter(BoundedText)
 _PENDING = {"PENDING", "RESUMING"}
+_DISCLOSURE_FIELD = "published_at_column"
+_SKIP_DISCLOSURE = "no_disclosure_constraint"
+_DISCLOSURE_PROMPT = "检测到历史时点或跨期财报分析，请选择哪一列表示当时已公开的披露日期："
+_DISCLOSURE_LABEL = re.compile(r"公告|披露|公布|发布|disclos|filing|publish|announc", re.IGNORECASE)
+_DATE_KINDS = {"date", "timestamp"}
+
+
+def _has_financial_disclosure_signal(profile: ProfileOut) -> bool:
+    return any(
+        is_period_end_label(column.label)
+        or (column.kind in _DATE_KINDS and _DISCLOSURE_LABEL.search(column.label))
+        for column in profile.columns
+    )
 
 
 def _rag_event_fields(run: sqlite3.Row) -> dict:
@@ -127,6 +144,8 @@ class _CheckpointState(TypedDict, total=False):
     summary: dict
     clarification_fields: list[str]
     clarification_options: list[dict]
+    disclosure_dataset_id: str | None
+    disclosure_confirmations: dict[str, int]
 
 
 @dataclass(frozen=True)
@@ -152,6 +171,8 @@ class _Invocation:
     handlers: dict
     state: _State
     summary: SessionSummary
+    allow_disclosure_clarification: bool
+    disclosure_confirmations: dict[str, int]
     exception: Exception | None = None
 
 
@@ -513,6 +534,7 @@ class InteractiveRuntime:
                 == (ref.sha256, ref.sheet, ref.parser_profile_id)
                 and row["header_row"] == ref.header_row
                 and json.loads(row["text_columns_json"]) == ref.text_columns
+                and row["published_at_column"] == ref.published_at_column
             ):
                 available.append(ref)
         return available
@@ -659,7 +681,7 @@ class InteractiveRuntime:
 
     def resume_clarification(
         self, thread_id: str, *, session_id: str, interrupt_id: str, response: ClarificationResponse,
-        rag_enabled: bool | None = None,
+        rag_enabled: bool | None = None, authorize_python: bool = False,
     ) -> RunHandle:
         response = ClarificationResponse.model_validate(response)
         with self._control:
@@ -679,7 +701,10 @@ class InteractiveRuntime:
                     self._retrieve_rag_excerpts(pending["question"])
                     if use_rag and self._context_arg == "turn_context" else ()
                 )
-                options = _RunOptions(rag_enabled=use_rag, rag_excerpts=excerpts)
+                approvals = frozenset({f"approval_{job.run_id}"}) if authorize_python else frozenset()
+                options = _RunOptions(
+                    rag_enabled=use_rag, rag_excerpts=excerpts, authorized_python_approvals=approvals,
+                )
                 self.store.claim_interrupt_resume(
                     thread_id, session_id=session_id, interrupt_id=interrupt_id, resume_run_id=job.run_id,
                 )
@@ -861,6 +886,7 @@ class InteractiveRuntime:
             dataset_id=record.dataset_id, version=record.version, sha256=record.sha256, sheet=record.sheet,
             parser_profile_id=record.parser_profile_id,
             header_row=record.header_row, text_columns=list(record.text_columns),
+            published_at_column=record.published_at_column,
         )
 
     def _records(
@@ -878,6 +904,7 @@ class InteractiveRuntime:
                     id=row["dataset_id"], sha256=row["sha256"], sheet=row["sheet"],
                     parser_profile_id=row["parser_profile_id"],
                     header_row=row["header_row"], text_columns=json.loads(row["text_columns_json"]),
+                    published_at_column=row["published_at_column"],
                 ),
                 version=row["version"],
                 stored_path=Path(row["stored_path"]), byte_size=row["byte_size"],
@@ -890,6 +917,105 @@ class InteractiveRuntime:
     def _core_state(self, state: _CheckpointState) -> _State:
         return self._invocations[state["run_id"]].state
 
+    @staticmethod
+    def _plan_disclosure_clarification(turn: _Invocation) -> _CheckpointState:
+        state = turn.state
+        if not turn.allow_disclosure_clarification or state.get("pending_retry") or _needs_clarification(state):
+            return {}
+        failure = state.get("failure")
+        cutoff_failure = (
+            failure is not None
+            and failure.code == "POLICY_DENIED"
+            and f"[{NO_FILING_AT_CUTOFF_PUBLISHED_AT}]" in failure.hint
+        )
+        if failure is not None and not cutoff_failure:
+            return {}
+
+        plan_in = state["plan_in"]
+        profiles = state["profiles"]
+        financial_datasets = {
+            dataset_id for dataset_id, profile in profiles.items() if _has_financial_disclosure_signal(profile)
+        }
+        eligible = set()
+        excluded_columns: dict[str, set[str]] = {}
+        if cutoff_failure:
+            eligible = set(financial_datasets)
+        elif (validated := state.get("validated_plan")) is not None:
+            plan = validated.plan
+            dependencies = validated.step_datasets
+            steps = _reachable_steps(plan)
+            output_datasets = dependencies[plan.result.source]
+            left_datasets, right_datasets = set(), set()
+            for step in steps:
+                if step.op == "align":
+                    left_datasets.update(dependencies[step.inputs[0]])
+                    right_datasets.update(dependencies[step.inputs[1]])
+            left_observations = left_datasets - right_datasets - financial_datasets
+            eligible.update(output_datasets & financial_datasets)
+            for step in steps:
+                if step.op == "period_shift":
+                    source = step.inputs[0]
+                    period_column = step.options.period_shift.period_column
+                    origin = validated.step_origins[source].get(period_column)
+                    eligible.update(dependencies[source] - left_observations)
+                    if origin is not None:
+                        dataset_id, column_id = origin
+                        eligible.add(dataset_id)
+                        excluded_columns.setdefault(dataset_id, set()).add(column_id)
+        elif state.get("validated_intent") is not None:
+            eligible = set(financial_datasets)
+
+        for dataset in plan_in.ctx.datasets:
+            if dataset.id not in eligible or dataset.id in turn.disclosure_confirmations:
+                continue
+            profile = profiles[dataset.id]
+            if resolve_disclosure_column(profile.columns, dataset.published_at_column) is not None:
+                continue
+            excluded = excluded_columns.get(dataset.id, set())
+            columns = [
+                column for column in profile.columns
+                if column.kind in _DATE_KINDS and not is_period_end_label(column.label) and column.id not in excluded
+            ]
+            if not columns:
+                continue
+            options = [
+                ClarificationOption(
+                    id=column.id, label=f"{column.label} ({column.id})",
+                    impact="将该列冻结为财报披露日期，仅使用当时已公开的数据",
+                )
+                for column in columns
+            ]
+            options.append(ClarificationOption(
+                id=_SKIP_DISCLOSURE, label="无需按披露日期约束", impact="不绑定披露日期列，直接按原表字段计算",
+            ))
+            state.pop("failure", None)
+            state.pop("validated_plan", None)
+            state.pop("validated_intent", None)
+            state.update(route="decision", answer=BoundaryAnswer.model_validate({
+                "outcome": {"status": "clarification", "reason_code": "ambiguous_metric"},
+                "details": {"clarification_fields": [_DISCLOSURE_FIELD]},
+                "published": None,
+            }))
+            return {
+                "clarification_fields": [_DISCLOSURE_FIELD], "disclosure_dataset_id": dataset.id,
+                "clarification_options": [option.model_dump(mode="json") for option in options],
+            }
+        return {}
+
+    def _bind_disclosure_column(self, session_id: str, record: DatasetRecord, selected: str) -> DatasetRecord:
+        with self.dataset_options_lock(session_id, record.dataset_id):
+            pointer = self._pointer(record)
+            current, = self._records(session_id, [pointer], latest=True)
+            current_pointer = self._pointer(current).model_copy(update={"version": pointer.version})
+            if current_pointer == pointer.model_copy(update={"published_at_column": selected}):
+                return current
+            if current_pointer != pointer:
+                raise IntakeError("INPUT_INVALID", "Dataset options changed after the disclosure date clarification")
+            candidate = prepare_dataset_options(
+                self.store, session_id=session_id, dataset_id=record.dataset_id, published_at_column=selected,
+            )
+            return register_dataset_options(self.store, session_id=session_id, candidate=candidate)
+
     def _stage(self, name: StateName) -> Callable[[_CheckpointState], _CheckpointState]:
         def stage(state: _CheckpointState) -> _CheckpointState:
             turn = self._invocations[state["run_id"]]
@@ -898,6 +1024,10 @@ class InteractiveRuntime:
                     turn.state.update(failure=_failure(name, "CANCELLED", "Run cancelled"), last_node=name)
                     return {}
                 turn.state = {**turn.state, **turn.handlers[name](turn.state)}
+                if name == "PLAN":
+                    disclosure = self._plan_disclosure_clarification(turn)
+                    if disclosure:
+                        return disclosure
                 if name == "PLAN" and _needs_clarification(turn.state):
                     fields = list(turn.state["answer"].details.clarification_fields)
                     provider = getattr(self.planner, "clarification_options", None)
@@ -927,14 +1057,16 @@ class InteractiveRuntime:
         fields = state["clarification_fields"]
         payload = {
             "source_run_id": state["run_id"], "clarification_fields": fields,
-            "prompt_text": "Confirm the metric basis for these fields: " + ", ".join(fields),
+            "prompt_text": _DISCLOSURE_PROMPT if state.get("disclosure_dataset_id") is not None
+            else "Confirm the metric basis for these fields: " + ", ".join(fields),
             "options": state.get("clarification_options", []),
         }
         resumed_run_id = interrupt(payload)
-        summary = self._invocations[resumed_run_id].summary
+        turn = self._invocations[resumed_run_id]
         return {
-            "run_id": resumed_run_id, "summary": summary.model_dump(mode="json"),
-            "clarification_fields": [], "clarification_options": [],
+            "run_id": resumed_run_id, "summary": turn.summary.model_dump(mode="json"),
+            "clarification_fields": [], "clarification_options": [], "disclosure_dataset_id": None,
+            "disclosure_confirmations": turn.disclosure_confirmations,
         }
 
     @staticmethod
@@ -952,12 +1084,13 @@ class InteractiveRuntime:
 
         def drive(handlers: dict, initial: _State) -> _State:
             nonlocal paused, route, resume_finalized
-            turn = _Invocation(job, handlers, initial, summary)
+            turn = _Invocation(job, handlers, initial, summary, options.replay_plan is None, disclosure_confirmations)
             self._invocations[job.run_id] = turn
             try:
                 graph_input = {
                     "run_id": job.run_id, "summary": summary.model_dump(mode="json"),
                     "clarification_fields": [], "clarification_options": [],
+                    "disclosure_dataset_id": None, "disclosure_confirmations": disclosure_confirmations,
                 }
                 if pending is not None:
                     graph_input = Command(resume={pending["interrupt_id"]: job.run_id})
@@ -991,17 +1124,36 @@ class InteractiveRuntime:
                 raise InterruptConflictError("Clarification checkpoint no longer matches")
             summary = self._filter_summary(self._summary_from_snapshot(job.session_id, job.thread_id, snapshot))
             records = self._records(job.session_id, summary.active_datasets if refs is None else refs, latest=refs is None)
+            disclosure_dataset_id = snapshot.values.get("disclosure_dataset_id") if pending is not None else None
+            selected = values.get(_DISCLOSURE_FIELD) if values and disclosure_dataset_id is not None else None
+            if selected is not None and selected != _SKIP_DISCLOSURE:
+                records = [
+                    self._bind_disclosure_column(job.session_id, record, selected)
+                    if record.dataset_id == disclosure_dataset_id else record
+                    for record in records
+                ]
             pointers = [self._pointer(record) for record in records]
+            previous_skips = snapshot.values.get("disclosure_confirmations", {})
+            disclosure_confirmations = {
+                pointer.dataset_id: pointer.version for pointer in pointers
+                if previous_skips.get(pointer.dataset_id) == pointer.version
+                or (pointer.dataset_id == disclosure_dataset_id and selected == _SKIP_DISCLOSURE)
+            }
             updates = {"active_datasets": [item.model_dump() for item in pointers]}
             if pointers != summary.active_datasets:
                 updates.update(last_basis_card=None, last_basis_run_id=None, confirmed_clarifications={})
-            if values:
-                confirmations = {**updates.get("confirmed_clarifications", summary.confirmed_clarifications), **values}
+            if disclosure_confirmations or values:
+                confirmations = dict(updates.get("confirmed_clarifications", summary.confirmed_clarifications))
+                if disclosure_confirmations:
+                    confirmations.setdefault(_DISCLOSURE_FIELD, _SKIP_DISCLOSURE)
+                confirmations.update(values or {})
                 updates["confirmed_clarifications"] = dict(list(confirmations.items())[-16:])
             summary = SessionSummary.model_validate({**summary.model_dump(), **updates})
             context = None
             graph_options = dict(self._graph_options)
-            approvals = options.authorized_python_approvals or graph_options.get("authorized_python_approvals", frozenset())
+            approvals = options.authorized_python_approvals
+            if pending is None and not approvals:
+                approvals = graph_options.get("authorized_python_approvals", frozenset())
             graph_options["authorized_python_approvals"] = approvals
             if options.authorized_period_end_overrides:
                 graph_options["authorized_period_end_overrides"] = options.authorized_period_end_overrides
@@ -1059,6 +1211,7 @@ class InteractiveRuntime:
             kind, status = "clarification", "PAUSED"
             prompt = ClarificationPrompt.model_validate({
                 **paused.value, "interrupt_id": paused.id, "thread_id": job.thread_id, "question": question,
+                "authorize_python_requested": bool(approvals),
             })
             checkpoint_id = self._snapshot(job.thread_id).config["configurable"]["checkpoint_id"]
             self.store.save_pending_interrupt(

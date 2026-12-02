@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, FileSpreadsheet, Hash, Loader2, RefreshCw, X } from 'lucide-react';
+import { Calendar, Check, FileSpreadsheet, Hash, Loader2, RefreshCw, X } from 'lucide-react';
 import type { DatasetPreviewResponse, DatasetView, ProfileOut } from '../types';
+import { resolveImportOptionsSubmission } from '../utils';
 
 interface ImportPreviewModalProps {
   sessionId: string;
@@ -20,6 +21,7 @@ interface ImportPreviewModalProps {
       sheet?: string | null;
       header_row: number;
       text_columns: string[];
+      published_at_column: string | null;
       auto_profile: boolean;
     },
   ) => Promise<{ dataset: DatasetView; profile: ProfileOut | null }>;
@@ -53,6 +55,9 @@ export default function ImportPreviewModal({
   );
   const [headerRow, setHeaderRow] = useState<number>(dataset.header_row ?? 1);
   const [textColumns, setTextColumns] = useState<string[]>(dataset.text_columns ?? []);
+  const [publishedAtColumn, setPublishedAtColumn] = useState<string | null>(
+    dataset.published_at_column ?? null,
+  );
 
   const [preview, setPreview] = useState<DatasetPreviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -187,10 +192,35 @@ export default function ImportPreviewModal({
     return list;
   }, [knownSheets, sheet]);
 
+  const cachedColumnKinds = useMemo(() => {
+    const map: Record<string, string> = {};
+    if (
+      dataset.cached_profile &&
+      (dataset.header_row ?? 1) === headerRow &&
+      (dataset.sheet ?? null) === sheet
+    ) {
+      for (const col of dataset.cached_profile.columns) {
+        map[col.id] = col.kind;
+      }
+    }
+    return map;
+  }, [dataset.cached_profile, dataset.header_row, dataset.sheet, headerRow, sheet]);
+
   const toggleTextColumn = (colId: string) => {
-    setTextColumns((prev) =>
-      prev.includes(colId) ? prev.filter((id) => id !== colId) : [...prev, colId],
-    );
+    setTextColumns((prev) => {
+      const next = prev.includes(colId) ? prev.filter((id) => id !== colId) : [...prev, colId];
+      if (next.includes(colId) && publishedAtColumn === colId) {
+        setPublishedAtColumn(null);
+      }
+      return next;
+    });
+  };
+
+  const handleSelectPublishedAtColumn = (nextCol: string | null) => {
+    setPublishedAtColumn(nextCol);
+    if (nextCol) {
+      setTextColumns((prev) => prev.filter((id) => id !== nextCol));
+    }
   };
 
   const canApply =
@@ -206,18 +236,19 @@ export default function ImportPreviewModal({
     setSaving(true);
     setError(null);
     try {
-      const validColIds = new Set(
-        activeHeaderCells.map((_, index) => colIdForIndex(index)),
-      );
-      const filteredTextCols =
-        isHeaderInPreview && validColIds.size > 0
-          ? textColumns.filter((id) => validColIds.has(id))
-          : textColumns;
+      const resolved = resolveImportOptionsSubmission({
+        activeHeaderCount: activeHeaderCells.length,
+        isHeaderInPreview,
+        truncatedCols: Boolean(preview?.truncated_cols),
+        textColumns,
+        publishedAtColumn,
+      });
       await onApply(sessionId, dataset.dataset_id, {
         parser_profile_id: parserProfile,
         sheet: isExcel ? sheet : null,
         header_row: headerRow,
-        text_columns: filteredTextCols,
+        text_columns: resolved.text_columns,
+        published_at_column: resolved.published_at_column,
         auto_profile: true,
       });
       onClose();
@@ -295,6 +326,7 @@ export default function ImportPreviewModal({
                   setSheet(nextSheet);
                   setHeaderRow(1);
                   setTextColumns([]);
+                  setPublishedAtColumn(null);
                   void loadPreview(parserProfile, nextSheet);
                 }}
               >
@@ -365,6 +397,11 @@ export default function ImportPreviewModal({
                     已锁定 {textColumns.length} 列为编号文本
                   </span>
                 )}
+                {publishedAtColumn && (
+                  <span className="dp-chip is-accent">
+                    披露日：{publishedAtColumn}
+                  </span>
+                )}
               </div>
 
               {isHeaderInPreview && activeHeaderCells.length > 0 && !isHeaderRowEmpty && (
@@ -399,6 +436,56 @@ export default function ImportPreviewModal({
                       );
                     })}
                   </div>
+
+                  <label
+                    className="dp-modal-control"
+                    style={{ marginTop: 8, flexWrap: 'wrap', gap: 8 }}
+                  >
+                    <span
+                      className="dp-preview-col-hint"
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                    >
+                      <Calendar size={12} />
+                      财报披露日期列（防未来数据）：
+                    </span>
+                    <select
+                      className="dp-input-small"
+                      style={{ width: 280 }}
+                      value={publishedAtColumn ?? ''}
+                      disabled={saving}
+                      onChange={(e) =>
+                        handleSelectPublishedAtColumn(e.target.value || null)
+                      }
+                    >
+                      <option value="">自动识别（默认 published_at）</option>
+                      {activeHeaderCells.map((cell, index) => {
+                        const colId = colIdForIndex(index);
+                        const label = cell.trim() || `未命名列 ${index + 1}`;
+                        const isPeriodEnd =
+                          cell.trim().toLowerCase().replace(/[\s_-]+/g, '_') === 'period_end';
+                        const kind = cachedColumnKinds[colId];
+                        const kindTag = isPeriodEnd
+                          ? ' · 期末日（不可作为披露日）'
+                          : kind === 'date' || kind === 'timestamp'
+                            ? ' · 日期'
+                            : '';
+                        return (
+                          <option key={colId} value={colId} disabled={isPeriodEnd}>
+                            {colId} · {label}
+                            {kindTag}
+                          </option>
+                        );
+                      })}
+                      {publishedAtColumn &&
+                        !activeHeaderCells.some(
+                          (_, idx) => colIdForIndex(idx) === publishedAtColumn,
+                        ) && (
+                          <option value={publishedAtColumn}>
+                            {publishedAtColumn}（已保留原设置）
+                          </option>
+                        )}
+                    </select>
+                  </label>
                 </div>
               )}
 
@@ -410,10 +497,15 @@ export default function ImportPreviewModal({
                       {Array.from({ length: maxColCount }, (_, idx) => {
                         const colId = colIdForIndex(idx);
                         const pinned = textColumns.includes(colId);
+                        const isDisclosure = publishedAtColumn === colId;
                         return (
-                          <th key={colId} className={pinned ? 'is-pinned-col' : ''}>
+                          <th
+                            key={colId}
+                            className={pinned || isDisclosure ? 'is-pinned-col' : ''}
+                          >
                             {colId}
                             {pinned ? ' · 编号' : ''}
+                            {isDisclosure ? ' · 披露日' : ''}
                           </th>
                         );
                       })}

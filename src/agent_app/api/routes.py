@@ -57,6 +57,7 @@ class UpdateDatasetOptions(Contract):
     sheet: str | None = None
     header_row: Annotated[int, Field(ge=1, le=100)] | None = None
     text_columns: Annotated[list[IdStr], Field(max_length=64)] | None = None
+    published_at_column: str | None = None
     auto_profile: bool = True
 
 
@@ -91,6 +92,7 @@ def _parse_row_key_json(value: str) -> str | list[Any]:
 class Resume(ClarificationResponse):
     interrupt_id: BoundedText
     rag_enabled: bool | None = None
+    authorize_python: bool = False
 
 
 class CancelClarification(Contract):
@@ -154,6 +156,7 @@ def _dataset_view(store: RunStore, row: Row) -> dict:
     }
     view["header_row"] = int(row["header_row"] or 1)
     view["text_columns"] = json.loads(row["text_columns_json"] or "[]")
+    view["published_at_column"] = row["published_at_column"]
     cached = store.get_cached_profile(
         row["sha256"], sheet=row["sheet"], parser_profile_id=row["parser_profile_id"],
         profile_version=profile_cache_version(view["header_row"], view["text_columns"]),
@@ -369,6 +372,9 @@ def update_dataset_options(
             store, session_id=session_id, dataset_id=dataset_id, parser_profile_id=body.parser_profile_id,
             sheet=body.sheet if "sheet" in body.model_fields_set else ...,
             header_row=body.header_row, text_columns=body.text_columns,
+            published_at_column=(
+                body.published_at_column if "published_at_column" in body.model_fields_set else ...
+            ),
         )
         profile = None
         if body.auto_profile:
@@ -414,6 +420,7 @@ def submit_run(body: NewRun, request: Request, runtime: Runtime):
                 dataset_id=dataset_id, version=row["version"], sha256=row["sha256"],
                 parser_profile_id=row["parser_profile_id"], sheet=row["sheet"],
                 header_row=row["header_row"], text_columns=json.loads(row["text_columns_json"]),
+                published_at_column=row["published_at_column"],
             ))
     if body.rag_enabled and runtime.rag_retriever is None:
         raise APIError(503, "INFRA_ERROR", "Offline dictionary RAG is not loaded")
@@ -501,7 +508,7 @@ def resume(thread_id: str, body: Resume, request: Request, runtime: Runtime):
     response = ClarificationResponse(selected_option=body.selected_option, clarifications=body.clarifications)
     handle = runtime.resume_clarification(
         thread_id, session_id=session_id, interrupt_id=body.interrupt_id, response=response,
-        rag_enabled=body.rag_enabled,
+        rag_enabled=body.rag_enabled, authorize_python=body.authorize_python,
     )
     return _run_response(handle.run_id, session_id, thread_id, interrupt_id=body.interrupt_id)
 

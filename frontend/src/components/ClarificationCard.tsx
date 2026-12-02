@@ -18,6 +18,10 @@ const CLARIFICATION_FIELD_META: Record<string, { label: string; example: string 
   filter: { label: '筛选范围', example: '例如：仅统计已完成订单' },
   scope: { label: '统计范围', example: '例如：全部直营门店' },
   currency: { label: '币种口径', example: '例如：人民币（CNY）' },
+  published_at_column: {
+    label: '财报披露日期列',
+    example: '例如：c04（公告日 / 披露日期，用于防未来数据）',
+  },
   region: { label: '区域范围', example: '例如：华东区' },
   aggregation: { label: '汇总方式', example: '例如：求和 / 平均值' },
   clarification: { label: '补充口径说明', example: '例如：仅统计未退款订单的 2025 年销售额' },
@@ -40,6 +44,7 @@ interface ClarificationCardProps {
     interrupt_id: string;
     selected_option?: string;
     clarifications?: Record<string, string>;
+    authorize_python?: boolean;
   }) => Promise<void>;
   onCancel: (interruptId: string) => Promise<void>;
 }
@@ -62,6 +67,7 @@ export default function ClarificationCard({
   const [fieldValues, setFieldValues] = useState<Record<string, string>>(() =>
     Object.fromEntries(fields.map((f) => [f, ''])),
   );
+  const [confirmPythonAuth, setConfirmPythonAuth] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const isComposingRef = useRef(false);
   const inputRefs = useRef<Record<string, HTMLInputElement | null>>({});
@@ -74,10 +80,12 @@ export default function ClarificationCard({
     if (!canSubmit || submitting || busy) return;
     setSubmitting(true);
     try {
+      const authField = confirmPythonAuth ? { authorize_python: true } : {};
       if (useSingleSelectOptions) {
         await onResume({
           interrupt_id: pending.interrupt_id,
           selected_option: selectedOption,
+          ...authField,
         });
       } else {
         const clarifications: Record<string, string> = {};
@@ -87,6 +95,7 @@ export default function ClarificationCard({
         await onResume({
           interrupt_id: pending.interrupt_id,
           clarifications,
+          ...authField,
         });
       }
     } finally {
@@ -136,6 +145,27 @@ export default function ClarificationCard({
               </label>
             );
           })}
+          {pending.authorize_python_requested && (
+            <label
+              className="dp-clarify-option"
+              style={{ marginTop: 4, borderStyle: 'dashed' }}
+            >
+              <input
+                type="checkbox"
+                checked={confirmPythonAuth}
+                disabled={busy || submitting}
+                onChange={(e) => setConfirmPythonAuth(e.target.checked)}
+              />
+              <span className="dp-clarify-option-body">
+                <span className="dp-clarify-option-label">
+                  为本次续跑重新确认一次性 Python 沙箱授权
+                </span>
+                <span className="dp-clarify-option-impact">
+                  原提问曾开启一次性 Python 授权；因暂停澄清，需对本次新运行重新确认授权（仅本次有效）
+                </span>
+              </span>
+            </label>
+          )}
           <div className="dp-clarify-actions">
             <button
               type="button"
@@ -201,6 +231,27 @@ export default function ClarificationCard({
               </label>
             );
           })}
+          {pending.authorize_python_requested && (
+            <label
+              className="dp-clarify-option"
+              style={{ marginTop: 4, borderStyle: 'dashed' }}
+            >
+              <input
+                type="checkbox"
+                checked={confirmPythonAuth}
+                disabled={busy || submitting}
+                onChange={(e) => setConfirmPythonAuth(e.target.checked)}
+              />
+              <span className="dp-clarify-option-body">
+                <span className="dp-clarify-option-label">
+                  为本次续跑重新确认一次性 Python 沙箱授权
+                </span>
+                <span className="dp-clarify-option-impact">
+                  原提问曾开启一次性 Python 授权；因暂停澄清，需对本次新运行重新确认授权（仅本次有效）
+                </span>
+              </span>
+            </label>
+          )}
           <div className="dp-clarify-actions">
             <button
               type="button"

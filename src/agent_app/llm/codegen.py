@@ -18,9 +18,10 @@ _SYSTEM_PROMPT = (
     "(iter_tabular_rows(path, parser_profile_id=ds['parser_profile_id'], sheet=ds['sheet'], header_row=ds.get('header_row', 1)) yields header then TabularCell rows; "
     "source_column(header,'c08') resolves cNN or label to 0-based idx; source_value(cells,idx) returns text|None). "
     "Use context['profiles'] for column kinds and preserve ds.get('text_columns', []) values as strings. "
+    "Use ds['published_at_column'] as the disclosure date column ID when present. "
     "context holds run_id, attempt, datasets, profiles, intent, basis_card.\n"
     "Implement goal, basis_card, result, invariants; use result field names as JSON keys; decimals as fixed-point strings. "
-    "Write UTF-8 result.json={output:summary} (+disclosure_audit for published_at_alignment).\n"
+    "Write UTF-8 result.json={output:summary} (+disclosure_audit for published_at_alignment or disclosure_dates_verified).\n"
     "scalar: summary={kind:'scalar',status:'ok',fields:{f:{value,unit,row_count}}} (unit=null if unspecified).\n"
     "table: summary={kind:'table',status:'ok',total_rows,truncated}; write table.json={columns:{f:{type,unit?}},key_columns,units,rows,total_rows,truncated} (<=1000 rows, set truncated if >1000, omit null units).\n"
     "chart: summary={kind:'chart',status:'ok',type:'bar',x,y,point_count}; write plot-data.json={type:'bar',x,y,series_column:null,unit,points}(1..1000 points; verifier renders chart.png). No other files.\n"
@@ -57,6 +58,7 @@ def _datasets(datasets: list[Dataset]) -> list[dict[str, str | int | list[str] |
             "sheet": dataset.sheet,
             **({"header_row": dataset.header_row} if dataset.header_row != 1 else {}),
             **({"text_columns": dataset.text_columns} if dataset.text_columns else {}),
+            **({"published_at_column": dataset.published_at_column} if dataset.published_at_column is not None else {}),
         }
         for dataset in datasets
     ]
