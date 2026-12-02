@@ -1,0 +1,150 @@
+# DataPilot Live LLM 24-Task Benchmark Evaluation Report (`eval-m3`)
+
+> **Why this report exists**: DataPilot's deterministic offline fixture suite scores `24/24 (100%)` on `eval-m3`, which validates the DSL engine, locked Docker sandbox, independent verifier, and evidence pipeline—**not** live LLM planning quality. This report evaluates the exact production runtime wired to a real online model (**DeepSeek `deepseek-flash`**) across all 24 benchmark tasks (`L1`–`L4`), scored verbatim by the frozen [benchmark/evaluate.py](../benchmark/evaluate.py), with full latency, token cost, guardrail interception, post-publication narration grounding, and failure attribution.
+
+---
+
+## 1. Executive Summary & Comparison
+
+| Run / Configuration | Pass@1 (`evaluate.py`) | L1 / L2 / L3 / L4 | Evidence-Missing Claims (`evidence:*`) | Wrong Matched Claims (`wrong_claims`) | `evaluate.py` `unsupported_claims`† | Validator Pre-Exec Interceptions | Narrator Grounding Interceptions | Total Cost (24 tasks) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **Offline Fixture Baseline** (`M3FixturePlanner`, Docker) | **24 / 24 (100.0%)** | `6/6 · 6/6 · 6/6 · 6/6` | `0 / 88 (0.0%)` | `0 / 88 (0.0%)` | `0` | N/A | N/A | `$0.00` (offline) |
+| **Live `v0` Baseline** (`deepseek-flash` @ `05ab7a7`, `thinking=off`) | **4 / 24 (16.7%)** | `3/6 · 1/6 · 0/6 · 0/6` | **`0 / 31 (0.0%)`** | `5 / 31` (`L1-03` missed year filter) | `0` | `33 / 38` calls (`86.8%`) + `7` pre-flight budget blocks | `4 / 5` (`80.0%`) | `$0.0315` (~¥0.23) |
+| **Live `v1` After Eval-Driven Fixes** (`deepseek-flash`, `thinking=off`) | **9 / 24 (37.5%)** | **`5/6 · 2/6 · 0/6 · 2/6`** | **`0 / 1,071 (0.0%)`** | **`0 / 1,071 (0.0%)`** | `1,009` (`100%` `numeric:unexpected:*` extra verified rows/shapes) | `33 / 48` calls (`68.8%`) | `11 / 12` (`91.7%`) | **`$0.0430`** (~¥0.31) |
+| **Live `v1-thinking` Ablation** (`thinking=on`, early-stopped at N=14) | `≤ 3 / 14` (`11/14` truncated) | `3/6 · 0/6 · 0/2 · —` | `0` (on completed) | — | — | `11 / 14` hit `1,800×3=5,400` output-token truncation | `3 / 3` (`100%`) | Early-stopped (`31–49s`/task) |
+
+> **†Important distinction on `evaluate.py`'s `unsupported_claims`**: In [benchmark/evaluate.py](../benchmark/evaluate.py#L303-L326), `unsupported_numeric_claims` is the union of `evidence:*` (numbers lacking valid same-run cryptographic evidence) **and** `numeric:unexpected:*` (verified numbers in extra rows or mismatched result shapes). In `v1`, **all 1,009** `unsupported_claims` came from `numeric:unexpected:*` across 5 completed `verified_dsl` tasks—most notably `L2-05` (`998` extra verified rows because the LLM ran `clean(action="mark")` without filtering `is_spike == True`). **Zero** fabricated or evidence-missing numbers (`evidence:* = 0 / 1,071`, `numeric:extra_claims = 0`) and **zero** wrong matched numeric values (`wrong_claims = 0 / 1,071`) were ever published.
+
+### Core Architectural Proof Points
+1. **Zero Fabricated Numbers Even When the LLM Fails**: Even with a lightweight, low-cost model (`deepseek-flash`, `$0.0018/task`) scoring `0/6` on complex multi-step financial DAGs (`L3`), **every single published number (`1,071 / 1,071`) carried valid same-run cryptographic evidence** and **0 matched numeric claims were wrong**. Nine invalid plans were stopped fail-closed at `PLAN` with zero output published.
+2. **Post-Publication Narrator Fail-Closed Gate**: Across `12` completed `verified_dsl` runs in `v1`, `PostPublicationNarrator` attempted natural-language executive summaries and **intercepted `11 / 12` (`91.7%`)** because `verify_grounded_numbers` detected unanchored numeric tokens (such as year/filter literals like `2025` or `0` not explicitly bound in metric values). **Zero ungrounded narrated numbers reached the user.**
+3. **Real Eval-Driven Bug Discovery (`v0 → v1`, +20.8pp Pass@1)**: Running live `deepseek-flash` immediately exposed **2 real production bugs** that 1,162 offline unit tests and deterministic fixtures never caught—fixing both without relaxing RFC §5's `6,000`-byte input / `1,800`-token output hard limits raised Pass@1 from `4/24` to `9/24` (`L1: 5/6`, `L4: 2/6`, `BUDGET_EXHAUSTED: 7 → 0`).
+
+---
+
+## 2. Fixed Evaluation Conditions & Anti-Leakage Protocol
+
+Strictly aligned with [benchmark/EVAL-SPEC.md](../benchmark/EVAL-SPEC.md) §1, §2.2, and §4:
+
+| Condition | Value |
+| --- | --- |
+| **Timestamp (`v1` run)** | `2026-12-02T16:49:40Z` (Wall time: `106.2s` for all 24 tasks + narration) |
+| **Base Git Commit** | `05ab7a7` + 2 surgical fixes in `src/agent_app/llm/{planner,codegen}.py` (`benchmark/` 100% frozen & untouched) |
+| **Docker Sandbox Image** | `agent-sandbox:m1` locked at `sha256:5e63968d566c91e8231d00d0ae3d1515d7ca191fdaad5c0c1fb422618376878d` |
+| **Host Environment** | Python `3.13.7` on Windows 10 + Docker Desktop (Linux container mode) |
+| **Benchmark Contract** | `version = 1.1.0`, `tasks_sha256 = 2b0dfa74...41bef`, 3 synthetic CSVs verified by SHA-256 |
+| **Live LLM Config** | `provider = openai_compatible`, `model = deepseek-flash`, `base_url_host = api.deepseek.com`, `temperature = 0.0`, `disable_thinking = True` |
+| **RFC Budget Caps (Unrelaxed)** | `max_call_input_tokens = 6,000` (conservative UTF-8 byte upper bound + 128B protocol overhead), `max_output_tokens = 1,800`, `max_plan_retries = 2`, `max_heals = 0` (Route A / Decision standard suite) |
+| **Pricing Basis** | Preset in `src/agent_app/llm/config.py`: `$0.30 / 1M` input tokens, `$1.20 / 1M` output tokens (reference FX: `7.25 CNY/USD`; actual provider bills may be lower with prompt-cache hits) |
+| **Anti-Leakage Guarantee** | Each task received **only** its `question`, authorized CSV file(s), and a compact summary of its own public `benchmark/output_schemas.json` contract (`normal` branch + `"or_decision": true`). Zero access to `expected_kind`, `ground_truth.json`, or `reference_answers.py`. |
+
+> **Latency Sample Size Note**: Per [EVAL-SPEC.md](../benchmark/EVAL-SPEC.md) §3, formal P95 latency comparisons require 3 complete rounds (`N = 72`), so `evaluate.py` reports `formal_latency: false` for a single round. All P50 / Mean / P95 latencies below are explicitly reported as single-round (`N = 24`) empirical measurements.
+
+---
+
+## 3. Eval-Driven Iteration (`v0 → v1`) & Thinking-Chain Ablation
+
+### 3.1 Two Real Production Bugs Exposed by `v0` (`05ab7a7`)
+
+1. **Provider JSON-Mode Wrapper Leak (`"type": "json_object"`) — blocked ~10 valid plans in `v0`**
+   - Under `response_format={"type": "json_object"}`, `api.deepseek.com` (`deepseek-flash`) frequently injects a stray top-level `"type": "json_object"` key into returned JSON objects (e.g., `{"type": "json_object", "route": "decision", "decision": {"status": "refused", "reason_code": "missing_field"}, "detail_ids": ["customer_age"]}`).
+   - Because `PlanOut`, `PythonIntent`, and `TerminalDecision` enforce `extra="forbid"`, `OpenAICompatiblePlanner` rejected otherwise 100%-valid `L1-06`, `L4-01`, `L4-02`, `L4-03`, and `L4-05` plans with `SCHEMA_INVALID` × 3.
+   - **Fix**: Strip `"type"` in `OpenAICompatiblePlanner` (when `"route"` is present and `type == "json_object"`) and `OpenAICompatibleCodegen` (when `"python"` is present and `type == "json_object"`).
+2. **RFC 6,000-Byte Pre-Flight Overflow on 12-Column / 2-Table Financial Queries — blocked 7/24 tasks at `0` tokens in `v0`**
+   - [02-my-agent-rfc.md](../02-my-agent-rfc.md#L358) enforces a conservative UTF-8 byte upper bound (`<= 6,000` bytes per call). Even **without** any benchmark output schema, `L2-06` (`nav_daily.csv` + `corp_financials.csv`, 19 columns) measured **7,047 bytes** and `L4-04` (`corp_financials.csv`, 12 columns) measured **6,055 bytes**—despite actual provider input being only ~1,500–1,900 tokens!
+   - **Fix (strictly preserving the 6,000-byte RFC limit)**:
+     - Omit the Route B `Python:{...}` prompt section, `python_approval_id`, and `python_invariants` whenever `authorized_python_approvals` is empty (also prevents the planner from wasting calls on forbidden `route="python"` proposals).
+     - Omit `null` dataset fields (`sheet`, `published_at_column`) and `null_count: 0`, and group columns under `datasets[*].columns` on multi-table queries to eliminate 19× repeated `"dataset_id"` strings.
+   - **Verified Impact**: Worst-case benchmark task (`L2-06`, including public output schema and retry feedback) dropped from `7,323B → 5,829B` (`< 6,000B`), `BUDGET_EXHAUSTED` fell from **7 → 0**, while the existing 45-column wide-table budget-block regression test remained green (`6,592B > 6,000B`).
+
+### 3.2 Thinking-Chain Ablation (`AGENT_LLM_DISABLE_THINKING=false`)
+
+To test whether enabling DeepSeek's reasoning chain improves complex `L2`/`L3` multi-step DSL planning under RFC §5's `max_output_tokens = 1,800` cap (where reasoning tokens count toward output limits), we ran `v1` with `disable_thinking=False`:
+
+- **Result (early-stopped after 14/24 tasks)**: **11 / 14 tasks (`78.6%`)** exhausted all `1,800` output tokens during reasoning on every single attempt (`5,400 = 1,800 × 3` output tokens per task), truncating the JSON output (`SCHEMA_INVALID` × 3) and driving latency up **10×–15×** (`31.5s–49.0s/task` vs `2.1s–3.8s/task`).
+- Only `L1-01` (`8.96s`, `1,310` out tokens), `L1-02` (`20.94s`, `3,497` out tokens across 2 attempts), and `L1-04` (`10.10s`, `1,078` out tokens) produced complete JSON.
+- **Engineering Conclusion**: This empirically confirms that `src/agent_app/llm/config.py`'s default `should_disable_thinking = True` for non-reasoner DeepSeek models is essential under a `1,800`-token output cap. Enabling CoT for `L3` financial DAGs requires a dedicated higher output-token budget (or a two-stage planner) rather than turning thinking on blindly inside a 1,800-token envelope.
+
+---
+
+## 4. Latency, Token Usage & Cost (`v1`, `deepseek-flash`, N = 24)
+
+### 4.1 End-to-End Latency (`v1`, single round `N = 24`)
+
+| Slice | Sample Size (`n`) | Mean (ms) | P50 (ms) | P95 (ms) | Min – Max (ms) |
+| --- | --- | --- | --- | --- | --- |
+| **All Tasks (Core Graph)** | 24 | **3,789.5** | **3,246.1** | **7,477.3** | 632.8 – 9,267.1 |
+| `container_triggered = True` | 13 | 3,735.2 | 3,246.1 | 7,477.3 | 2,074.3 – 7,477.3 |
+| `container_triggered = False` | 11 | 3,853.6 | 4,819.3 | 9,267.1 | 632.8 – 9,267.1 |
+| Tier `L1` (Basic / Chart) | 6 | 3,570.2 | 2,419.1 | 6,801.1 | 2,074.3 – 6,801.1 |
+| Tier `L2` (Clean / Dedup / Asof) | 6 | 3,584.5 | 2,776.9 | 7,477.3 | 1,678.8 – 7,477.3 |
+| Tier `L3` (Financial Metrics) | 6 | 5,265.0 | 4,819.3 | 9,267.1 | 3,024.6 – 9,267.1 |
+| Tier `L4` (Boundary / Refusal) | 6 | 2,738.3 | 699.6 | 6,561.4 | 632.8 – 6,561.4 |
+| **Post-Publication Narrator** (add-on) | 12 | 1,021.6 | 914.8 | 1,578.9 | 685.2 – 1,578.9 |
+
+> **Latency observation**: Fast boundary refusals (`L4-01`, `L4-02`, `L4-05`) complete in **`0.63s–0.70s`** with zero Docker container startup; single-pass `verified_dsl` tasks execute end-to-end (including Docker sandbox + cryptographic verification) in **`2.1s–3.4s`**; `no_container` P50/P95 is higher only because `L3` fail-closed tasks spend 3 sequential LLM planning retries (`4.8s–9.3s`) without ever launching a container.
+
+### 4.2 Token Consumption & Cost (`v1`, provider-observed usage on 24/24 tasks)
+
+| Component | LLM Calls | Total Input Tokens | Total Output Tokens | Mean Tokens / Task | Total Cost (USD) | Mean Cost / Task (USD / CNY) |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Core Planner (`PLAN` + retries)** | 48 | 65,670 | 16,518 | 2,736 in / 688 out | `$0.039523` | `$0.001647` (~¥0.012) |
+| **Post-Publication Narrator** (`12` runs) | 12 | 7,176 | 1,066 | 598 in / 89 out (per narrated) | `$0.003432` | `$0.000286` (~¥0.002) |
+| **Combined Total (24 tasks)** | **60** | **72,846** | **17,584** | **3,035 in / 733 out** | **`$0.042955`** | **`$0.001790` (~¥0.013)** |
+
+---
+
+## 5. Guardrail Interception & Failure Attribution (`v1`)
+
+### 5.1 Pre-Execution Validator & Bounded Retry Breakdown
+- **Total raw LLM plan proposals**: `48` calls across 24 tasks (`15` accepted, **`33` rejected pre-execution = `68.8%` interception rate**).
+- **Rejection codes**: `SCHEMA_INVALID` × `22` (`66.7%`), `COLUMN_MISMATCH` × `6` (`18.2%`), `POLICY_DENIED` × `5` (`15.2%`).
+- **Auto-retry recovery**: `13` tasks triggered `plan_retry`; `4` recovered to valid `verified_dsl` execution (`L1-03`, `L2-01`, `L2-05`, `L3-01`), of which `L1-03` (bar chart) passed full `evaluate.py` grading on retry 2. The other `9` tasks exhausted 2 retries and failed closed with **0 unverified numbers published**.
+
+### 5.2 Root-Cause Taxonomy of All 15 Failed Tasks in `v1`
+
+| Failure Category | Count | Tasks | Concrete Root Cause |
+| --- | --- | --- | --- |
+| **1. Complex DSL Schema / Op-Syntax Exhaustion (Fail-Closed)** | **8** | `L1-04`, `L3-02`, `L3-03`, `L3-04`, `L3-05`, `L3-06`, `L4-04`, `L4-06` | `deepseek-flash` mis-parameterized multi-step `clean` / `period_shift` / `metric` / `boundary` options or dropped columns across steps (`SCHEMA_INVALID` × 6, `COLUMN_MISMATCH` × 2). Because `SCHEMA_INVALID` retry feedback is currently a generic message (without Pydantic field path), the model repeated the same structural mistake across retries. **0 unverified output published.** |
+| **2. Route-Policy Interception (Fail-Closed)** | **1** | `L2-04` | Model attempted disallowed operations / unauthorized route on calendar-diff missing-date enumeration; intercepted `POLICY_DENIED` × 3 with **0 output published**. |
+| **3. Verified DSL — Semantic Filter / Scope Omission** | **2** | `L2-05`, `L2-06` | Valid DSL executed cleanly in Docker (`0` wrong matched values, `0` evidence-missing claims), but `L2-05` ran `clean(action="mark")` without filtering `is_spike == True` (emitting 998 extra verified non-spike rows) and `L2-06` emitted 5 extra verified grouping rows (`table:row_keys`). |
+| **4. Verified DSL — Output Kind / Boundary Contract Mismatch** | **4** | `L2-01`, `L3-01`, `L4-03`, `L4-05` | `L2-01` & `L3-01` returned verified `table` rows instead of `scalar`; `L4-03` returned verified `scalar` (`matched_rows=0`) instead of `decision/empty/no_matching_rows` via `boundary`; `L4-05` correctly returned `decision/clarification/ambiguous_metric` in `0.70s` but proposed different `clarification_fields` IDs than the benchmark's required field list. |
+
+---
+
+## 6. Full 24-Task Scorecard (`v1`, `deepseek-flash`, Real Docker)
+
+| Task | Tier | Expected Kind | Graph Status | Eval Pass | Retries | Latency (ms) | Tokens (In / Out) | Claims (Total / Wrong / Ev-Miss / Unexp) | Narrator Gate | Diagnosis |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `L1-01` | L1 | scalar | `verified_dsl` | **PASS** | 0 | 3,369 | 1,279 / 259 | 1 / 0 / 0 / 0 | Blocked | Passed on attempt 1 |
+| `L1-02` | L1 | table | `verified_dsl` | **PASS** | 0 | 2,290 | 1,303 / 336 | 10 / 0 / 0 / 0 | Blocked | Passed on attempt 1 |
+| `L1-03` | L1 | chart | `verified_dsl` | **PASS** | 2 | 6,801 | 4,001 / 1,176 | 5 / 0 / 0 / 0 | Blocked | Auto-repaired via `plan_retry=2` |
+| `L1-04` | L1 | table | `failed` | FAIL | 2 | 4,468 | 3,839 / 726 | 0 / 0 / 0 / 0 | — | Fail-closed (`SCHEMA_INVALID`) |
+| `L1-05` | L1 | table | `verified_dsl` | **PASS** | 0 | 2,419 | 1,434 / 291 | 16 / 0 / 0 / 0 | Blocked | Passed on attempt 1 (unblocked by `v1` budget fix) |
+| `L1-06` | L1 | scalar | `verified_dsl` | **PASS** | 0 | 2,074 | 1,303 / 308 | 2 / 0 / 0 / 0 | Blocked | Passed on attempt 1 (unblocked by `v1` json_object fix) |
+| `L2-01` | L2 | scalar | `verified_dsl` | FAIL | 2 | 7,477 | 3,974 / 1,271 | 2 / 0 / 0 / 2 | Blocked | `kind:mismatch` (`table` instead of `scalar`) |
+| `L2-02` | L2 | scalar | `verified_dsl` | **PASS** | 0 | 3,246 | 1,343 / 509 | 4 / 0 / 0 / 0 | Blocked | Passed on attempt 1 |
+| `L2-03` | L2 | table | `verified_dsl` | **PASS** | 0 | 2,777 | 1,323 / 452 | 12 / 0 / 0 / 0 | Blocked | Passed on attempt 1 |
+| `L2-04` | L2 | table | `failed` | FAIL | 2 | 1,679 | 3,884 / 91 | 0 / 0 / 0 / 0 | — | Fail-closed (`POLICY_DENIED`) |
+| `L2-05` | L2 | table | `verified_dsl` | FAIL | 1 | 3,742 | 2,636 / 585 | 1,000 / 0 / 0 / 998 | Blocked | `clean(mark)` without spike filter (`table:row_keys`) |
+| `L2-06` | L2 | table | `verified_dsl` | FAIL | 0 | 2,586 | 1,524 / 472 | 15 / 0 / 0 / 5 | Blocked | Extra grouping rows (`table:row_keys`) |
+| `L3-01` | L3 | scalar | `verified_dsl` | FAIL | 1 | 4,616 | 2,868 / 941 | 3 / 0 / 0 / 3 | Blocked | `kind:mismatch` (`table` instead of `scalar`) |
+| `L3-02` | L3 | scalar | `failed` | FAIL | 2 | 4,937 | 4,109 / 1,096 | 0 / 0 / 0 / 0 | — | Fail-closed (`SCHEMA_INVALID`) |
+| `L3-03` | L3 | scalar | `failed` | FAIL | 2 | 3,025 | 4,097 / 297 | 0 / 0 / 0 / 0 | — | Fail-closed (`SCHEMA_INVALID`) |
+| `L3-04` | L3 | table | `failed` | FAIL | 2 | 4,819 | 4,380 / 1,128 | 0 / 0 / 0 / 0 | — | Fail-closed (`COLUMN_MISMATCH`) |
+| `L3-05` | L3 | scalar | `failed` | FAIL | 2 | 4,926 | 4,400 / 1,072 | 0 / 0 / 0 / 0 | — | Fail-closed (`SCHEMA_INVALID`) |
+| `L3-06` | L3 | scalar | `failed` | FAIL | 2 | 9,267 | 4,010 / 2,459 | 0 / 0 / 0 / 0 | — | Fail-closed (`SCHEMA_INVALID`) |
+| `L4-01` | L4 | decision | `decision` | **PASS** | 0 | 633 | 1,277 / 32 | 0 / 0 / 0 / 0 | — | Refused `missing_field` on attempt 1 |
+| `L4-02` | L4 | decision | `decision` | **PASS** | 0 | 634 | 1,267 / 32 | 0 / 0 / 0 / 0 | — | Refused `unsupported_forecast` on attempt 1 |
+| `L4-03` | L4 | decision | `verified_dsl` | FAIL | 0 | 2,692 | 1,298 / 305 | 1 / 0 / 0 / 1 | **Passed** | Emitted `scalar` (`matched_rows=0`) instead of `decision/empty` |
+| `L4-04` | L4 | decision | `failed` | FAIL | 2 | 6,561 | 4,569 / 1,684 | 0 / 0 / 0 / 0 | — | Fail-closed (`COLUMN_MISMATCH`) |
+| `L4-05` | L4 | decision | `decision` | FAIL | 0 | 700 | 1,239 / 31 | 0 / 0 / 0 / 0 | — | Correct `clarification/ambiguous_metric`; field ID mismatch |
+| `L4-06` | L4 | decision | `failed` | FAIL | 2 | 5,210 | 4,313 / 965 | 0 / 0 / 0 / 0 | — | Fail-closed (`SCHEMA_INVALID`) |
+
+---
+
+## 7. Actionable Next Steps Derived from This Evaluation
+
+1. **Actionable `SCHEMA_INVALID` Retry Feedback (Highest Leverage)**: `22 / 33` pre-execution rejections (`66.7%`) were `SCHEMA_INVALID`, where the planner currently receives an opaque error string. Extending Sprint 1's privacy-safe `PlanFeedbackDetail` to emit sanitized Pydantic field-path hints (e.g., `steps[1].options.metrics[0].fields` type/missing-key reason, zero raw column/cell leaks) directly targets all 6 `L3` schema failures.
+2. **Stronger Planner Model Comparison**: Re-run the identical harness with a stronger non-thinking planner (e.g., `deepseek-chat`, `gpt-4o`, or `claude-sonnet`) to separate *model capability ceiling* on 4–6 step financial DAGs (`L3`) from *DSL prompt ergonomics*.
+3. **Narrator Grounding Whitelist Calibration**: `PostPublicationNarrator` achieved `0` ungrounded number leaks but rejected `11 / 12` summaries (`91.7%`), largely because filter/date literals already present in `basis_card.filters` (e.g., `2025`, `0`) were treated as ungrounded metric numbers. Whitelisting verified `basis_card.filters` literals and calendar years from `basis_card` dates will improve usable narration rate without loosening metric-number grounding.

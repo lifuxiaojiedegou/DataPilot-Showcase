@@ -114,6 +114,8 @@ class OpenAICompatibleCodegen(_Provider):
         except LlmResponseFormatError:
             # Map malformed JSON responses into the bounded SCHEMA_INVALID self-heal path.
             return Candidate.model_validate({})
+        if payload.get("type") == "json_object" and "python" in payload:
+            payload.pop("type", None)
         source = payload.get("python")
         if isinstance(source, str) and not source.strip():
             payload["python"] = ""

@@ -505,3 +505,71 @@ def test_codegen_malformed_json_enters_self_heal_instead_of_provider_error(harne
         assert detail["manifest"]["metrics"][0]["canonical_value"] == "18"
     assert len(calls) == 3
     _assert_usage(store, run["run_id"], ["PLAN", "CODEGEN", "SELF_HEAL"])
+
+
+def test_provider_json_object_wrapper_key_is_stripped_for_planner_and_codegen(harness):
+    create, store, calls, _ = harness
+
+    def respond(body, data):
+        if body["model"] == "test-plan":
+            return {"type": "json_object", **_python_intent(data["python_approval_id"])}
+        return {"type": "json_object", "python": PYTHON_CODE}
+
+    with TestClient(create(respond)) as client:
+        _, headers = _upload_custom(client)
+        run = _ok(_submit(client, headers, "Compute the range of amount via Python.", ["custom_sales"],
+                          authorize_python=True), 202)
+        detail = _assert_published(client, headers, run["run_id"], "sandbox_audited")
+        assert detail["manifest"]["metrics"][0]["canonical_value"] == "18"
+    assert len(calls) == 2
+    _assert_usage(store, run["run_id"], ["PLAN", "CODEGEN"])
+
+
+def test_two_table_financial_prompt_stays_within_rfc_6000_byte_cap():
+    settings = LlmSettings(
+        enabled=True,
+        base_url="http://127.0.0.1:11434/v1",
+        model="local-plan",
+        narrate=False,
+    )
+    ds_nav = Dataset(id="nav_daily", sha256="a" * 64, sheet=None, parser_profile_id="csv_utf8_v1")
+    ds_fin = Dataset(
+        id="corp_financials", sha256="b" * 64, sheet=None, parser_profile_id="csv_utf8_v1",
+        published_at_column="c03",
+    )
+    nav_cols = [
+        Column(id=f"c{i:02d}", label=name, kind="text", dataset_id="nav_daily", nullable=False, null_count=0, parse_errors=0)
+        for i, name in enumerate(("date", "asset_id", "company_id", "nav", "benchmark_close", "risk_free_daily", "currency"), 1)
+    ]
+    fin_cols = [
+        Column(id=f"c{i:02d}", label=name, kind="decimal", dataset_id="corp_financials", nullable=False, null_count=0, parse_errors=0)
+        for i, name in enumerate((
+            "company_id", "quarter", "published_at", "period_end", "sector", "revenue_cny",
+            "net_income_cny", "operating_cashflow_cny", "total_assets_cny", "total_liabilities_cny",
+            "equity_cny", "currency",
+        ), 1)
+    ]
+    plan_in = PlanIn(
+        ctx=Context(
+            run_id="run_two_table",
+            datasets=[ds_nav, ds_fin],
+            policy_id="m1",
+            remaining_ms=60_000,
+            plan_retry_count=0,
+            heal_count=0,
+        ),
+        question="Match A01 and A02 daily observations to latest published financials within 30 calendar days.",
+        catalog_id="m1",
+        available_columns=nav_cols + fin_cols,
+    )
+    with OpenAICompatibleClient(settings) as client:
+        planner = OpenAICompatiblePlanner(client, settings)
+        serialized = planner.serialized_request_for_budget(plan_in)
+    assert estimate_tokens_upper_bound(serialized) < MAX_CALL_INPUT_TOKENS
+    messages = json.loads(serialized)
+    data = json.loads(messages[1]["content"])
+    assert "python_invariants" not in data
+    assert "python_approval_id" not in data
+    assert data["datasets"][1]["published_at_column"] == "c03"
+    assert len(data["datasets"][0]["columns"]) == 7
+    assert len(data["datasets"][1]["columns"]) == 12
