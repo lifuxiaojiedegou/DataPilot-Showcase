@@ -19,7 +19,7 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from agent_app.budget import offline_model_metadata
-from agent_app.dsl.validator import PlanValidationError, validate_python_intent
+from agent_app.dsl.validator import PlanValidationError, ValidatedPythonIntent, validate_python_intent
 from agent_app.eval_adapter import build_attempt_from_bundle, build_run_entry
 from agent_app.eval_route_b import _APPROVAL, _CODE, _QUESTION, _SCENARIOS, _PortfolioPlanner, _grade_run, _summarize
 from agent_app.graph import m1_graph
@@ -30,7 +30,7 @@ from agent_app.runtime_core.tabular import TabularCell
 from agent_app.sandbox.collector import collect_outputs
 from agent_app.sandbox.executor import RunResult
 from agent_app.sandbox.python_check import PythonShapeError, check_python_candidate
-from agent_app.sandbox.python_runner import make_failure, sanitize_and_fingerprint_error
+from agent_app.sandbox.python_runner import PythonRunOutcome, make_failure, sanitize_and_fingerprint_error
 from agent_app.schemas import (
     Alignment, BasisCard, Candidate, ChartSpec, CodegenIn, CompletedAnswer, Context, Filter, HealIn,
     OutputSpec, PlanDecision, ProfileOut, PythonIntent, ResultField, RunIn,
@@ -38,6 +38,8 @@ from agent_app.schemas import (
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import DatasetRecord, ingest_csv, ingest_dataset
 from agent_app.verify.verifier import VerificationError, _open_audit_source, verify_and_publish_python
+
+from test_m2_formats import _build_xlsx, _inline, _worksheet
 
 
 IMAGE = "sha256:" + "a" * 64
@@ -634,6 +636,98 @@ def test_table_invariants(scenario, invariant, bad_rows, good_rows, header_row):
     assert replay["datasets"][0]["header_row"] == header_row
     assert replay["datasets"][0]["text_columns"] == scenario.record.text_columns
     assert (outcome.bundle.published_dir / "table.json").is_file()
+
+
+@pytest.mark.parametrize("extension", ["csv", "xlsx"])
+@pytest.mark.parametrize("key_type,source_field,key_value", [
+    ("integer", "c01", 123),
+    ("number", "store_id", 123),
+    ("decimal", "store_id", "123"),
+])
+def test_numeric_row_keys_rejected_for_frozen_text(scenario, extension, key_type, source_field, key_value):
+    source = scenario.root / f"stores.{extension}"
+    if extension == "csv":
+        source.write_text("Report\nStore_ID,units\n00123,10\n123,20\n", encoding="utf-8")
+    else:
+        _build_xlsx(source, {"Data": _worksheet(
+            f'<row r="1">{_inline("Report")}</row>',
+            f'<row r="2">{_inline("Store_ID")}{_inline("units")}</row>',
+            f'<row r="3">{_inline("00123")}<c><v>10</v></c></row>',
+            f'<row r="4">{_inline("123")}<c><v>20</v></c></row>',
+        )})
+    record = ingest_dataset(
+        source, scenario.store, scenario.root / "inputs", session_id="session", dataset_id="stores",
+        header_row=2, text_columns=["c01"],
+    )
+    profile = ProfileOut.model_validate(profile_dataset_path(
+        record.stored_path, dataset_id=record.dataset_id, profile_id="profile_stores",
+        parser_profile_id=record.parser_profile_id, header_row=record.header_row, text_columns=record.text_columns,
+    ))
+    assert profile.columns[0].kind == "text"
+    profiles = {record.dataset_id: profile}
+    scenario.record = record
+
+    plan = intent("row_keys_in_source", table=True)
+    plan.result.fields[0] = ResultField(
+        field="store_id", source_field=source_field, type=key_type, unit=None, nullable=False,
+    )
+    plan.result.key_columns = ["store_id"]
+    with pytest.raises(PlanValidationError, match="Text key column") as validation:
+        validate_python_intent(plan, ctx=scenario.context(), profiles=profiles, authorized_python_approvals=APPROVALS)
+    assert validation.value.code == "SCHEMA_INVALID"
+
+    # Bypass plan validation to exercise the independent publication check.
+    plan_json = json.dumps(plan.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    plan_hash = sha256(plan_json.encode("utf-8")).hexdigest()
+    validated = ValidatedPythonIntent(plan, plan_hash, plan.basis_card, (record.dataset_id,), tuple(plan.invariants))
+    output_dir = scenario.root / "fake-output"
+    output_dir.mkdir()
+    summary = {"kind": "table", "status": "ok", "total_rows": 1, "truncated": False}
+    (output_dir / "result.json").write_text(json.dumps({"output": summary}), encoding="utf-8")
+    (output_dir / "table.json").write_text(json.dumps({
+        "columns": {"store_id": {"type": key_type}, "value": {"type": "decimal", "unit": "count"}},
+        "key_columns": ["store_id"], "units": {"value": "count"}, "total_rows": 1, "truncated": False,
+        "rows": [{"store_id": key_value, "value": "30"}],
+    }), encoding="utf-8")
+    def _make_running(run_id: str) -> PythonRunOutcome:
+        scenario.store.start_run_attempt(run_id, session_id="session", dataset_id=record.dataset_id,
+                                         dataset_version=record.version)
+        return PythonRunOutcome(
+            run_id=run_id, attempt=1, image_digest=IMAGE, outputs=collect_outputs(output_dir, scenario.root),
+            elapsed_ms=0, container_start_ms=0, exec_ms=0, collect_ms=0, cleanup_ms=0, plan_sha256=plan_hash,
+            code_sha256="a" * 64, code_id="code_" + "a" * 16, dataset_identities=((record.dataset, record.version),),
+            exit_code=0,
+        )
+
+    with pytest.raises(VerificationError, match="Text key column cannot be audited") as verification:
+        verify_and_publish_python(
+            _make_running("run_numeric_key"), validated=validated, profiles=profiles, dataset_records=[record],
+            store=scenario.store, inputs_root=scenario.root / "inputs", published_root=scenario.root / "published",
+            executor=scenario.executor, image_id=IMAGE,
+        )
+    assert verification.value.code == "INVARIANT_VIOLATION"
+
+    # Direct publication omitting optional profiles must also refuse numeric audit of text keys.
+    with pytest.raises(VerificationError, match="Text key column|frozen dataset profile") as without_profiles:
+        verify_and_publish_python(
+            _make_running("run_numeric_key_no_profiles"), validated=validated, profiles=None,
+            dataset_records=[record], store=scenario.store, inputs_root=scenario.root / "inputs",
+            published_root=scenario.root / "published", executor=scenario.executor, image_id=IMAGE,
+        )
+    assert without_profiles.value.code == "INVARIANT_VIOLATION"
+
+    scenario.store.put_cached_profile(
+        record.sha256, profile.model_dump_json(), sheet=record.sheet,
+        parser_profile_id=record.parser_profile_id,
+        profile_version=profile_cache_version(record.header_row, record.text_columns),
+    )
+    with pytest.raises(VerificationError, match="Text key column cannot be audited") as from_cache:
+        verify_and_publish_python(
+            _make_running("run_numeric_key_from_cache"), validated=validated, profiles=None,
+            dataset_records=[record], store=scenario.store, inputs_root=scenario.root / "inputs",
+            published_root=scenario.root / "published", executor=scenario.executor, image_id=IMAGE,
+        )
+    assert from_cache.value.code == "INVARIANT_VIOLATION"
 
 
 @pytest.mark.parametrize("invariant,invalid,valid", [

@@ -10,9 +10,10 @@ from math import isfinite
 from typing import Literal
 
 from agent_app.runtime_core.metrics import METRIC_REGISTRY, metric_output_kind
+from agent_app.runtime_core.tabular import NUMERIC_KEY_TYPES
 from agent_app.schemas import (
-    Alignment, BasisCard, BoundaryAnswer, BoundaryDetails, BoundaryPair, BoundaryRule, Calendar,
-    Context, Filter, Kind, OutputSpec, PerItemFilter, PlanOut, ProfileOut, PythonIntent, Step, TerminalDecision,
+    Alignment, BasisCard, BoundaryAnswer, BoundaryDetails, BoundaryPair, BoundaryRule, Calendar, Context, Filter,
+    Kind, OutputSpec, PerItemFilter, PlanOut, ProfileOut, PythonIntent, ResultField, Step, TerminalDecision,
 )
 
 _NUMERIC_KINDS = {"integer", "decimal"}
@@ -90,6 +91,13 @@ class ValidatedPythonIntent:
     invariants: tuple[str, ...]
 
 
+def is_numeric_key_for_text_column(field: ResultField, profile: ProfileOut) -> bool:
+    return field.type in NUMERIC_KEY_TYPES and any(
+        column.kind == "text" and field.source_field in (column.id, column.label.strip().casefold())
+        for column in profile.columns
+    )
+
+
 def _validate_python_output(result: OutputSpec) -> None:
     if result.kind == "decision":
         raise PlanValidationError("SCHEMA_INVALID", "Python requires scalar, table, or chart output")
@@ -139,7 +147,15 @@ def validate_python_intent(
         raise PlanValidationError("POLICY_DENIED", "Python intent declares an unregistered invariant")
     if set(dataset_ids) != profiles.keys():
         raise PlanValidationError("SCHEMA_INVALID", "An authorized dataset is missing its profile")
-    _validate_python_output(intent.result)
+    result = intent.result
+    _validate_python_output(result)
+    source_profiles = (profiles[result.source],) if result.source in profiles else profiles.values()
+    if any(
+        is_numeric_key_for_text_column(field, profile)
+        for field in result.fields if field.field in result.key_columns
+        for profile in source_profiles
+    ):
+        raise PlanValidationError("SCHEMA_INVALID", "Text key column cannot be declared as a numeric key")
     basis = intent.basis_card
     alignment = basis.alignment
     if alignment is not None and any(

@@ -136,7 +136,10 @@ export default function App() {
   const [cancelingRunId, setCancelingRunId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [profilingId, setProfilingId] = useState<string | null>(null);
-  const [previewDatasetTarget, setPreviewDatasetTarget] = useState<DatasetView | null>(null);
+  const [previewDatasetTarget, setPreviewDatasetTarget] = useState<{
+    sessionId: string;
+    dataset: DatasetView;
+  } | null>(null);
   const [deletingSessionId, setDeletingSessionId] = useState<string | null>(null);
 
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -555,6 +558,7 @@ export default function App() {
     setLiveEvents([]);
     setRunDetails({});
     setEvidenceCtx(null);
+    setPreviewDatasetTarget(null);
     setReturnFocusTarget(null);
     setRightDrawer({ kind: 'none' });
     setErrorBanner(null);
@@ -743,17 +747,18 @@ export default function App() {
   };
 
   const handlePreviewDataset = async (
+    expectedSessionId: string,
     datasetId: string,
     opts: { parser_profile_id?: string; sheet?: string | null; max_rows?: number },
   ): Promise<DatasetPreviewResponse> => {
-    const targetSid = sessionId;
-    if (!targetSid) {
-      throw new Error('当前没有活动会话');
+    if (!expectedSessionId || activeSessionIdRef.current !== expectedSessionId) {
+      throw new Error('会话已切换，预览已取消');
     }
-    return previewDataset(targetSid, datasetId, opts);
+    return previewDataset(expectedSessionId, datasetId, opts);
   };
 
   const handleApplyDatasetOptions = async (
+    expectedSessionId: string,
     datasetId: string,
     opts: {
       parser_profile_id?: string;
@@ -763,14 +768,13 @@ export default function App() {
       auto_profile: boolean;
     },
   ): Promise<{ dataset: DatasetView; profile: ProfileOut | null }> => {
-    const targetSid = sessionId;
     const epoch = sessionEpochRef.current;
-    if (!targetSid) {
-      throw new Error('当前没有活动会话');
+    if (!expectedSessionId || activeSessionIdRef.current !== expectedSessionId) {
+      throw new Error('会话已切换，已取消应用更改');
     }
-    const res = await updateDatasetOptions(targetSid, datasetId, opts);
-    if (activeSessionIdRef.current === targetSid && sessionEpochRef.current === epoch) {
-      await refreshSession(targetSid);
+    const res = await updateDatasetOptions(expectedSessionId, datasetId, opts);
+    if (activeSessionIdRef.current === expectedSessionId && sessionEpochRef.current === epoch) {
+      await refreshSession(expectedSessionId);
       const profileSummary = res.profile
         ? `${res.profile.columns.length} 列、${res.profile.row_count} 条数据`
         : `第 ${res.dataset.header_row ?? opts.header_row} 行作为列名`;
@@ -1332,18 +1336,24 @@ export default function App() {
             onToggleSelectDataset={handleToggleDatasetSelection}
             onUploadFile={handleUploadFile}
             onProfileDataset={handleProfileDataset}
-            onOpenPreviewDataset={(ds) => setPreviewDatasetTarget(ds)}
+            onOpenPreviewDataset={(ds) => {
+              if (sessionId) {
+                setPreviewDatasetTarget({ sessionId, dataset: ds });
+              }
+            }}
             onDeleteDataset={handleDeleteDataset}
             onLoadScenario={handleLoadScenario}
           />
         )}
       </div>
 
-      {previewDatasetTarget && (
+      {previewDatasetTarget && previewDatasetTarget.sessionId === sessionId && (
         <ImportPreviewModal
+          key={`${previewDatasetTarget.sessionId}:${previewDatasetTarget.dataset.dataset_id}:${previewDatasetTarget.dataset.version}`}
+          sessionId={previewDatasetTarget.sessionId}
           dataset={
-            datasets.find((d) => d.dataset_id === previewDatasetTarget.dataset_id) ??
-            previewDatasetTarget
+            datasets.find((d) => d.dataset_id === previewDatasetTarget.dataset.dataset_id) ??
+            previewDatasetTarget.dataset
           }
           busy={isBusy}
           onClose={() => setPreviewDatasetTarget(null)}

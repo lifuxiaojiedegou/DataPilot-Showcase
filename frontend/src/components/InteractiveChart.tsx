@@ -2,9 +2,12 @@ import { useMemo, useState } from 'react';
 import { ArrowDownWideNarrow, ArrowUpNarrowWide, Download, Image, ListOrdered } from 'lucide-react';
 import type { PlotDataArtifact } from '../types';
 import {
+  type CanonicalDecimal,
+  compareCanonicalDecimals,
   formatExactNumber,
   formatWanNumber,
   isMonetaryColumn,
+  parseCanonicalDecimal,
   parseNumericValue,
 } from '../utils';
 
@@ -23,6 +26,7 @@ interface ChartPoint {
   index: number;
   label: string;
   rawValue: unknown;
+  decimal: CanonicalDecimal;
   value: number;
 }
 
@@ -52,20 +56,32 @@ export default function InteractiveChart({
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
 
   const parsedPoints = useMemo<ChartPoint[]>(() => {
-    if (!plotData || plotData.type !== 'bar' || !Array.isArray(plotData.points)) {
+    if (
+      !plotData ||
+      typeof plotData !== 'object' ||
+      plotData.type !== 'bar' ||
+      typeof plotData.x !== 'string' ||
+      typeof plotData.y !== 'string' ||
+      !Array.isArray(plotData.points)
+    ) {
       return [];
     }
     const items: ChartPoint[] = [];
     for (let i = 0; i < plotData.points.length; i += 1) {
       const pt = plotData.points[i];
+      if (!pt || typeof pt !== 'object' || Array.isArray(pt)) {
+        return [];
+      }
       const rawVal = pt[plotData.y];
+      const decimal = parseCanonicalDecimal(rawVal);
       const num = parseNumericValue(rawVal);
-      if (num === null) return [];
+      if (!decimal || num === null) return [];
       const rawLabel = pt[plotData.x];
       items.push({
         index: i,
         label: rawLabel === null || rawLabel === undefined ? '（空）' : String(rawLabel),
         rawValue: rawVal,
+        decimal,
         value: num,
       });
     }
@@ -77,9 +93,13 @@ export default function InteractiveChart({
 
   const sortedPoints = useMemo(() => {
     if (sortMode === 'original') return parsedPoints;
-    return [...parsedPoints].sort((a, b) =>
-      sortMode === 'desc' ? b.value - a.value : a.value - b.value,
-    );
+    return [...parsedPoints].sort((a, b) => {
+      const cmp = compareCanonicalDecimals(a.decimal, b.decimal);
+      if (cmp !== 0) {
+        return sortMode === 'desc' ? -cmp : cmp;
+      }
+      return a.index - b.index;
+    });
   }, [parsedPoints, sortMode]);
 
   const useWan = useMemo(() => {

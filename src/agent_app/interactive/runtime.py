@@ -5,7 +5,7 @@ import json
 import sqlite3
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -200,6 +200,7 @@ class InteractiveRuntime:
         self._closed = False
         self._lifecycle = Lock()
         self._control = Lock()
+        self._options_locks: dict[tuple[str, str], tuple[Lock, int]] = {}
         self._command_lock = Lock()
         self._events = Condition()
         self._active: _Job | None = None
@@ -226,6 +227,23 @@ class InteractiveRuntime:
 
     def slot_status(self) -> tuple[bool, str | None]:
         return self.execution_slot.status()
+
+    @contextmanager
+    def dataset_options_lock(self, session_id: str, dataset_id: str) -> Iterator[None]:
+        key = (session_id, dataset_id)
+        with self._control:
+            lock, users = self._options_locks[key] if key in self._options_locks else (Lock(), 0)
+            self._options_locks[key] = (lock, users + 1)
+        try:
+            with lock:
+                yield
+        finally:
+            with self._control:
+                _, users = self._options_locks[key]
+                if users == 1:
+                    del self._options_locks[key]
+                else:
+                    self._options_locks[key] = (lock, users - 1)
 
     def finish_profile(self, lease: SlotLease, *, cleanup_confirmed: bool) -> None:
         with self._control:

@@ -11,7 +11,7 @@ import sqlite3
 from typing import TypedDict, Unpack
 from uuid import uuid4
 
-from agent_app.runtime_core.profile import normalize_text_columns
+from agent_app.runtime_core.profile import PROFILE_VERSION, normalize_text_columns, profile_cache_version
 from agent_app.runtime_core.tabular import validate_header_row
 from agent_app.schemas import Dataset
 
@@ -635,6 +635,7 @@ class RunStore:
         prepare_snapshot: Callable[[], None] | None = None,
         require_session: bool = False,
         expected_version: int | None = None,
+        profile_json: str | None = None,
     ) -> int:
         validate_header_row(header_row)
         text_columns_json = json.dumps(list(normalize_text_columns(text_columns)), separators=(",", ":"))
@@ -667,6 +668,11 @@ class RunStore:
             ).fetchone()
             if row is None:
                 raise DatasetInUseError("Dataset version changed while updating import options")
+            if profile_json is not None:
+                self._put_cached_profile(
+                    connection, sha256, profile_json, sheet, parser_profile_id,
+                    profile_cache_version(header_row, text_columns),
+                )
             return row["version"]
 
     def cleanup_unreferenced_snapshot(self, stored_path: Path, *, sha256: str | None = None) -> None:
@@ -834,7 +840,7 @@ class RunStore:
         *,
         sheet: str | None = None,
         parser_profile_id: str = "csv_utf8_v1",
-        profile_version: str = "v1",
+        profile_version: str = PROFILE_VERSION,
     ) -> str | None:
         sheet_key = "" if sheet is None else f":{sheet}"
         with self._connect() as connection:
@@ -847,6 +853,22 @@ class RunStore:
             ).fetchone()
             return row["profile_json"] if row is not None else None
 
+    def get_cached_profile_for_header(self, dataset: Dataset) -> str | None:
+        version = profile_cache_version(dataset.header_row)
+        prefix = f"{PROFILE_VERSION}:h{dataset.header_row}:t"
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT profile_json FROM profile_cache
+                WHERE sha256 = ? AND sheet_key = ? AND parser_profile_id = ?
+                  AND (profile_version = ? OR profile_version GLOB ?)
+                LIMIT 1
+                """,
+                (dataset.sha256, "" if dataset.sheet is None else f":{dataset.sheet}",
+                 dataset.parser_profile_id, version, f"{prefix}*"),
+            ).fetchone()
+            return row["profile_json"] if row is not None else None
+
     def put_cached_profile(
         self,
         sha256: str,
@@ -854,20 +876,27 @@ class RunStore:
         *,
         sheet: str | None = None,
         parser_profile_id: str = "csv_utf8_v1",
-        profile_version: str = "v1",
+        profile_version: str = PROFILE_VERSION,
     ) -> None:
-        sheet_key = "" if sheet is None else f":{sheet}"
         with self._connect() as connection:
-            connection.execute(
-                """
-                INSERT INTO profile_cache (
-                    sha256, sheet_key, parser_profile_id, profile_version, profile_json, created_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT (sha256, sheet_key, parser_profile_id, profile_version)
-                DO UPDATE SET profile_json = excluded.profile_json, created_at_utc = excluded.created_at_utc
-                """,
-                (sha256, sheet_key, parser_profile_id, profile_version, profile_json, _utc_now()),
-            )
+            self._put_cached_profile(connection, sha256, profile_json, sheet, parser_profile_id, profile_version)
+
+    @staticmethod
+    def _put_cached_profile(
+        connection: sqlite3.Connection, sha256: str, profile_json: str, sheet: str | None,
+        parser_profile_id: str, profile_version: str,
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO profile_cache (
+                sha256, sheet_key, parser_profile_id, profile_version, profile_json, created_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (sha256, sheet_key, parser_profile_id, profile_version)
+            DO UPDATE SET profile_json = excluded.profile_json, created_at_utc = excluded.created_at_utc
+            """,
+            (sha256, "" if sheet is None else f":{sheet}", parser_profile_id,
+             profile_version, profile_json, _utc_now()),
+        )
 
     def create_run(
         self,

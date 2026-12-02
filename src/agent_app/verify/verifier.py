@@ -22,15 +22,16 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import ValidationError
 
 from agent_app.config import INPUT_MAX_BYTES, TIMEOUT_PROFILE_SEC
-from agent_app.dsl.validator import ValidatedPlan, ValidatedPythonIntent
+from agent_app.dsl.validator import ValidatedPlan, ValidatedPythonIntent, is_numeric_key_for_text_column
 from agent_app.runtime_core.dsl_engine import (
     DSL_ENGINE_VERSION, _is_row_preserving_post_aggregate, _match_coverage,
     reachable_source_ids, timestamp_sort_key,
 )
 from agent_app.runtime_core.metrics import METRIC_REGISTRY
+from agent_app.runtime_core.profile import profile_cache_version
 from agent_app.runtime_core.tabular import (
-    MAX_ROWS, SUPPORTED_PARSER_PROFILES, XLSX_PARSER_PROFILES, TabularInputError, TabularLimitError,
-    iter_tabular_rows, result_key, source_column, source_key, source_value,
+    MAX_ROWS, NUMERIC_KEY_TYPES, SUPPORTED_PARSER_PROFILES, XLSX_PARSER_PROFILES, TabularInputError,
+    TabularLimitError, iter_tabular_rows, result_key, source_column, source_key, source_value,
 )
 from agent_app.sandbox.collector import CollectedOutput, OutputRejected, _parse_json, _verify_png
 from agent_app.sandbox.dsl_runner import DslRunOutcome
@@ -1230,16 +1231,35 @@ def _run_xlsx_audit(
 def _audit_source_keys(
     spec: OutputSpec, table: dict | None, records: Sequence[DatasetRecord],
     open_source: Callable, audit_xlsx_source: Callable, check_budget: Callable[[], None] | None,
+    profiles: Mapping[str, ProfileOut],
 ) -> None:
     if table is None:
         raise VerificationError("INVARIANT_VIOLATION", "row_keys_in_source requires a table")
     fields = {field.field: field for field in spec.fields}
     keys = [fields[name] for name in spec.key_columns]
+    source_records = [record for record in records if record.dataset_id == spec.source] or records
+    for record in source_records:
+        profile = profiles.get(record.dataset_id)
+        for field in keys:
+            if field.type not in NUMERIC_KEY_TYPES:
+                continue
+            if field.source_field in record.text_columns:
+                raise VerificationError(
+                    "INVARIANT_VIOLATION", "Text key column cannot be audited as a numeric key",
+                )
+            if profile is None:
+                raise VerificationError(
+                    "INVARIANT_VIOLATION", "Numeric key audit requires the frozen dataset profile",
+                )
+            if is_numeric_key_for_text_column(field, profile):
+                raise VerificationError(
+                    "INVARIANT_VIOLATION", "Text key column cannot be audited as a numeric key",
+                )
     remaining = {
         tuple(result_key(row[field.field], field.type) for field in keys): row
         for row in table["rows"]
     }
-    for record in records:
+    for record in source_records:
         if not remaining:
             break
         if record.parser_profile_id in XLSX_PARSER_PROFILES:
@@ -1627,7 +1647,7 @@ def _audit_python_invariants(
         if check_budget is not None:
             check_budget()
         if name == "row_keys_in_source":
-            _audit_source_keys(spec, table, records, open_source, audit_xlsx_source, check_budget)
+            _audit_source_keys(spec, table, records, open_source, audit_xlsx_source, check_budget, profiles)
         elif name == "published_at_alignment":
             _audit_disclosures(
                 disclosures, validated, table, chart, records, open_source, audit_xlsx_source, check_budget, profiles,
@@ -1812,10 +1832,22 @@ def verify_and_publish_python(
                 on_audit_container,
             )
 
+        resolved_profiles: dict[str, ProfileOut] = dict(profiles) if profiles else {}
+        for record in dataset_records:
+            if record.dataset_id in resolved_profiles:
+                continue
+            cached = store.get_cached_profile(
+                record.sha256, sheet=record.sheet, parser_profile_id=record.parser_profile_id,
+                profile_version=profile_cache_version(record.header_row, record.text_columns),
+            )
+            if cached is not None:
+                with suppress(ValidationError):
+                    resolved_profiles[record.dataset_id] = ProfileOut.model_validate_json(cached)
+
         _audit_python_invariants(
             validated, scalar=scalar, table=table, chart=chart, disclosures=disclosures,
             records=dataset_records, open_source=open_source, check_budget=check_budget,
-            audit_xlsx_source=audit_xlsx_source, profiles=profiles or {},
+            audit_xlsx_source=audit_xlsx_source, profiles=resolved_profiles,
         )
         if chart is not None:
             outputs["chart.png"] = png = _render_verified_chart(

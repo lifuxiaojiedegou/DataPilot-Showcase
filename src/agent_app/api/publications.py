@@ -188,6 +188,13 @@ def _column_labels(store: RunStore, datasets: list[DatasetPointer]) -> dict[str,
             profile_version=profile_cache_version(dataset.header_row, dataset.text_columns),
         )
         if cached is None:
+            cached = store.get_cached_profile(
+                dataset.sha256, sheet=dataset.sheet, parser_profile_id=dataset.parser_profile_id,
+                profile_version=profile_cache_version(
+                    dataset.header_row, dataset.text_columns, base_version="v1",
+                ),
+            )
+        if cached is None:
             continue
         try:
             profile = ProfileOut.model_validate_json(cached)

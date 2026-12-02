@@ -11,6 +11,7 @@ from agent_app.planner.fixtures import (
     M3FixturePlanner, _L2_QUESTIONS, _L3_QUESTIONS, _L4_QUESTIONS, _QUESTIONS,
     _aggregate, _count, _dataset_for_layout, _field, _finish_plan, _normalize_question, _refund,
 )
+from agent_app.runtime_core.tabular import CSV_PARSER_PROFILES
 from agent_app.schemas import (
     BasisCard, BoundaryPair, Calendar, Candidate, Cleaning, CodegenIn, Deduplication,
     FillRule, Filter, HealIn, MetricCall, Options, OutputSpec, PlanDecision, PlanIn,
@@ -191,8 +192,10 @@ class InteractiveDemoPlanner(M3FixturePlanner):
     @staticmethod
     def _python_intent(plan_in: PlanIn, approvals: frozenset[str]) -> PythonIntent:
         dataset_id = _dataset_for_layout(_ORDERS_LAYOUT, plan_in) if approvals else "orders"
-        if approvals and next(dataset for dataset in plan_in.ctx.datasets if dataset.id == dataset_id).parser_profile_id != "csv_utf8_v1":
-            raise PlanValidationError("INPUT_INVALID", "This Python demo uses a UTF-8 CSV dataset")
+        if approvals:
+            dataset = next(dataset for dataset in plan_in.ctx.datasets if dataset.id == dataset_id)
+            if dataset.parser_profile_id not in CSV_PARSER_PROFILES:
+                raise PlanValidationError("INPUT_INVALID", "This Python demo uses a CSV dataset")
         # Let the graph apply its standard approval check before CODEGEN.
         return PythonIntent(
             route="python", goal=_PYTHON_QUESTION, outside_dsl_reason=_PYTHON_STATISTIC,
@@ -208,14 +211,24 @@ class InteractiveDemoPlanner(M3FixturePlanner):
 
 
 _PYTHON_CODE = """\
-import csv
 import json
 from decimal import Decimal
 from statistics import median
+from runtime_core.tabular import iter_tabular_rows, source_column, source_value
 
 def run(in_dir, out_dir, context):
-    with (in_dir / {filename!r}).open(encoding='utf-8-sig', newline='') as source:
-        amounts = [Decimal(row['amount_cny']) for row in csv.DictReader(source) if row['amount_cny'].strip()]
+    dataset = next(dataset for dataset in context['datasets'] if dataset['id'] == {dataset_id!r})
+    rows = iter_tabular_rows(
+        in_dir / (dataset['id'] + '.csv'),
+        parser_profile_id=dataset['parser_profile_id'],
+        header_row=dataset.get('header_row', 1),
+    )
+    amount_column = source_column(next(rows), 'c06')
+    amounts = []
+    for row in rows:
+        value = source_value(row, amount_column)
+        if value is not None and value.strip():
+            amounts.append(Decimal(value))
     center = median(amounts)
     deviation = median([abs(amount - center) for amount in amounts])
     output = {{'kind': 'scalar', 'status': 'ok', 'fields': {{
@@ -235,7 +248,7 @@ class InteractiveDemoCodegen:
             dataset.id for dataset in codegen_in.ctx.datasets
         }:
             raise ValueError("No Python fixture matches the intent")
-        return Candidate(python=_PYTHON_CODE.format(filename=f"{intent.result.source}.csv"))
+        return Candidate(python=_PYTHON_CODE.format(dataset_id=intent.result.source))
 
     @staticmethod
     def heal_code(heal_in: HealIn) -> Candidate:

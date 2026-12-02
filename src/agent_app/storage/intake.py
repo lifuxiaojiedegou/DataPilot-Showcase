@@ -16,12 +16,12 @@ from types import EllipsisType
 from pydantic import ValidationError
 
 from agent_app import config
-from agent_app.runtime_core.profile import ProfileInputError, normalize_text_columns
+from agent_app.runtime_core.profile import ProfileInputError, normalize_text_columns, validate_text_column_overrides
 from agent_app.runtime_core.tabular import (
     CSV_PARSER_PROFILES, XLSX_PARSER_PROFILES, TabularInputError, validate_header_row,
 )
 from agent_app.sandbox.collector import is_link_or_reparse
-from agent_app.schemas import Dataset, FailureCode
+from agent_app.schemas import Dataset, FailureCode, ProfileOut
 from agent_app.storage.db import RunStore
 
 _CHUNK_SIZE = 64 * 1024
@@ -324,7 +324,7 @@ def load_authorized_dataset_bytes(
     return record, _read_snapshot(record.stored_path, record.sha256, record.byte_size, inputs_root=inputs_root)
 
 
-def register_dataset_options(
+def prepare_dataset_options(
     store: RunStore,
     *,
     session_id: str,
@@ -353,9 +353,28 @@ def register_dataset_options(
         )
     except ValidationError as exc:
         raise IntakeError("INPUT_INVALID", "Invalid dataset import options") from exc
+    return DatasetRecord(dataset, current.version, current.stored_path, current.byte_size)
+
+
+def register_dataset_options(
+    store: RunStore, *, session_id: str, candidate: DatasetRecord, profile: ProfileOut | None = None,
+) -> DatasetRecord:
+    dataset = candidate.dataset
+    if profile is None and dataset.text_columns:
+        cached = store.get_cached_profile_for_header(dataset)
+        if cached is not None:
+            try:
+                validate_text_column_overrides(dataset.text_columns, len(ProfileOut.model_validate_json(cached).columns))
+            except ProfileInputError as exc:
+                raise IntakeError("INPUT_INVALID", str(exc)) from exc
+            except ValidationError as exc:
+                raise IntakeError("SCHEMA_INVALID", "Cached profile failed validation") from exc
+
+    row = store.get_dataset_for_session(session_id, dataset.id, candidate.version)
     version = store.register_dataset(
-        session_id, dataset_id, dataset.sha256, row["stored_path"], current.byte_size, row["original_name"],
+        session_id, dataset.id, dataset.sha256, candidate.stored_path, candidate.byte_size, row["original_name"],
         parser_profile_id=dataset.parser_profile_id, sheet=dataset.sheet, media_type=row["media_type"],
-        header_row=dataset.header_row, text_columns=dataset.text_columns, expected_version=current.version,
+        header_row=dataset.header_row, text_columns=dataset.text_columns, expected_version=candidate.version,
+        profile_json=profile.model_dump_json() if profile is not None else None,
     )
-    return DatasetRecord(dataset, version, current.stored_path, current.byte_size)
+    return DatasetRecord(dataset, version, candidate.stored_path, candidate.byte_size)

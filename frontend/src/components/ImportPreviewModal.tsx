@@ -1,16 +1,19 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, FileSpreadsheet, Hash, Loader2, RefreshCw, X } from 'lucide-react';
 import type { DatasetPreviewResponse, DatasetView, ProfileOut } from '../types';
 
 interface ImportPreviewModalProps {
+  sessionId: string;
   dataset: DatasetView;
   busy: boolean;
   onClose: () => void;
   onPreview: (
+    expectedSessionId: string,
     datasetId: string,
     opts: { parser_profile_id?: string; sheet?: string | null; max_rows?: number },
   ) => Promise<DatasetPreviewResponse>;
   onApply: (
+    expectedSessionId: string,
     datasetId: string,
     opts: {
       parser_profile_id?: string;
@@ -26,7 +29,11 @@ function colIdForIndex(index: number): string {
   return `c${String(index + 1).padStart(2, '0')}`;
 }
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), select:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])';
+
 export default function ImportPreviewModal({
+  sessionId,
   dataset,
   busy,
   onClose,
@@ -36,8 +43,14 @@ export default function ImportPreviewModal({
   const isExcel =
     dataset.parser_profile_id.startsWith('xlsx') || /\.xlsx$/i.test(dataset.original_name);
 
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const requestSeqRef = useRef(0);
+
   const [parserProfile, setParserProfile] = useState<string>(dataset.parser_profile_id);
   const [sheet, setSheet] = useState<string | null>(dataset.sheet ?? null);
+  const [knownSheets, setKnownSheets] = useState<string[]>(() =>
+    dataset.sheet ? [dataset.sheet] : [],
+  );
   const [headerRow, setHeaderRow] = useState<number>(dataset.header_row ?? 1);
   const [textColumns, setTextColumns] = useState<string[]>(dataset.text_columns ?? []);
 
@@ -47,22 +60,27 @@ export default function ImportPreviewModal({
   const [error, setError] = useState<string | null>(null);
 
   const loadPreview = async (nextProfile: string, nextSheet: string | null) => {
+    const seq = ++requestSeqRef.current;
     setLoading(true);
     setError(null);
     try {
-      const res = await onPreview(dataset.dataset_id, {
+      const res = await onPreview(sessionId, dataset.dataset_id, {
         parser_profile_id: nextProfile,
         sheet: isExcel ? nextSheet : undefined,
         max_rows: 15,
       });
+      if (requestSeqRef.current !== seq) return;
       setPreview(res);
-      if (isExcel && res.resolved_sheet) {
-        setSheet(res.resolved_sheet);
-      }
-      if (res.rows.length > 0 && !res.rows.some((r) => r.row_number === headerRow)) {
-        setHeaderRow(res.rows[0].row_number);
+      if (isExcel) {
+        if (res.sheets.length > 0) {
+          setKnownSheets(res.sheets);
+        }
+        if (res.resolved_sheet) {
+          setSheet(res.resolved_sheet);
+        }
       }
     } catch (err) {
+      if (requestSeqRef.current !== seq) return;
       const raw = err instanceof Error ? err.message : '沙箱预览失败';
       const isAmbiguous = /ambiguous between utf-8 and gb18030/i.test(raw);
       setError(
@@ -72,30 +90,82 @@ export default function ImportPreviewModal({
       );
       setPreview(null);
     } finally {
-      setLoading(false);
+      if (requestSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
     void loadPreview(dataset.parser_profile_id, dataset.sheet ?? null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dataset.dataset_id, dataset.version]);
+  }, [sessionId, dataset.dataset_id, dataset.version]);
 
+  // Focus trap + Escape handling inside modal dialog
   useEffect(() => {
+    const prevFocused = document.activeElement as HTMLElement | null;
+    const root = modalRef.current;
+    const initialFocusables = root
+      ? Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))
+      : [];
+    if (initialFocusables.length > 0) {
+      initialFocusables[0].focus();
+    } else {
+      root?.focus();
+    }
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !saving) {
+        e.preventDefault();
         onClose();
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      const modal = modalRef.current;
+      if (!modal) return;
+      const focusables = Array.from(modal.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      if (focusables.length === 0) {
+        e.preventDefault();
+        modal.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      if (!active || active === modal || !modal.contains(active)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+        return;
+      }
+      if (e.shiftKey && active === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      prevFocused?.focus?.();
+    };
   }, [onClose, saving]);
 
-  const activeHeaderCells = useMemo(() => {
-    if (!preview) return [];
-    const found = preview.rows.find((r) => r.row_number === headerRow);
-    return found?.cells ?? [];
+  const activeHeaderRowObj = useMemo(() => {
+    if (!preview) return null;
+    return preview.rows.find((r) => r.row_number === headerRow) ?? null;
   }, [preview, headerRow]);
+
+  const activeHeaderCells = useMemo(
+    () => activeHeaderRowObj?.cells ?? [],
+    [activeHeaderRowObj],
+  );
+
+  const isHeaderInPreview = activeHeaderRowObj !== null;
+  const isHeaderRowEmpty =
+    isHeaderInPreview && !activeHeaderCells.some((cell) => cell.trim() !== '');
 
   const maxColCount = useMemo(() => {
     if (!preview) return 0;
@@ -104,8 +174,18 @@ export default function ImportPreviewModal({
 
   const previewDataRowCount = useMemo(() => {
     if (!preview) return 0;
-    return preview.rows.filter((r) => r.row_number > headerRow).length;
+    return preview.rows.filter(
+      (r) => r.row_number > headerRow && r.cells.some((c) => c.trim() !== ''),
+    ).length;
   }, [preview, headerRow]);
+
+  const sheetOptions = useMemo(() => {
+    const list = [...knownSheets];
+    if (sheet && !list.includes(sheet)) {
+      list.push(sheet);
+    }
+    return list;
+  }, [knownSheets, sheet]);
 
   const toggleTextColumn = (colId: string) => {
     setTextColumns((prev) =>
@@ -113,8 +193,16 @@ export default function ImportPreviewModal({
     );
   };
 
+  const canApply =
+    !loading &&
+    !saving &&
+    !busy &&
+    headerRow >= 1 &&
+    Boolean(preview) &&
+    !isHeaderRowEmpty;
+
   const handleConfirm = async () => {
-    if (saving || busy) return;
+    if (!canApply) return;
     setSaving(true);
     setError(null);
     try {
@@ -122,10 +210,10 @@ export default function ImportPreviewModal({
         activeHeaderCells.map((_, index) => colIdForIndex(index)),
       );
       const filteredTextCols =
-        validColIds.size > 0
+        isHeaderInPreview && validColIds.size > 0
           ? textColumns.filter((id) => validColIds.has(id))
           : textColumns;
-      await onApply(dataset.dataset_id, {
+      await onApply(sessionId, dataset.dataset_id, {
         parser_profile_id: parserProfile,
         sheet: isExcel ? sheet : null,
         header_row: headerRow,
@@ -150,7 +238,7 @@ export default function ImportPreviewModal({
         if (e.target === e.currentTarget && !saving) onClose();
       }}
     >
-      <div className="dp-modal">
+      <div className="dp-modal" ref={modalRef} tabIndex={-1}>
         <div className="dp-modal-head">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
             <span className="dp-modal-icon">
@@ -201,7 +289,7 @@ export default function ImportPreviewModal({
                 className="dp-input-small"
                 style={{ width: 200 }}
                 value={sheet ?? preview?.resolved_sheet ?? ''}
-                disabled={loading || saving || !preview?.sheets?.length}
+                disabled={loading || saving || sheetOptions.length === 0}
                 onChange={(e) => {
                   const nextSheet = e.target.value || null;
                   setSheet(nextSheet);
@@ -210,7 +298,7 @@ export default function ImportPreviewModal({
                   void loadPreview(parserProfile, nextSheet);
                 }}
               >
-                {(preview?.sheets ?? (sheet ? [sheet] : [])).map((name) => (
+                {sheetOptions.map((name) => (
                   <option key={name} value={name}>
                     {name}
                   </option>
@@ -258,10 +346,19 @@ export default function ImportPreviewModal({
             <>
               <div className="dp-preview-summary">
                 <span>
-                  当前选择：<strong>第 {headerRow} 行</strong>作为列名 · 预览{' '}
-                  <strong>{activeHeaderCells.length}</strong> 列、至少{' '}
-                  <strong>{previewDataRowCount}</strong> 条数据
-                  {preview.truncated_cols ? '（宽表仅预览前 30 列）' : ''}
+                  {isHeaderInPreview ? (
+                    <>
+                      当前选择：<strong>第 {headerRow} 行</strong>作为列名 · 预览{' '}
+                      <strong>{activeHeaderCells.length}</strong> 列、至少{' '}
+                      <strong>{previewDataRowCount}</strong> 条数据
+                      {preview.truncated_cols ? '（宽表仅预览前 30 列）' : ''}
+                    </>
+                  ) : (
+                    <>
+                      当前已保留原设置：<strong>第 {headerRow} 行</strong>作为列名（超出前{' '}
+                      {preview.rows.length} 行预览窗口；可直接应用保留，或点选下方行替换）
+                    </>
+                  )}
                 </span>
                 {textColumns.length > 0 && (
                   <span className="dp-chip is-accent">
@@ -270,7 +367,7 @@ export default function ImportPreviewModal({
                 )}
               </div>
 
-              {activeHeaderCells.length > 0 && (
+              {isHeaderInPreview && activeHeaderCells.length > 0 && !isHeaderRowEmpty && (
                 <div className="dp-preview-col-chips">
                   <span className="dp-preview-col-hint">
                     <Hash size={12} />
@@ -309,7 +406,7 @@ export default function ImportPreviewModal({
                 <table className="dp-preview-table">
                   <thead>
                     <tr>
-                      <th style={{ width: 112 }}>列名行选择</th>
+                      <th style={{ width: 122 }}>列名行选择</th>
                       {Array.from({ length: maxColCount }, (_, idx) => {
                         const colId = colIdForIndex(idx);
                         const pinned = textColumns.includes(colId);
@@ -324,16 +421,21 @@ export default function ImportPreviewModal({
                   </thead>
                   <tbody>
                     {preview.rows.map((row) => {
+                      const isBlank = !row.cells.some((c) => c.trim() !== '');
                       const isHeader = row.row_number === headerRow;
                       const isSkipped = row.row_number < headerRow;
                       return (
                         <tr
                           key={row.row_number}
                           className={
-                            isHeader ? 'is-header-row' : isSkipped ? 'is-skipped-row' : ''
+                            isHeader
+                              ? 'is-header-row'
+                              : isSkipped || isBlank
+                                ? 'is-skipped-row'
+                                : ''
                           }
                           onClick={() => {
-                            if (!saving) setHeaderRow(row.row_number);
+                            if (!saving && !isBlank) setHeaderRow(row.row_number);
                           }}
                         >
                           <td className="dp-preview-row-pick">
@@ -342,7 +444,7 @@ export default function ImportPreviewModal({
                                 display: 'inline-flex',
                                 alignItems: 'center',
                                 gap: 6,
-                                cursor: 'pointer',
+                                cursor: isBlank ? 'not-allowed' : 'pointer',
                               }}
                               onClick={(e) => e.stopPropagation()}
                             >
@@ -350,13 +452,20 @@ export default function ImportPreviewModal({
                                 type="radio"
                                 name="dp-preview-header-row"
                                 checked={isHeader}
-                                disabled={saving}
-                                onChange={() => setHeaderRow(row.row_number)}
+                                disabled={saving || isBlank}
+                                onChange={() => {
+                                  if (!isBlank) setHeaderRow(row.row_number);
+                                }}
                               />
                               <span>第 {row.row_number} 行</span>
                             </label>
                             {isHeader && <span className="dp-preview-badge">列名</span>}
-                            {isSkipped && <span className="dp-preview-badge is-skip">跳过</span>}
+                            {!isHeader && isBlank && (
+                              <span className="dp-preview-badge is-skip">空行</span>
+                            )}
+                            {!isHeader && !isBlank && isSkipped && (
+                              <span className="dp-preview-badge is-skip">跳过</span>
+                            )}
                           </td>
                           {Array.from({ length: maxColCount }, (_, idx) => {
                             const colId = colIdForIndex(idx);
@@ -400,7 +509,7 @@ export default function ImportPreviewModal({
             <button
               type="button"
               className="dp-btn-primary"
-              disabled={loading || saving || busy || !preview || activeHeaderCells.length === 0}
+              disabled={!canApply}
               onClick={() => void handleConfirm()}
             >
               {saving ? '正在应用并探查…' : '应用设置并探查结构'}

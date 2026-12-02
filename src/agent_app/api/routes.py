@@ -21,7 +21,7 @@ from agent_app.sandbox.profile_runner import run_preview_dataset, run_profile_da
 from agent_app.schemas.common import Contract, IdStr, Text, unique_ids
 from agent_app.schemas.profile import ProfileOut
 from agent_app.storage.db import RunStore
-from agent_app.storage.intake import ingest_dataset, register_dataset_options
+from agent_app.storage.intake import ingest_dataset, prepare_dataset_options, register_dataset_options
 
 from .publications import ARTIFACT_MEDIA_TYPES, Publication, artifact_bytes, replay_datasets, replay_plan, run_detail, run_summary
 from .scenarios import DEMO_DATA_ROOT, SCENARIOS, SCENARIOS_BY_ID
@@ -364,36 +364,33 @@ def update_dataset_options(
     session: OwnedSession, runtime: Runtime, request: Request,
 ):
     store = runtime.store
-    lease = runtime.execution_slot.try_acquire(f"profile_{uuid4().hex}", "profile") if body.auto_profile else None
-    cleanup_confirmed = True
-    try:
-        record = register_dataset_options(
+    with runtime.dataset_options_lock(session_id, dataset_id):
+        candidate = prepare_dataset_options(
             store, session_id=session_id, dataset_id=dataset_id, parser_profile_id=body.parser_profile_id,
             sheet=body.sheet if "sheet" in body.model_fields_set else ...,
             header_row=body.header_row, text_columns=body.text_columns,
         )
         profile = None
         if body.auto_profile:
+            lease = runtime.execution_slot.try_acquire(f"profile_{uuid4().hex}", "profile")
+            cleanup_confirmed = True
             try:
                 result = run_profile_dataset(
                     runtime.executor, store, runtime.image_id, session_id=session_id, dataset_id=dataset_id,
-                    dataset_version=record.version, inputs_root=request.app.state.inputs_root,
-                    register_run_dataset_ref=False,
+                    candidate=candidate, inputs_root=request.app.state.inputs_root,
                 )
                 cleanup_confirmed = not result.container_triggered or result.cleanup_confirmed
                 if not cleanup_confirmed:
                     raise APIError(503, "INFRA_ERROR", "Sandbox cleanup could not be confirmed")
-                profile = result.profile.model_dump(mode="json")
-            except Exception as exc:
-                if isinstance(exc, (SandboxRunnerError, SandboxInfraError)):
-                    cleanup_confirmed = not exc.container_triggered or getattr(exc, "cleanup_confirmed", False)
-                store.delete_dataset_version(session_id, dataset_id, record.version)
+                profile = result.profile
+            except (SandboxRunnerError, SandboxInfraError) as exc:
+                cleanup_confirmed = not exc.container_triggered or getattr(exc, "cleanup_confirmed", False)
                 raise
+            finally:
+                runtime.finish_profile(lease, cleanup_confirmed=cleanup_confirmed)
+        record = register_dataset_options(store, session_id=session_id, candidate=candidate, profile=profile)
         row = store.get_dataset_for_session(session_id, dataset_id, record.version)
-        return {"dataset": _dataset_view(store, row), "profile": profile}
-    finally:
-        if lease is not None:
-            runtime.finish_profile(lease, cleanup_confirmed=cleanup_confirmed)
+        return {"dataset": _dataset_view(store, row), "profile": profile.model_dump(mode="json") if profile else None}
 
 
 @router.delete("/sessions/{session_id}/datasets/{dataset_id}")

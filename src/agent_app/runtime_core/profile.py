@@ -21,7 +21,7 @@ from .tabular import (
     iter_tabular_rows,
 )
 
-PROFILE_VERSION = "v1"
+PROFILE_VERSION = "v2"
 
 _INTEGER = re.compile(r"[+-]?(0|[1-9][0-9]*)")
 _LEADING_ZERO_CODE = re.compile(r"[+-]?0[0-9]+")
@@ -55,11 +55,23 @@ def normalize_text_columns(text_columns: Sequence[str] | None) -> tuple[str, ...
     return tuple(sorted(set(text_columns), key=index_key))
 
 
-def profile_cache_version(header_row: int = 1, text_columns: Sequence[str] | None = None) -> str:
+def profile_cache_version(
+    header_row: int = 1,
+    text_columns: Sequence[str] | None = None,
+    *,
+    base_version: str = PROFILE_VERSION,
+) -> str:
     normalized = normalize_text_columns(text_columns)
     if header_row == 1 and not normalized:
-        return PROFILE_VERSION
-    return f"{PROFILE_VERSION}:h{header_row}:t{','.join(normalized)}"
+        return base_version
+    return f"{base_version}:h{header_row}:t{','.join(normalized)}"
+
+
+def validate_text_column_overrides(text_columns: Sequence[str], column_count: int) -> None:
+    valid_ids = {f"c{index:02d}" for index in range(1, column_count + 1)}
+    unknown = [column_id for column_id in text_columns if column_id not in valid_ids]
+    if unknown:
+        raise ProfileInputError(f"Unknown text column override: {', '.join(unknown)}")
 
 
 def _classify_cell(cell: str) -> tuple[str, str | None]:
@@ -126,7 +138,7 @@ def profile_dataset_path(
     header_row: int = 1,
     text_columns: Sequence[str] = (),
 ) -> dict:
-    normalized_text_columns = set(normalize_text_columns(text_columns))
+    normalized_text_columns = normalize_text_columns(text_columns)
     issues: set[str] = set()
     row_count = 0
     total_cells = 0
@@ -140,6 +152,7 @@ def profile_dataset_path(
             col_count = len(header)
             if col_count > MAX_COLUMNS:
                 raise ProfileLimitError(f"Column count exceeds {MAX_COLUMNS}")
+            validate_text_column_overrides(normalized_text_columns, col_count)
             if len(set(header)) != col_count:
                 issues.add("duplicate_headers")
             columns = []

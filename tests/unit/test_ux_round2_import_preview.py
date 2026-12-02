@@ -5,7 +5,7 @@ import pytest
 
 from agent_app.api.publications import Publication, replay_datasets
 from agent_app.runtime_core.dsl_engine import execute_dsl_job
-from agent_app.runtime_core.profile import ProfileInputError, profile_cache_version, profile_dataset_path
+from agent_app.runtime_core.profile import PROFILE_VERSION, ProfileInputError, profile_cache_version, profile_dataset_path
 from agent_app.runtime_core.tabular import TabularInputError, iter_tabular_rows, preview_tabular_path
 from agent_app.schemas import Dataset, PlanOut, ProfileOut
 
@@ -87,9 +87,9 @@ def test_text_override_preserves_distinct_group_keys(tmp_path, ids):
 
 
 def test_profile_versions_and_csv_preview_limits(tmp_path):
-    assert profile_cache_version(1, []) == "v1"
-    assert profile_cache_version(2, []) == "v1:h2:t"
-    assert profile_cache_version(2, ["c10", "c01", "c10", "c02"]) == "v1:h2:tc01,c02,c10"
+    assert profile_cache_version(1, []) == PROFILE_VERSION
+    assert profile_cache_version(2, []) == f"{PROFILE_VERSION}:h2:t"
+    assert profile_cache_version(2, ["c10", "c01", "c10", "c02"]) == f"{PROFILE_VERSION}:h2:tc01,c02,c10"
     with pytest.raises(ProfileInputError):
         profile_cache_version(1, ["c00"])
     path = tmp_path / "preamble.csv"
@@ -108,7 +108,7 @@ def test_profile_versions_and_csv_preview_limits(tmp_path):
             next(iter_tabular_rows(path, **options, header_row=invalid))
 
 
-def test_xlsx_preview_clips_wide_rows_and_skips_empty_rows(tmp_path):
+def test_xlsx_preview_clips_wide_rows_and_keeps_empty_rows(tmp_path):
     path = _build_xlsx(tmp_path / "wide.xlsx", {"Data": _worksheet(
         '<row r="1"><c r="A1"/></row>',
         f'<row r="2">{_inline("header", "A2")}<c r="XFD2"/></row>',
@@ -116,8 +116,9 @@ def test_xlsx_preview_clips_wide_rows_and_skips_empty_rows(tmp_path):
     )})
     preview = preview_tabular_path(path, parser_profile_id="xlsx_ooxml_v1", max_cols=2)
     assert preview["rows"] == [
-        {"row_number": 1, "cells": ["header"]},
-        {"row_number": 2, "cells": ["value", ""]},
+        {"row_number": 1, "cells": []},
+        {"row_number": 2, "cells": ["header"]},
+        {"row_number": 3, "cells": ["value", ""]},
     ]
     assert preview["truncated_cols"] is True
 

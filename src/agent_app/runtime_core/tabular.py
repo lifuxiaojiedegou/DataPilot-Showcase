@@ -120,7 +120,8 @@ def _detect_csv_encoding(path: Path) -> str:
     return "utf-8-sig"
 
 
-def resolve_csv_format(path: Path, parser_profile_id: str) -> tuple[str, str]:
+def resolve_csv_format(path: Path, parser_profile_id: str, *, header_row: int = 1) -> tuple[str, str]:
+    validate_header_row(header_row)
     if parser_profile_id == "csv_utf8_v1":
         return "utf-8-sig", ","
     if parser_profile_id == "csv_gb18030_v1":
@@ -129,22 +130,29 @@ def resolve_csv_format(path: Path, parser_profile_id: str) -> tuple[str, str]:
         raise TabularInputError("Unsupported CSV parser profile")
 
     encoding = _detect_csv_encoding(path)
-    best_delimiter, best_score = ",", 0
+    best_delimiter, best_score = ",", (0, 0)
     for delimiter in (",", ";", "\t"):
         widths = []
         try:
             with path.open(encoding=encoding, newline="") as stream:
-                for row in csv.reader(stream, delimiter=delimiter, strict=True):
+                reader = csv.reader(stream, delimiter=delimiter, strict=True)
+                for row in islice(reader, header_row - 1, None):
                     if any(cell.strip() for cell in row):
                         widths.append(len(row))
                         if len(widths) == 20:
                             break
         except csv.Error:
             continue
-        if widths and widths[0] >= 2:
-            score = widths.count(widths[0])
-            if score > best_score:
-                best_delimiter, best_score = delimiter, score
+        if not widths:
+            continue
+        if widths[0] >= 2:
+            score = (1, widths.count(widths[0]))
+        elif header_row == 1 and len(widths) > 1 and widths[1] >= 2 and widths.count(widths[1]) == len(widths) - 1:
+            score = (0, len(widths) - 1)
+        else:
+            continue
+        if score > best_score:
+            best_delimiter, best_score = delimiter, score
     return encoding, best_delimiter
 
 
@@ -155,11 +163,11 @@ def validate_header_row(header_row: int) -> None:
 
 @contextmanager
 def _open_csv_rows(
-    path: Path, parser_profile_id: str
+    path: Path, parser_profile_id: str, *, header_row: int = 1,
 ) -> Iterator[tuple[Iterator[list[str]], str, str]]:
     encoding = None
     try:
-        encoding, delimiter = resolve_csv_format(path, parser_profile_id)
+        encoding, delimiter = resolve_csv_format(path, parser_profile_id, header_row=header_row)
         with path.open(encoding=encoding, newline="") as stream:
             yield csv.reader(stream, delimiter=delimiter, strict=True), encoding, delimiter
     except UnicodeDecodeError:
@@ -176,10 +184,10 @@ def _csv_rows(
     path: Path, parser_profile_id: str, *, header_row: int = 1
 ) -> Iterator[list[str] | list[TabularCell]]:
     validate_header_row(header_row)
-    with _open_csv_rows(path, parser_profile_id) as (reader, _, _):
+    with _open_csv_rows(path, parser_profile_id, header_row=header_row) as (reader, _, _):
         header = next(islice(reader, header_row - 1, None), None)
-        if not header:
-            raise TabularInputError("CSV header is missing or empty")
+        if not header or not any(cell.strip() for cell in header):
+            raise TabularInputError("CSV header row is empty")
         yield header
         for row in reader:
             yield [TabularCell(text) for text in row]
@@ -482,7 +490,7 @@ def _xlsx_cells(
 
 def _xlsx_sheet_rows(
     workbook: _WorkbookZip, sheet_path: str, date1904: bool, *, max_columns: int,
-) -> Iterator[dict[int, TabularCell]]:
+) -> Iterator[tuple[int, dict[int, TabularCell] | None, bool]]:
     strings = []
     if "xl/sharedStrings.xml" in workbook.members:
         strings = [
@@ -490,18 +498,29 @@ def _xlsx_sheet_rows(
             for item in workbook.elements("xl/sharedStrings.xml", ("sst", "si"))
         ]
     date_styles = _date_styles(workbook)
+    last_phys_row = 0
     for element in workbook.elements(sheet_path, ("worksheet", "sheetData", "row")):
+        reference = element.get("r")
+        if reference is None:
+            number = last_phys_row + 1
+        else:
+            try:
+                number = int(reference) if reference.isascii() and reference.isdecimal() else 0
+            except ValueError:
+                raise TabularInputError("Invalid worksheet row number") from None
+            if number <= last_phys_row:
+                raise TabularInputError("Invalid or out-of-order worksheet row number")
+        last_phys_row = number
         cells = _xlsx_cells(element, strings, date_styles, date1904, max_columns=max_columns)
         element.clear()
         populated = {index: cell for index, cell in cells.items() if cell.text or cell.issue}
-        if populated:
-            yield populated
+        yield number, populated if cells else None, reference is None
 
 
 @contextmanager
 def _open_xlsx_rows(
     path: Path, sheet: str | None, *, max_columns: int = MAX_COLUMNS,
-) -> Iterator[tuple[Iterator[dict[int, TabularCell]], str, list[str]]]:
+) -> Iterator[tuple[Iterator[tuple[int, dict[int, TabularCell] | None, bool]], str, list[str]]]:
     try:
         with zipfile.ZipFile(path, "r") as archive:
             workbook = _WorkbookZip(archive)
@@ -517,15 +536,27 @@ def _xlsx_rows(
 ) -> Iterator[list[str] | list[TabularCell]]:
     validate_header_row(header_row)
     with _open_xlsx_rows(path, sheet) as (reader, _, _):
-        header = next(islice(reader, header_row - 1, None), None)
+        number, header, implicit = next((row for row in reader if row[0] >= header_row), (0, None, False))
+        if number != header_row:
+            raise TabularInputError("Worksheet header row is empty")
+        # Legacy sheets can begin with an unnumbered <row/> before their unnumbered header.
+        if header_row == 1:
+            while implicit and header is None:
+                next_number, header, implicit = next(reader, (0, None, False))
+                if not implicit or next_number != number + 1:
+                    raise TabularInputError("Worksheet header row is empty")
+                number = next_number
         if not header:
-            raise TabularInputError("Worksheet header is missing or empty")
+            raise TabularInputError("Worksheet header row is empty")
         if any(cell.issue is not None for cell in header.values()):
             raise TabularInputError("Worksheet header contains an uncached or error formula")
+        if not any(cell.text.strip() for cell in header.values()):
+            raise TabularInputError("Worksheet header row is empty")
         width = 1 + max(index for index, cell in header.items() if cell.text)
         yield [header.get(index, _EMPTY_CELL).text for index in range(width)]
-        for cells in reader:
-            yield [cells.get(index, _EMPTY_CELL) for index in range(max(width, max(cells) + 1))]
+        for _, cells, _ in reader:
+            if cells:
+                yield [cells.get(index, _EMPTY_CELL) for index in range(max(width, max(cells) + 1))]
 
 
 def iter_tabular_rows(
@@ -561,11 +592,20 @@ def preview_tabular_path(
     encoding = delimiter = None
     if parser_profile_id in XLSX_PARSER_PROFILES:
         with _open_xlsx_rows(path, sheet, max_columns=_XLSX_WORKSHEET_COLUMNS) as (reader, resolved_sheet, sheets):
-            for number, cells in enumerate(islice(reader, max_rows), 1):
-                width = max(cells) + 1
+            for number, cells, _ in reader:
+                rows.extend(
+                    {"row_number": gap, "cells": []}
+                    for gap in range(len(rows) + 1, min(number, max_rows + 1))
+                )
+                if number > max_rows:
+                    break
+                cells = cells or {}
+                width = max(cells, default=-1) + 1
                 truncated_cols |= width > max_cols
                 values = [cells.get(index, _EMPTY_CELL).text[:120] for index in range(min(width, max_cols))]
                 rows.append({"row_number": number, "cells": values})
+                if number == max_rows:
+                    break
     else:
         if sheet is not None:
             raise TabularInputError("CSV inputs do not support worksheet selection")

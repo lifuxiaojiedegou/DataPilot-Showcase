@@ -340,16 +340,17 @@ def test_store_migrates_existing_datasets_and_keeps_version_history(tmp_path):
 
 def test_profile_cache_separates_hash_sheet_parser_and_version(store):
     sha256 = "a" * 64
+    alternate_version = "test-profile-version"
     store.put_cached_profile(sha256, '{"value":1}')
     store.put_cached_profile(sha256, '{"value":2}', sheet="sheet_a")
     store.put_cached_profile(sha256, '{"value":3}', parser_profile_id="custom")
-    store.put_cached_profile(sha256, '{"value":4}', profile_version="v2")
+    store.put_cached_profile(sha256, '{"value":4}', profile_version=alternate_version)
     store.put_cached_profile(sha256, '{"value":5}')
 
     assert store.get_cached_profile(sha256) == '{"value":5}'
     assert store.get_cached_profile(sha256, sheet="sheet_a") == '{"value":2}'
     assert store.get_cached_profile(sha256, parser_profile_id="custom") == '{"value":3}'
-    assert store.get_cached_profile(sha256, profile_version="v2") == '{"value":4}'
+    assert store.get_cached_profile(sha256, profile_version=alternate_version) == '{"value":4}'
     assert store.get_cached_profile("b" * 64) is None
 
 

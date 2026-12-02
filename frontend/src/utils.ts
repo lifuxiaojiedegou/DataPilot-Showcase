@@ -90,18 +90,63 @@ export function isNumericValue(value: unknown): boolean {
   return false;
 }
 
-export function parseNumericValue(val: unknown): number | null {
-  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
-  if (typeof val === 'string') {
-    const trimmed = val.trim();
-    if (!trimmed || /^[+-]?0[0-9]+$/.test(trimmed) || trimmed.endsWith('%')) return null;
-    const parsed = Number(trimmed);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
+export interface CanonicalDecimal {
+  sign: 1 | -1;
+  digits: string;
+  scale: number;
 }
 
-const NON_MONETARY_UNIT_RE = /(%|pct|percent|ratio|bps|pp|百分点|率|倍|次|笔|条|件|人|家|天|日|月|年|rows?|count)/i;
+const CANONICAL_DEC_RE = /^([+-])?(?:(\d+)(?:\.(\d+))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
+
+export function parseCanonicalDecimal(val: unknown): CanonicalDecimal | null {
+  let raw: string;
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return null;
+    raw = String(val);
+  } else if (typeof val === 'string') {
+    raw = val.trim();
+    if (!raw || /^[+-]?0[0-9]+$/.test(raw) || raw.endsWith('%')) return null;
+  } else {
+    return null;
+  }
+  const match = CANONICAL_DEC_RE.exec(raw);
+  if (!match) return null;
+  const sign: 1 | -1 = match[1] === '-' ? -1 : 1;
+  const intPart = match[2] ?? '0';
+  const fracPart = match[3] ?? match[4] ?? '';
+  const exp = match[5] ? Number.parseInt(match[5], 10) : 0;
+  if (!Number.isSafeInteger(exp) || Math.abs(exp) > 1000) return null;
+
+  const combined = `${intPart}${fracPart}`.replace(/^0+/, '') || '0';
+  if (combined === '0') {
+    return { sign: 1, digits: '0', scale: 0 };
+  }
+  const rawScale = fracPart.length - exp;
+  if (rawScale < 0) {
+    return { sign, digits: `${combined}${'0'.repeat(-rawScale)}`, scale: 0 };
+  }
+  return { sign, digits: combined, scale: rawScale };
+}
+
+export function compareCanonicalDecimals(a: CanonicalDecimal, b: CanonicalDecimal): number {
+  if (a.digits === '0' && b.digits === '0') return 0;
+  if (a.sign !== b.sign) return a.sign - b.sign;
+  const maxScale = Math.max(a.scale, b.scale);
+  const aScaled = BigInt(`${a.digits}${'0'.repeat(maxScale - a.scale)}`);
+  const bScaled = BigInt(`${b.digits}${'0'.repeat(maxScale - b.scale)}`);
+  if (aScaled === bScaled) return 0;
+  const magCmp = aScaled < bScaled ? -1 : 1;
+  return a.sign * magCmp;
+}
+
+export function parseNumericValue(val: unknown): number | null {
+  const dec = parseCanonicalDecimal(val);
+  if (!dec) return null;
+  const raw = typeof val === 'number' ? val : Number(String(val).trim());
+  return Number.isFinite(raw) ? raw : null;
+}
+
+const NON_MONETARY_UNIT_RE = /(%|\bbp\b|\bbps\b|pct|percent|ratio|pp|基点|百分点|率|倍|次|笔|条|件|人|家|天|日|月|年|rows?|count)/i;
 const MONETARY_UNIT_RE = /(cny|rmb|usd|eur|hkd|jpy|gbp|元|圆|人民币|美元|港币|港元)/i;
 const NON_MONETARY_NAME_RE = /(rate|ratio|margin|pct|percent|roe|roa|count|qty|quantity|num|rows|days|months|years|index|seq|id|code|率|占比|比重|同比|环比|增幅|个数|数量|笔数|单数|次数|天数|序号|编号|编码)/i;
 const MONETARY_NAME_RE = /(amount|revenue|sales|gmv|profit|cost|price|income|balance|cash|asset|equity|liability|ebitda|spend|fee|tax|net_?sales|gross_?profit|销售额|金额|营收|营业收入|收入|利润|净利|毛利|成本|费用|单价|总额|成交额|回款|现金|资产|负债|权益)/i;
@@ -111,9 +156,14 @@ export function isMonetaryColumn(
   unit?: string | null,
   currency?: string | null,
 ): boolean {
-  if (unit && NON_MONETARY_UNIT_RE.test(unit)) return false;
-  if (currency && currency.trim() !== '') return true;
-  if (unit && MONETARY_UNIT_RE.test(unit)) return true;
+  const trimmedUnit = unit?.trim() ?? '';
+  const trimmedCurrency = currency?.trim() ?? '';
+  if (trimmedUnit) {
+    if (NON_MONETARY_UNIT_RE.test(trimmedUnit)) return false;
+    if (MONETARY_UNIT_RE.test(trimmedUnit)) return true;
+    return false;
+  }
+  if (trimmedCurrency) return true;
   if (NON_MONETARY_NAME_RE.test(name)) return false;
   return MONETARY_NAME_RE.test(name);
 }
@@ -132,15 +182,24 @@ export function formatExactNumber(val: unknown): string {
 }
 
 export function formatWanNumber(val: unknown): { display: string; exact: string } | null {
-  const num = parseNumericValue(val);
-  if (num === null) return null;
-  const wan = num / 10000;
-  const display = wan.toLocaleString('en-US', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
+  const dec = parseCanonicalDecimal(val);
+  if (!dec) return null;
+  const wanScale = dec.scale + 4;
+  const drop = wanScale - 2; // always >= 2 since dec.scale >= 0
+  const unscaled = BigInt(dec.digits);
+  const divisor = 10n ** BigInt(drop);
+  let roundedCents = unscaled / divisor;
+  const remainder = unscaled % divisor;
+  if (remainder * 2n >= divisor) {
+    roundedCents += 1n;
+  }
+  const padded = roundedCents.toString().padStart(3, '0');
+  const intPart = padded.slice(0, -2);
+  const fracPart = padded.slice(-2);
+  const grouped = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  const signPrefix = dec.sign < 0 && roundedCents > 0n ? '-' : '';
   return {
-    display,
+    display: `${signPrefix}${grouped}.${fracPart}`,
     exact: formatExactNumber(val),
   };
 }
@@ -266,6 +325,7 @@ function formatFilterRule(rule: FilterRule, columnLabels?: Record<string, string
   switch (rule.operator) {
     case 'eq':
       return `${col} 等于 ${val}`;
+    case 'ne':
     case 'neq':
       return `${col} 不等于 ${val}`;
     case 'gt':
@@ -317,15 +377,7 @@ export function renderBasisLines(
     if (orderBy.length === 1) {
       const sortCol = resolveColumnName(orderBy[0].column_id, columnLabels);
       const isAsc = orderBy[0].direction !== 'desc';
-      if (isAsc && keepFirst) {
-        dedupText = `同一「${keys}」有多条记录时，保留「${sortCol}」最小的一条`;
-      } else if (!isAsc && keepFirst) {
-        dedupText = `同一「${keys}」有多条记录时，保留「${sortCol}」最大的一条`;
-      } else if (isAsc && !keepFirst) {
-        dedupText = `同一「${keys}」有多条记录时，按「${sortCol}」升序保留最后一条（最大）`;
-      } else {
-        dedupText = `同一「${keys}」有多条记录时，按「${sortCol}」降序保留最后一条（最小）`;
-      }
+      dedupText = `同一「${keys}」有多条记录时，按「${sortCol}」${isAsc ? '升序' : '降序'}（空值排在末尾），保留${keepFirst ? '首条' : '末条'}记录`;
     } else if (orderBy.length > 1) {
       const orderDesc = orderBy
         .map(
@@ -333,7 +385,7 @@ export function renderBasisLines(
             `「${resolveColumnName(item.column_id, columnLabels)}」${item.direction === 'desc' ? '降序' : '升序'}`,
         )
         .join('、');
-      dedupText = `同一「${keys}」有多条记录时，按 ${orderDesc}，保留${keepFirst ? '首条' : '末条'}记录`;
+      dedupText = `同一「${keys}」有多条记录时，按 ${orderDesc}（空值排在末尾），保留${keepFirst ? '首条' : '末条'}记录`;
     } else {
       dedupText = `同一「${keys}」有多条记录时，按原表顺序保留${keepFirst ? '首条' : '末条'}记录`;
     }

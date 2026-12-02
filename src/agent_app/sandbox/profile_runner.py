@@ -16,7 +16,7 @@ from agent_app.runtime_core.tabular import XLSX_PARSER_PROFILES
 from agent_app.sandbox.executor import RunResult, SandboxExecutor, SandboxInfraError, SandboxRunnerError
 from agent_app.schemas import Column, ProfileOut
 from agent_app.storage.db import RunStore
-from agent_app.storage.intake import load_authorized_dataset_bytes, validate_parser_options
+from agent_app.storage.intake import DatasetRecord, load_authorized_dataset_bytes, validate_parser_options
 
 
 @dataclass(frozen=True)
@@ -116,18 +116,23 @@ def run_profile_dataset(
     inputs_root: Path | None = None,
     timeout: float = config.TIMEOUT_PROFILE_SEC,
     deadline_monotonic: float | None = None,
-    register_run_dataset_ref: bool = True,
+    candidate: DatasetRecord | None = None,
 ) -> ProfileRunResult:
     started = monotonic()
     record, raw_bytes = load_authorized_dataset_bytes(
-        store, session_id=session_id, dataset_id=dataset_id, version=dataset_version,
+        store, session_id=session_id, dataset_id=dataset_id,
+        version=candidate.version if candidate is not None else dataset_version,
         inputs_root=inputs_root,
     )
+    if candidate is not None:
+        if (record.dataset_id, record.sha256) != (candidate.dataset_id, candidate.sha256):
+            raise ProfileExecutionError("INPUT_INVALID", "Dataset changed while validating import options")
+        record = candidate
     cache_key = dict(
         sheet=record.sheet, parser_profile_id=record.parser_profile_id,
         profile_version=profile_cache_version(record.header_row, record.text_columns),
     )
-    cached = store.get_cached_profile(record.sha256, **cache_key)
+    cached = store.get_cached_profile(record.sha256, **cache_key) if candidate is None else None
     if cached is not None:
         try:
             profile = ProfileOut.model_validate_json(cached)
@@ -158,8 +163,8 @@ def run_profile_dataset(
             image_id=image_id,
             inputs={input_name: raw_bytes},
             session_id=session_id,
-            dataset_id=record.dataset_id if register_run_dataset_ref else None,
-            dataset_version=record.version if register_run_dataset_ref else None,
+            dataset_id=record.dataset_id if candidate is None else None,
+            dataset_version=record.version if candidate is None else None,
             timeout=timeout,
             deadline_monotonic=deadline_monotonic,
         )
@@ -182,7 +187,8 @@ def run_profile_dataset(
         raise _import_failure(
             store, result, ProfileExecutionError, "SCHEMA_INVALID", "PROFILE dataset ID does not match the snapshot",
         )
-    store.put_cached_profile(record.sha256, profile.model_dump_json(), **cache_key)
+    if candidate is None:
+        store.put_cached_profile(record.sha256, profile.model_dump_json(), **cache_key)
     return ProfileRunResult(
         profile, False, result.run_id, result.container_triggered or result.container_id is not None,
         (monotonic() - started) * 1000, **result.telemetry(),
