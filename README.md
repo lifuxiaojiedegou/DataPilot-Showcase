@@ -1,0 +1,225 @@
+<div align="center">
+
+# DataPilot
+
+**Local-First, Auditable Business & Financial Data Analysis Agent**
+
+Deterministic DSL execution · SHA-256 locked Docker sandbox · Independent verification · Zero numeric hallucination
+
+[![CI](https://github.com/lifuxiaojiedegou/DataPilot-Showcase/actions/workflows/ci.yml/badge.svg)](https://github.com/lifuxiaojiedegou/DataPilot-Showcase/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![React 19 + Vite](https://img.shields.io/badge/Frontend-React%2019%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
+[![Docker Sandbox](https://img.shields.io/badge/Sandbox-Docker%20Locked-2496ED?logo=docker&logoColor=white)](docker/sandbox/Dockerfile)
+[![Benchmark](https://img.shields.io/badge/eval--m3-24%2F24%20(100%25)-2EA043)](benchmark/EVAL-SPEC.md)
+[![Hallucination](https://img.shields.io/badge/Hallucination%20Rate-0.0%25-2EA043)](benchmark/EVAL-SPEC.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+**English** | [简体中文](README.zh-CN.md)
+
+</div>
+
+---
+
+![DataPilot Workbench Overview](assets/showcase/hero-workbench.png)
+
+> **What makes DataPilot different?** Most LLM data-analysis demos let a model compute numbers in prose or run unverified code directly on the host. **DataPilot strictly separates planning from computation and publication**: every published number is computed inside a locked, networkless Docker container, audited by an independent verifier before release, and linked to row-level evidence and deterministic replay.
+
+---
+
+## Live Walkthrough
+
+![DataPilot End-to-End Walkthrough](assets/showcase/demo-walkthrough.gif)
+
+<sub>Prefer crisp full-resolution video? Download [`demo-walkthrough.mp4`](assets/showcase/demo-walkthrough.mp4) (1.6 MB).</sub>
+
+---
+
+## Why DataPilot?
+
+Real business and financial spreadsheets break toy "LLM + Code Interpreter" demos in predictable ways. DataPilot is engineered around those exact failure modes:
+
+| Real-World Failure Mode | Typical LLM Data Agent | DataPilot |
+| :--- | :--- | :--- |
+| **Numeric hallucination** | LLM summarizes or computes figures directly in free-form text | **Zero-LLM `SYNTHESIZE` gate**: numbers are published only after independent verification; optional `AI Narration` runs asynchronously *after* publication on verified outputs |
+| **Messy Excel headers & encodings** | Parses row 1 blindly (`Sales Report` merged title breaks all columns) or fails on GB18030 CSV | **Sandboxed Import Preview**: host never parses `.xlsx`; users pick the true physical header row, switch sheets/encodings (`csv_auto_v1`), and preview live before versioning |
+| **Silent ID corruption (`00123` vs `123`)** | Infers numeric IDs as integers and silently merges distinct store/account codes | **Leading-zero protection + `text_columns` lock**: preserved across immutable dataset versions and enforced in *both* the DSL validator and Route B row-key audit |
+| **Hidden truncation & float drift** | Displays "Export full CSV" while exporting a capped preview; uses JS floats for currency scaling | **Honest truncation disclosure** (exact row cap + bounded pagination) and **exact `BigInt` decimal arithmetic** for `Exact / 万元 (10k)` views |
+| **Unsafe execution & secret leaks** | Executes generated Python on host or reads `.env` implicitly | **SHA-256 locked Docker container** (`network=none`, read-only rootfs, `cap_drop=ALL`, non-root `10001:10001`), human-in-the-loop Route B approval, and **0 `.env` reads** in offline mode |
+
+---
+
+## Core Capabilities
+
+### 1. Sandboxed Dirty-Data Import & Immutable Versioning
+- **Host never parses `.xlsx`**: all workbook inspection, sheet discovery, profiling, and execution run inside the locked `agent-sandbox:m1` container.
+- **Physical header-row selection & ID pinning**: skip merged title rows, auto-detect CSV encoding/delimiter from the chosen header row, and lock identifier columns as text (`text_columns`) without losing leading zeros.
+- **Atomic version evolution**: changing import options creates an immutable dataset version (`v+1`) only *after* sandbox validation succeeds, preserving historical run provenance and stale-input detection.
+
+![Import Preview Modal](assets/showcase/import-preview-modal.png)
+
+### 2. Dual-Route Execution & Independent Verification
+- **Route A (`verified_dsl`)**: structured analytical plans validated against frozen dataset profiles and executed deterministically by a pure-Python stdlib DSL engine inside Docker.
+- **Route B (`sandbox_audited`)**: for complex custom analytics beyond DSL operators, generates sandboxed Python that requires **explicit one-time user approval**, runs in the isolated container, and must pass schema, invariant, and source row-key audits before publication.
+- **Row-level provenance**: every published result ships with a **Calculation Basis Card** (filter rules, deduplication sort keys, boundary notes) and an **Evidence Drawer** tracing outputs back to source rows.
+
+![Offline Route B Sandbox Execution and Audit Status](assets/showcase/offline-route-b-approval.png)
+
+### 3. Interactive Analysis Workbench & Precision Finance UX
+- **Interactive SVG Charts**: switch between `Original / Descending / Ascending` order directly in the browser, inspect exact hover values (sorted with canonical decimal comparison), or toggle/download the sandbox-rendered audit PNG.
+- **Exact Financial Formatting**: switch monetary columns between exact values and `万元` (`10k`) view using string + `BigInt` `HALF_UP` rounding with click-to-copy exact values.
+- **Pluggable Live LLM + Zero-Key Offline Mode**: works out of the box in deterministic offline mode (`AGENT_LLM_ENABLED=false`) or connects to any OpenAI-compatible API (DeepSeek, Qwen/DashScope, OpenAI, local Ollama) with per-run and daily cost/call budget guards.
+
+![Interactive Chart and Evidence Drawer](assets/showcase/interactive-chart-evidence.png)
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart LR
+    UI["React 19 + Vite Workbench<br/>(Import Preview · Interactive SVG · Evidence Drawer)"]
+    API["FastAPI + SSE API<br/>(Session Runtime · Budget Guard · Thin MCP Server)"]
+    GRAPH["LangGraph Orchestrator<br/>(PROFILE → PLAN → CLARIFY / ROUTE → VERIFY → SYNTHESIZE)"]
+    LLM["Optional OpenAI-Compatible LLM<br/>(Route A Planner · Route B Codegen · Post-Publish Narrator)"]
+    DOCKER["Locked Docker Sandbox (agent-sandbox:m1)<br/>(network=none · read-only · cap_drop=ALL · UID 10001)"]
+    VERIFIER["Independent Verifier & Publisher<br/>(Schema · Invariant · Source Row-Key Audit · Immutable Bundle)"]
+    STORE["SQLite + Content-Addressed Snapshots<br/>(Immutable Versions · Run Traces · Audit Provenance)"]
+
+    UI <-->|"HTTP / SSE"| API
+    API --> GRAPH
+    GRAPH -.->|"Optional (Budgeted)"| LLM
+    GRAPH -->|"DSL / Approved Python / Preview"| DOCKER
+    DOCKER --> VERIFIER
+    VERIFIER -->|"Verified Publication Only"| STORE
+    STORE --> API
+```
+
+---
+
+## Verification & Benchmark Results
+
+All metrics below are reproducible locally and enforced in [GitHub Actions CI](.github/workflows/ci.yml):
+
+| Gate | Scope | Verified Result |
+| :--- | :--- | :--- |
+| **Offline Unit Suite** | `tests/unit/` (30 test modules: DSL, tabular, verifier, sandbox policy, API, RAG, MCP, LLM budget/isolation) | **1,078 passed** |
+| **24-Task Benchmark (`eval-m3`)** | Retail orders (20,120 rows), corporate financials, daily NAV across L1–L4 (incl. dedup, boundary refusal, fault recovery) | **24 / 24 passed (100%)** |
+| **Hallucination Metrics** | Task-level & claim-level numeric hallucination rate across `eval-m3` | **0.0% / 0.0%** |
+| **Docker Security Smoke** | Live container checks: non-root `10001:10001`, `network=none`, read-only rootfs, `cap_drop=ALL`, PID/CPU/RAM limits, crash recovery | **All gates passed** |
+| **Offline Secret Isolation** | File-open hook on repo `.env` with `AGENT_LLM_ENABLED=false` (including Chroma & FastMCP startup) | **0 `.env` open attempts** |
+| **Frontend Build** | `tsc -b && vite build` (strict TypeScript + production bundle) | **Passed (0 errors)** |
+
+Architecture and evaluation design documents included in this repository:
+- [OSS Architecture Benchmark](01-oss-architecture-benchmark.md) — comparative architecture study prior to implementation
+- [DataPilot Design RFC](02-my-agent-rfc.md) — threat model, execution boundaries, verification protocol, and MCP design
+- [Benchmark Evaluation Spec](benchmark/EVAL-SPEC.md) — 24-task scoring rubric and hallucination definitions
+
+---
+
+## Quick Start
+
+### Prerequisites
+- **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/)
+- **Node.js 20+** (for the React workbench)
+- **Docker Desktop** (Linux container mode)
+
+### 1. Clone and install dependencies
+```bash
+git clone https://github.com/lifuxiaojiedegou/DataPilot-Showcase.git
+cd DataPilot-Showcase
+
+uv sync --dev
+cd frontend && npm ci && cd ..
+```
+
+### 2. Build and lock the sandbox Docker image
+```bash
+docker build -f docker/sandbox/Dockerfile -t agent-sandbox:m1 .
+```
+Update `docker/sandbox/image-lock.json` to match your local image digest:
+```bash
+# macOS / Linux / Git Bash
+IMAGE_ID="$(docker image inspect --format '{{.Id}}' agent-sandbox:m1)"
+printf '{"image": "agent-sandbox:m1", "image_id": "%s"}' "$IMAGE_ID" > docker/sandbox/image-lock.json
+```
+```powershell
+# PowerShell (Windows)
+$id = docker image inspect --format "{{.Id}}" agent-sandbox:m1
+"{`"image`": `"agent-sandbox:m1`", `"image_id`": `"$id`"}" | Set-Content -NoNewline -Encoding utf8 docker/sandbox/image-lock.json
+```
+
+### 3. Run in zero-key offline mode (instant demo)
+Start the backend (terminal 1):
+```bash
+uv run python -m agent_app.cli serve --host 127.0.0.1 --port 8000
+```
+Start the frontend workbench (terminal 2):
+```bash
+cd frontend && npm run dev
+```
+Open `http://127.0.0.1:5173`. Offline mode requires **no API key** and supports full sandboxed upload/preview, deterministic scenarios, Route B approval demos, interactive charts, and row-level evidence inspection.
+
+### 4. (Optional) Enable a live OpenAI-compatible LLM
+Copy [`.env.example`](.env.example) to `.env`, set `AGENT_LLM_ENABLED=true`, and configure your provider (DeepSeek, Qwen/DashScope, OpenAI, or local Ollama):
+```dotenv
+AGENT_LLM_ENABLED=true
+AGENT_LLM_BASE_URL=https://api.deepseek.com/v1
+AGENT_LLM_API_KEY=your-api-key
+AGENT_LLM_MODEL=deepseek-flash
+AGENT_LLM_NARRATE=true
+```
+> `.env` is gitignored and never read when `AGENT_LLM_ENABLED=false`.
+
+### 5. Run verification & benchmark suites
+```bash
+# Unit test suite (1,078 tests, offline, no Docker needed)
+uv run pytest tests/unit/ -q
+
+# Live Docker sandbox security smoke gates
+uv run pytest tests/integration/test_docker_sandbox_smoke.py -q
+
+# Live 24-task M3 Docker benchmark
+uv run python -m agent_app.cli eval-m3 --output-dir tmp/eval-m3-run
+```
+
+---
+
+## Repository Structure
+
+```text
+.
+├── .github/workflows/ci.yml        # 3-job CI: unit tests + .env guard, frontend build, Docker sandbox + 24-task eval
+├── assets/showcase/                # Workbench screenshots & end-to-end walkthrough GIF
+├── benchmark/                      # 24-task financial/retail benchmark & evaluator (read-only)
+├── docker/sandbox/                 # Locked Python 3.13 sandbox Dockerfile, entrypoint, SHA-256 image lock
+├── frontend/                       # React 19 + TypeScript + Vite workbench (ImportPreviewModal, InteractiveChart, ReportCard)
+├── src/agent_app/
+│   ├── api/                        # FastAPI routes, SSE streaming, publications, uploads, FastMCP server
+│   ├── dsl/                        # Deterministic planner & profile-aware schema validator
+│   ├── graph/                      # LangGraph state machine (PROFILE → PLAN → EXEC → VERIFY → SYNTHESIZE)
+│   ├── interactive/                # Session runtime, per-dataset option locks, clarification/approval interrupts
+│   ├── llm/                        # Optional OpenAI-compatible provider, Route B codegen, post-publish narrator
+│   ├── rag/                        # Local Chroma definition lookup with provenance
+│   ├── runtime_core/               # Pure-stdlib tabular parser, profiler (v2), and DSL execution engine
+│   ├── sandbox/                    # Docker policy enforcement, container executor, output collector, smoke gates
+│   ├── storage/                    # SQLite store, immutable versioned intake, content-addressed snapshots
+│   └── verify/                     # Independent verifier, source row-key auditor, atomic two-stage publisher
+└── tests/
+    ├── unit/                       # 1,078 fast offline unit tests
+    └── integration/                # Live Docker security, Route B, and M1–M3 benchmark gates
+```
+
+---
+
+## Hard Engineering Invariants
+
+1. **Zero host `.xlsx` parsing**: every Excel read happens inside `agent-sandbox:m1` with strict memory/CPU/PID/filesystem quotas.
+2. **Pure-stdlib `runtime_core`**: `src/agent_app/runtime_core/` avoids heavy external dependencies (only lazy `matplotlib` for audit PNG rendering).
+3. **Immutable dataset versions & deterministic replay**: dataset option changes atomically publish `v+1` only after sandbox profiling succeeds; historical runs always bind to their original frozen snapshot and profile version (`v2`).
+4. **Strict publish boundary**: `SYNTHESIZE` performs zero LLM calls; no candidate table or chart is published until independent verification passes.
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).

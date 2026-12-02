@@ -1,0 +1,188 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-unit-tests:
+    name: Backend Unit Tests & Offline Isolation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv and Python 3.13
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.13"
+
+      - name: Sync dependencies
+        run: uv sync --frozen --dev
+
+      - name: Run offline unit test suite
+        env:
+          AGENT_LLM_ENABLED: "false"
+        run: uv run pytest tests/unit/ -q
+
+      - name: Verify offline .env zero-read isolation
+        env:
+          AGENT_LLM_ENABLED: "false"
+        run: |
+          uv run python - <<'PY'
+          import builtins
+          import io
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          from fastapi.testclient import TestClient
+
+          from agent_app.api import create_app
+
+          env_path = Path(".env").resolve()
+          created = not env_path.exists()
+          if created:
+              env_path.write_text("AGENT_LLM_API_KEY=ci-sentinel-never-read\n", encoding="utf-8")
+
+          hits = []
+          orig_open = builtins.open
+          orig_io_open = io.open
+
+          def guarded_open(file, *args, **kwargs):
+              try:
+                  if Path(file).resolve() == env_path:
+                      hits.append(str(file))
+              except (TypeError, ValueError, OSError):
+                  pass
+              return orig_open(file, *args, **kwargs)
+
+          builtins.open = guarded_open
+          io.open = guarded_open
+          try:
+              with TemporaryDirectory() as tmp_dir:
+                  app = create_app(data_root=Path(tmp_dir), enable_mcp=True)
+                  with TestClient(app) as client:
+                      assert client.get("/api/health").status_code == 200
+                      assert client.get("/api/scenarios").status_code == 200
+          finally:
+              builtins.open = orig_open
+              io.open = orig_io_open
+              if created and env_path.exists():
+                  env_path.unlink()
+
+          assert hits == [], f"Unexpected .env read in offline mode: {hits}"
+          print("Offline .env zero-read isolation verified: 0 hits")
+          PY
+
+      - name: Publish unit test summary
+        if: success()
+        run: |
+          {
+            echo "### Backend Unit Tests & Isolation"
+            echo "- Full offline unit test suite passed (\`tests/unit/\`)"
+            echo "- Offline \`.env\` zero-read isolation verified (**0** open attempts)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  frontend-build:
+    name: Frontend Typecheck & Production Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck and build production bundle
+        run: npm run build
+
+      - name: Publish frontend summary
+        if: success()
+        run: |
+          {
+            echo "### Frontend Build"
+            echo "- TypeScript check (\`tsc -b\`) and Vite production bundle succeeded"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  sandbox-docker-eval:
+    name: Docker Sandbox Security & 24-Task Eval Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv and Python 3.13
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.13"
+
+      - name: Sync dependencies
+        run: uv sync --frozen --dev
+
+      - name: Build sandbox Docker image and bind CI image digest lock
+        run: |
+          docker build -f docker/sandbox/Dockerfile -t agent-sandbox:m1 .
+          IMAGE_ID="$(docker image inspect --format '{{.Id}}' agent-sandbox:m1)"
+          printf '{"image": "agent-sandbox:m1", "image_id": "%s"}' "$IMAGE_ID" > docker/sandbox/image-lock.json
+          echo "Built locked sandbox image: $IMAGE_ID"
+
+      - name: Run live Docker sandbox security smoke gates
+        env:
+          AGENT_LLM_ENABLED: "false"
+        run: uv run pytest tests/integration/test_docker_sandbox_smoke.py -q
+
+      - name: Run live Docker Route B audit integration tests
+        env:
+          AGENT_LLM_ENABLED: "false"
+        run: uv run pytest tests/integration/test_m3_route_b_docker.py -q
+
+      - name: Run 24-task M3 Docker benchmark gate
+        env:
+          AGENT_LLM_ENABLED: "false"
+        run: uv run pytest tests/integration/test_m3_eval_gate.py -q
+
+      - name: Verify zero leftover sandbox containers
+        if: always()
+        run: |
+          LEFTOVER="$(docker ps -aq --filter label=app=agent-sandbox)"
+          if [ -n "$LEFTOVER" ]; then
+            echo "Found leftover sandbox containers: $LEFTOVER"
+            exit 1
+          fi
+          echo "Zero leftover sandbox containers"
+
+      - name: Publish Docker sandbox & benchmark summary
+        if: success()
+        run: |
+          {
+            echo "### Docker Sandbox Security & Benchmark Gate"
+            echo "- Built locked \`agent-sandbox:m1\` container (non-root \`10001:10001\`, read-only rootfs, \`network=none\`, dropped capabilities)"
+            echo "- Passed live container security & crash-recovery smoke gates"
+            echo "- Passed live Route B sandbox audit integration tests"
+            echo "- Passed **24/24** \`eval-m3\` benchmark gate with **0%** task and claim hallucination"
+          } >> "$GITHUB_STEP_SUMMARY"

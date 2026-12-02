@@ -5,6 +5,9 @@ build-backend = "uv_build"
 [project]
 name = "agent-app"
 version = "0.1.0"
+description = "DataPilot: Local trustworthy business and financial data analysis agent with deterministic DSL, Docker sandbox isolation, and independent verification."
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = [
     "langgraph==1.1.0",

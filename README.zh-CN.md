@@ -1,0 +1,225 @@
+<div align="center">
+
+# DataPilot
+
+**本地优先、可审计的商业与财务数据分析 Agent**
+
+确定性 DSL 执行 · SHA-256 锁定 Docker 沙箱 · 独立核验发布 · 零数值幻觉
+
+[![CI](https://github.com/lifuxiaojiedegou/DataPilot-Showcase/actions/workflows/ci.yml/badge.svg)](https://github.com/lifuxiaojiedegou/DataPilot-Showcase/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![React 19 + Vite](https://img.shields.io/badge/Frontend-React%2019%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
+[![Docker Sandbox](https://img.shields.io/badge/Sandbox-Docker%20Locked-2496ED?logo=docker&logoColor=white)](docker/sandbox/Dockerfile)
+[![Benchmark](https://img.shields.io/badge/eval--m3-24%2F24%20(100%25)-2EA043)](benchmark/EVAL-SPEC.md)
+[![Hallucination](https://img.shields.io/badge/Hallucination%20Rate-0.0%25-2EA043)](benchmark/EVAL-SPEC.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+[English](README.md) | **简体中文**
+
+</div>
+
+---
+
+![DataPilot 工作台主视图](assets/showcase/hero-workbench.png)
+
+> **DataPilot 与普通数据分析 Chatbot 的本质区别**：大多数“LLM + Code Interpreter”演示允许模型在自然语言里直接算账，或在宿主机执行未核验代码。**DataPilot 将“规划”、“执行”与“发布”严格解耦**：所有计算都在无网络、只读根文件系统的锁定 Docker 沙箱内完成，经由独立 Verifier 审核通过后才允许发布，每一条结论都可追溯至源数据行与可复现回放记录。
+
+---
+
+## 端到端演示
+
+![DataPilot 端到端操作演示](assets/showcase/demo-walkthrough.gif)
+
+<sub>如需高清流畅视频版，可下载 [`demo-walkthrough.mp4`](assets/showcase/demo-walkthrough.mp4)（1.6 MB）。</sub>
+
+---
+
+## 为什么做 DataPilot？
+
+真实商业与财务报表会暴露出玩具级 LLM 数据分析工具的典型缺陷，DataPilot 针对这些真实痛点逐项做了工程闭环：
+
+| 真实业务痛点 | 常见 LLM 数据分析工具 | DataPilot 的确定性解法 |
+| :--- | :--- | :--- |
+| **数值幻觉与口算偏差** | 模型在回复文本中直接做汇总或估算 | **零模型 `SYNTHESIZE` 发布闸门**：只有通过独立核验的结果才会发布；可选的 `AI 解读` 在发布*之后*异步生成，严格锚定已核验数值 |
+| **脏 Excel 合并标题与编码乱码** | 默认把第 1 行当列名（“销售月报”合并标题导致全表解析失败），或 GB18030 CSV 乱码 | **沙箱隔离导入预览**：宿主机零解析 `.xlsx`；支持点选真实物理表头行、切换工作表、自动识别编码与分隔符（`csv_auto_v1`） |
+| **前导零编号被静默合并（`00123` vs `123`）** | 类型推断将门店号/科目号转为数字，分组汇总时静默合并两家门店 | **前导零保护 + `text_columns` 文本锁**：跨不可变数据集版本持久化，并在 **DSL 校验器** 与 **Route B 行键审计** 双端强制拦截数值化合并 |
+| **隐藏截断与浮点精度漂移** | 仅导出前 1,000 行却标注“完整导出”；金额换算使用 JS 浮点导致尾差 | **诚实截断披露**（展示总行数、已发布行数与分页上限）+ 基于字符串与 `BigInt` 的 **`精确原值 / 万元视图`** 无损格式化 |
+| **非可信代码执行与密钥泄露风险** | 直接在宿主机跑生成代码，或隐式读取 `.env` | **SHA-256 锁定 Docker 沙箱**（`network=none`、只读 rootfs、`cap_drop=ALL`、非 root `10001:10001`）、Route B 一次性人工授权、离线模式 **0 次 `.env` 读取** |
+
+---
+
+## 核心能力展示
+
+### 1. 沙箱隔离脏数据导入与不可变版本控制
+- **宿主机严禁解析 `.xlsx`**：工作表探测、前导行预览、画像生成与查询执行全部收敛在锁定的 `agent-sandbox:m1` 容器内。
+- **物理表头行选择与编号列锁定**：跳过合并标题与空行，从选定表头行起自动探测 CSV 分隔符与编码，并支持手动将任意列锁定为文本编号（`text_columns`）。
+- **原子版本演进**：修改导入选项时先在沙箱中完成画像校验，成功后才原子写入新版本 `v+1`，保证历史运行可回放、输入过期提醒准确。
+
+![沙箱导入预览弹窗](assets/showcase/import-preview-modal.png)
+
+### 2. 双轨执行（Route A / Route B）与独立核验发布
+- **Route A（`verified_dsl`）**：基于冻结数据画像校验结构化 DSL 分析计划，由纯 Python 标准库引擎在 Docker 内确定性执行。
+- **Route B（`sandbox_audited`）**：面对超出 DSL 表达范围的复杂自定义分析，生成受控 Python 脚本并触发 **一次性人工授权审批**，在断网容器内执行，并通过结构、不变量与源表行键一致性审计后才允许发布。
+- **行级可审计溯源**：每份报告自带中文 **计算依据卡片**（筛选条件、去重排序键、边界说明）和 **证据抽屉（Evidence Drawer）**，支持按行核对原始记录。
+
+![离线模式 Route B 沙箱授权执行与运行环境状态](assets/showcase/offline-route-b-approval.png)
+
+### 3. 交互式图表与财务精度体验
+- **交互式 SVG 柱状图**：直接在前端切换 `原顺序 / 降序 / 升序`（基于规范十进制精确比较排序）、悬停查看精确数值，并支持一键切换或下载沙箱审计 PNG。
+- **精确原值 / 万元视图切换**：金额列支持在精确原值与 `万元` 视图间切换（`BigInt` `HALF_UP` 精确四舍五入），点击任意单元格即可复制完整原值。
+- **离线零 Key + 可插拔实时 LLM**：默认 `AGENT_LLM_ENABLED=false` 即可零成本体验完整工作流；开启后可接入 DeepSeek、通义千问（DashScope）、OpenAI 或本地 Ollama，并内置单次/单日费用与调用次数预算熔断。
+
+![交互式图表与证据抽屉](assets/showcase/interactive-chart-evidence.png)
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    UI["React 19 + Vite 工作台<br/>(导入预览 · 交互式 SVG · 证据抽屉)"]
+    API["FastAPI + SSE 服务<br/>(会话运行时 · 预算熔断 · Thin MCP Server)"]
+    GRAPH["LangGraph 状态机编排<br/>(PROFILE → PLAN → CLARIFY / ROUTE → VERIFY → SYNTHESIZE)"]
+    LLM["可选 OpenAI 兼容模型<br/>(Route A 规划 · Route B 代码生成 · 发布后 AI 解读)"]
+    DOCKER["SHA-256 锁定 Docker 沙箱 (agent-sandbox:m1)<br/>(network=none · 只读 rootfs · cap_drop=ALL · UID 10001)"]
+    VERIFIER["独立核验与两阶段发布器<br/>(Schema · 不变量 · 源表行键审计 · 不可变产物包)"]
+    STORE["SQLite + 内容寻址快照<br/>(不可变版本 · 运行 Trace · 审计血缘)"]
+
+    UI <-->|"HTTP / SSE"| API
+    API --> GRAPH
+    GRAPH -.->|"可选（受预算保护）"| LLM
+    GRAPH -->|"DSL / 已授权 Python / 导入预览"| DOCKER
+    DOCKER --> VERIFIER
+    VERIFIER -->|"仅发布通过核验的结果"| STORE
+    STORE --> API
+```
+
+---
+
+## 评测与工程质量验证
+
+以下所有结果均可本地复现，并已在 [GitHub Actions CI](.github/workflows/ci.yml) 中自动化验证：
+
+| 验证维度 | 覆盖范围 | 实测结果 |
+| :--- | :--- | :--- |
+| **离线单元测试** | `tests/unit/`（30 个测试模块：DSL、表格解析、核验器、沙箱策略、API、RAG、MCP、LLM 预算与隔离） | **1,078 项全部通过** |
+| **24 题基准评测 (`eval-m3`)** | 20,120 行零售订单、企业财务表、净值日度数据，覆盖 L1–L4（去重、边界拒答、故障恢复） | **24 / 24 通过（100%）** |
+| **幻觉率指标** | `eval-m3` 任务级与声明级数值幻觉率 | **0.0% / 0.0%** |
+| **Docker 沙箱安全冒烟** | 真实容器验证：非 root `10001:10001`、断网、只读根文件系统、`cap_drop=ALL`、资源限额与崩溃回收 | **全部闸门通过** |
+| **离线密钥零读取隔离** | 在 `AGENT_LLM_ENABLED=false` 下监控仓库 `.env` 打开尝试（含 Chroma 与 FastMCP 启动） | **0 次 `.env` 打开** |
+| **前端构建验证** | `tsc -b && vite build`（严格 TypeScript 类型检查与生产打包） | **通过（0 错误）** |
+
+仓库内的架构与评测设计文档：
+- [开源架构调研对比](01-oss-architecture-benchmark.md) — 工程立项前的架构对标分析
+- [DataPilot 设计 RFC](02-my-agent-rfc.md) — 威胁模型、执行边界、核验协议与 MCP 规范
+- [基准评测规范](benchmark/EVAL-SPEC.md) — 24 题评分标准与幻觉定义
+
+---
+
+## 快速开始
+
+### 环境要求
+- **Python 3.11+** 与 [`uv`](https://docs.astral.sh/uv/)
+- **Node.js 20+**（前端工作台）
+- **Docker Desktop**（Linux 容器模式）
+
+### 1. 克隆仓库并安装依赖
+```bash
+git clone https://github.com/lifuxiaojiedegou/DataPilot-Showcase.git
+cd DataPilot-Showcase
+
+uv sync --dev
+cd frontend && npm ci && cd ..
+```
+
+### 2. 构建并锁定沙箱镜像
+```bash
+docker build -f docker/sandbox/Dockerfile -t agent-sandbox:m1 .
+```
+将本地镜像摘要写入 `docker/sandbox/image-lock.json`：
+```bash
+# macOS / Linux / Git Bash
+IMAGE_ID="$(docker image inspect --format '{{.Id}}' agent-sandbox:m1)"
+printf '{"image": "agent-sandbox:m1", "image_id": "%s"}' "$IMAGE_ID" > docker/sandbox/image-lock.json
+```
+```powershell
+# PowerShell (Windows)
+$id = docker image inspect --format "{{.Id}}" agent-sandbox:m1
+"{`"image`": `"agent-sandbox:m1`", `"image_id`": `"$id`"}" | Set-Content -NoNewline -Encoding utf8 docker/sandbox/image-lock.json
+```
+
+### 3. 零 Key 离线模式启动（开箱体验）
+启动后端（终端 1）：
+```bash
+uv run python -m agent_app.cli serve --host 127.0.0.1 --port 8000
+```
+启动前端工作台（终端 2）：
+```bash
+cd frontend && npm run dev
+```
+浏览器打开 `http://127.0.0.1:5173`。离线模式**无需配置任何 API Key**，即可体验完整沙箱上传预览、内置确定性演示、Route B 授权审批、交互式图表与证据抽屉。
+
+### 4. （可选）接入实时 OpenAI 兼容大模型
+复制 [`.env.example`](.env.example) 为 `.env`，将 `AGENT_LLM_ENABLED` 设为 `true` 并填入模型配置（支持 DeepSeek、通义千问、OpenAI 或本地 Ollama）：
+```dotenv
+AGENT_LLM_ENABLED=true
+AGENT_LLM_BASE_URL=https://api.deepseek.com/v1
+AGENT_LLM_API_KEY=your-api-key
+AGENT_LLM_MODEL=deepseek-flash
+AGENT_LLM_NARRATE=true
+```
+> `.env` 已被 `.gitignore` 忽略，且离线模式下绝不会被读取。
+
+### 5. 运行测试与基准评测
+```bash
+# 离线单元测试（1,078 项，无需启动 Docker）
+uv run pytest tests/unit/ -q
+
+# 真实 Docker 沙箱安全与恢复冒烟测试
+uv run pytest tests/integration/test_docker_sandbox_smoke.py -q
+
+# 运行 24 题 M3 Docker 基准评测
+uv run python -m agent_app.cli eval-m3 --output-dir tmp/eval-m3-run
+```
+
+---
+
+## 目录结构
+
+```text
+.
+├── .github/workflows/ci.yml        # 三作业 CI：单测与 .env 隔离、前端构建、Docker 安全与 24 题基准
+├── assets/showcase/                # 工作台高清截图与端到端演示动图
+├── benchmark/                      # 24 题商业/财务基准数据与评测器（只读红线）
+├── docker/sandbox/                 # 锁定版 Python 3.13 沙箱镜像、入口脚本与 SHA-256 镜像锁
+├── frontend/                       # React 19 + TypeScript + Vite 工作台
+├── src/agent_app/
+│   ├── api/                        # FastAPI 路由、SSE 推送、产物发布、上传校验、FastMCP 服务
+│   ├── dsl/                        # 确定性规划器与基于冻结画像的校验器
+│   ├── graph/                      # LangGraph 状态机（PROFILE → PLAN → EXEC → VERIFY → SYNTHESIZE）
+│   ├── interactive/                # 会话运行时、数据集选项并发锁、澄清/审批中断机制
+│   ├── llm/                        # 可选 OpenAI 兼容模型、Route B 代码生成与发布后解读
+│   ├── rag/                        # 本地 Chroma 指标口径检索与溯源
+│   ├── runtime_core/               # 纯标准库表格解析、画像（v2）与 DSL 执行引擎
+│   ├── sandbox/                    # Docker 安全策略检查、容器执行器、产物收集与冒烟闸门
+│   ├── storage/                    # SQLite 状态库、不可变版本摄取与内容寻址快照
+│   └── verify/                     # 独立核验器、源表行键审计与原子两阶段发布器
+└── tests/
+    ├── unit/                       # 1,078 项快速离线单元测试
+    └── integration/                # 真实 Docker 安全、Route B 与 M1–M3 基准门禁测试
+```
+
+---
+
+## 核心工程红线
+
+1. **宿主机零 `.xlsx` 解析**：所有 Excel 读取均在具备严格 CPU/内存/PIDs/文件系统配额的 `agent-sandbox:m1` 内完成。
+2. **纯标准库 `runtime_core`**：`src/agent_app/runtime_core/` 不引入重型外部依赖（仅在生成审计 PNG 时惰性加载 `matplotlib`）。
+3. **不可变版本与确定性回放**：数据集选项更新须先通过沙箱画像验证再原子发布 `v+1`，历史报告严格绑定原始快照与 `v2` 画像版本。
+4. **严格发布边界**：`SYNTHESIZE` 阶段零模型调用，任何候选表格或图表未通过独立核验均不得对外发布。
+
+---
+
+## 开源协议
+
+基于 [MIT License](LICENSE) 开源。
