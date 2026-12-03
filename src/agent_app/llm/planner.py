@@ -184,7 +184,7 @@ class OpenAICompatiblePlanner(_Provider):
         return ModelCallMetadata(
             provider=self.settings.provider_name,
             model_alias=self.settings.model,
-            prompt_version="llm_plan_v1",
+            prompt_version="llm_plan_v2",
             schema_version="rfc_0_2",
             max_output_tokens=self.settings.max_output_tokens,
             usage_source="estimated",

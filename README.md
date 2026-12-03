@@ -56,7 +56,7 @@ Real business and financial spreadsheets break toy "LLM + Code Interpreter" demo
 ### 1. Sandboxed Dirty-Data Import & Immutable Versioning
 - **Host never parses `.xlsx`**: all workbook inspection, sheet discovery, profiling, and execution run inside the locked `agent-sandbox:m1` container.
 - **Physical header-row selection, ID pinning & disclosure-date binding**: skip merged title rows, auto-detect CSV encoding/delimiter from the chosen header row, lock identifier columns as text (`text_columns`) without losing leading zeros, and bind custom financial disclosure columns (`published_at_column`) for point-in-time anti-look-ahead alignment (mutually exclusive with `text_columns` and structurally blocked from `period_end` columns).
-- **Atomic version evolution**: changing import options creates an immutable dataset version (`v+1`) only *after* sandbox validation succeeds (preserving out-of-window column bindings on wide-sheet preview truncation), keeping historical run provenance and stale-input detection exact.
+- **Atomic version evolution**: under default `auto_profile=true`, changing import options creates an immutable dataset version (`v+1`) only *after* sandbox validation succeeds (preserving out-of-window column bindings on wide-sheet preview truncation), keeping historical run provenance and stale-input detection exact.
 
 ![Import Preview Modal](assets/showcase/import-preview-modal.png)
 
@@ -101,20 +101,28 @@ flowchart LR
 
 ## Verification & Benchmark Results
 
-All metrics below are reproducible locally and enforced in [GitHub Actions CI](.github/workflows/ci.yml):
+### CI-Enforced Gates
+
+All gates below are reproducible locally and automatically enforced in [GitHub Actions CI](.github/workflows/ci.yml):
 
 | Gate | Scope | Verified Result |
 | :--- | :--- | :--- |
 | **Offline Unit Suite** | `tests/unit/` (31 test modules: DSL, tabular, point-in-time disclosure binding, verifier, sandbox policy, API, RAG, MCP, LLM budget/isolation) | **1,164 passed** |
-| **24-Task Benchmark (`eval-m3`, offline)** | Fixed-planner regression suite on retail orders (20,120 rows), corporate financials, and daily NAV across L1–L4 (`21 verified_dsl` + `3 planning-stage boundary decisions`) | **24 / 24 passed (100%)** |
+| **24-Task Benchmark (`eval-m3`, offline)** | Fixed-planner regression suite (`M3FixturePlanner`) on retail orders (20,120 rows), corporate financials, and daily NAV across L1–L4 (`21 verified_dsl` + `3 planning-stage boundary decisions`) | **24 / 24 passed (100%)** |
 | **Hallucination Metrics (offline)** | Task-level & claim-level numeric hallucination rate across offline `eval-m3` | **0.0% / 0.0%** |
-| **Live LLM 24-Task Eval (`deepseek-flash`)** | Real online `deepseek-flash` (`thinking=off`, strict RFC `6,000B / 1,800` caps) scored by frozen `evaluate.py` + `PostPublicationNarrator` grounding gate ([full report](reports/LIVE-EVAL-REPORT.md)) | **9 / 24 Pass@1** (up from `4/24` baseline) · **0 / 1,071 (0.0%)** evidence-missing & wrong matched claims · **68.8%** pre-exec validator interception · **11/12** ungrounded narrations blocked · **$0.043** total cost |
 | **Docker Security Smoke** | Live container checks: non-root `10001:10001`, `network=none`, read-only rootfs, `cap_drop=ALL`, PID/CPU/RAM limits, crash recovery | **All gates passed** |
 | **Offline Secret Isolation** | File-open hook on repo `.env` with process env `AGENT_LLM_ENABLED=false` (including Chroma & FastMCP startup) | **0 `.env` open attempts** |
 | **Frontend Tests & Build** | `npm test` (3 unit tests) + `tsc -b && vite build` (strict TypeScript + production bundle) | **Passed (0 errors)** |
 
+### Historical Single-Round Live LLM Evaluation (Not Run in CI)
+
+To measure real online model behavior separately from the offline fixture regression above, we ran a standalone single-round 24-task evaluation with **`deepseek-flash`** (`thinking=off`, strict RFC `6,000B / 1,800` caps, real Docker sandbox) scored verbatim by the frozen `benchmark/evaluate.py` ([full report](reports/LIVE-EVAL-REPORT.md)):
+
+- **Pass@1**: rose from **`4 / 24 (16.7%)`** baseline to **`9 / 24 (37.5%)`** after fixing DeepSeek `json_object` wrapper echo and RFC `6,000B` multi-table prompt overflow (estimated cost **$0.043** for the 24-task `v1` run + narration).
+- **Evidence & Claim Breakdown (`v1`)**: **`0 / 1,071`** evidence-missing claims (`evidence:*`), **`0 / 62`** wrong values on matched coordinates (`wrong_claims`), and **`1,009`** verified values emitted in unexpected rows or result shapes across 5 tasks (official `evaluate.py` `numeric_hallucination`: `5/24` task-level, `1,009/1,071` claim-level); pre-execution validation rejected `33 / 48` plan proposals, and `11 / 12` generated narrations did not pass strict grounding rules.
+
 Architecture and evaluation reports included in this repository:
-- [Live LLM 24-Task Evaluation Report](reports/LIVE-EVAL-REPORT.md) — real `deepseek-flash` Pass@1, `v0 → v1` eval-driven fixes, thinking-chain ablation, latency/cost, guardrail interception & failure taxonomy
+- [Live LLM 24-Task Evaluation Report](reports/LIVE-EVAL-REPORT.md) — standalone `deepseek-flash` Pass@1, `v0 → v1` eval-driven fixes, thinking-chain ablation, latency/cost, rule rejections & failure taxonomy
 - [OSS Architecture Benchmark](01-oss-architecture-benchmark.md) — comparative architecture study prior to implementation
 - [DataPilot Design RFC](02-my-agent-rfc.md) — threat model, execution boundaries, verification protocol, and MCP design
 - [Benchmark Evaluation Spec](benchmark/EVAL-SPEC.md) — 24-task scoring rubric and hallucination definitions

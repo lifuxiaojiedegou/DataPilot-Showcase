@@ -6,19 +6,22 @@
 
 ## 1. Executive Summary & Comparison
 
-| Run / Configuration | Pass@1 (`evaluate.py`) | L1 / L2 / L3 / L4 | Evidence-Missing Claims (`evidence:*`) | Wrong Matched Claims (`wrong_claims`) | `evaluate.py` `unsupported_claims`† | Validator Pre-Exec Interceptions | Narrator Grounding Interceptions | Total Cost (24 tasks) |
+| Run / Configuration | Pass@1 (`evaluate.py`) | L1 / L2 / L3 / L4 | Evidence-Missing (`evidence:*`) | Wrong Matched (`wrong_claims`) | Unexpected Coord/Shape (`numeric:unexpected:*`)† | Pre-Exec Plan Rejections | Narrator Rule Rejections | Total Cost (24 tasks) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | **Offline Fixture Baseline** (`M3FixturePlanner`, Docker) | **24 / 24 (100.0%)** | `6/6 · 6/6 · 6/6 · 6/6` | `0 / 88 (0.0%)` | `0 / 88 (0.0%)` | `0` | N/A | N/A | `$0.00` (offline) |
-| **Live `v0` Baseline** (`deepseek-flash` @ `05ab7a7`, `thinking=off`) | **4 / 24 (16.7%)** | `3/6 · 1/6 · 0/6 · 0/6` | **`0 / 31 (0.0%)`** | `5 / 31` (`L1-03` missed year filter) | `0` | `33 / 38` calls (`86.8%`) + `7` pre-flight budget blocks | `4 / 5` (`80.0%`) | `$0.0315` (~¥0.23) |
-| **Live `v1` After Eval-Driven Fixes** (`deepseek-flash`, `thinking=off`) | **9 / 24 (37.5%)** | **`5/6 · 2/6 · 0/6 · 2/6`** | **`0 / 1,071 (0.0%)`** | **`0 / 1,071 (0.0%)`** | `1,009` (`100%` `numeric:unexpected:*` extra verified rows/shapes) | `33 / 48` calls (`68.8%`) | `11 / 12` (`91.7%`) | **`$0.0430`** (~¥0.31) |
-| **Live `v1-thinking` Ablation** (`thinking=on`, early-stopped at N=14) | `≤ 3 / 14` (`11/14` truncated) | `3/6 · 0/6 · 0/2 · —` | `0` (on completed) | — | — | `11 / 14` hit `1,800×3=5,400` output-token truncation | `3 / 3` (`100%`) | Early-stopped (`31–49s`/task) |
+| **Live `v0` Baseline** (`deepseek-flash` @ `05ab7a7`, `thinking=off`) | **4 / 24 (16.7%)** | `3/6 · 1/6 · 0/6 · 0/6` | **`0 / 31 (0.0%)`** | `5 / 31` (`L1-03` missed year filter) | `0` | `33 / 38` proposals + `7` pre-flight budget blocks | `4 / 5` failed rule | `$0.0315` (~¥0.23) |
+| **Live `v1` After Eval-Driven Fixes** (`deepseek-flash`, `thinking=off`) | **9 / 24 (37.5%)** | **`5/6 · 2/6 · 0/6 · 2/6`** | **`0 / 1,071 (0.0%)`** | **`0 / 62 (0.0%)`** | `1,009 / 1,071` (5 tasks; verified extra rows/shapes) | `33 / 48` proposals rejected | `11 / 12` failed rule | **`$0.0430`** (~¥0.31) |
+| **Live `v1-thinking` Ablation** (`thinking=on`, early-stopped at N=14) | `≤ 3 / 14` (`11/14` truncated) | `3/6 · 0/6 · 0/2 · —` | `0` (on completed) | — | — | `11 / 14` hit `1,800×3=5,400` output-token truncation | `3 / 3` failed rule | Early-stopped (`31–49s`/task) |
 
-> **†Important distinction on `evaluate.py`'s `unsupported_claims`**: In [benchmark/evaluate.py](../benchmark/evaluate.py#L303-L326), `unsupported_numeric_claims` is the union of `evidence:*` (numbers lacking valid same-run cryptographic evidence) **and** `numeric:unexpected:*` (verified numbers in extra rows or mismatched result shapes). In `v1`, **all 1,009** `unsupported_claims` came from `numeric:unexpected:*` across 5 completed `verified_dsl` tasks—most notably `L2-05` (`998` extra verified rows because the LLM ran `clean(action="mark")` without filtering `is_spike == True`). **Zero** fabricated or evidence-missing numbers (`evidence:* = 0 / 1,071`, `numeric:extra_claims = 0`) and **zero** wrong matched numeric values (`wrong_claims = 0 / 1,071`) were ever published.
+> **†Official `evaluate.py` `numeric_hallucination` & exact denominator decomposition**: Under [benchmark/evaluate.py](../benchmark/evaluate.py#L303-L326) and [summarize](../benchmark/evaluate.py#L457), `unsupported_numeric_claims` is the union of `evidence:*` (missing/mismatched cryptographic evidence) **and** `numeric:unexpected:*` (values emitted in unexpected rows or result shapes). On `v1`, `evaluate.py`'s verbatim `numeric_hallucination` is **task-level `5 / 24 (20.83%)`** and **claim-level `1,009 / 1,071 (94.21%)`**. Decomposing those `1,071` emitted values across their distinct denominators:
+> - **Missing cryptographic evidence (`evidence:*`)**: **`0 / 1,071 (0.0%)`** (plus `numeric:extra_claims = 0`)
+> - **Wrong values on matched coordinates (`wrong_claims`)**: **`0 / 62 (0.0%)`** (the 62 numeric claims matching expected keys/fields)
+> - **Unexpected coordinates or output shapes (`numeric:unexpected:*`)**: **`1,009 / 1,071`** across 5 completed `verified_dsl` tasks—predominantly `L2-05` (`998` verified non-spike rows because the LLM ran `clean(action="mark")` without filtering `is_spike == True`). While these values are backed by verified DSL execution rather than fabricated, they still fail task correctness.
 
-### Core Architectural Proof Points
-1. **Zero Fabricated Numbers Even When the LLM Fails**: Even with a lightweight, low-cost model (`deepseek-flash`, `$0.0018/task`) scoring `0/6` on complex multi-step financial DAGs (`L3`), **every single published number (`1,071 / 1,071`) carried valid same-run cryptographic evidence** and **0 matched numeric claims were wrong**. Nine invalid plans were stopped fail-closed at `PLAN` with zero output published.
-2. **Post-Publication Narrator Fail-Closed Gate**: Across `12` completed `verified_dsl` runs in `v1`, `PostPublicationNarrator` attempted natural-language executive summaries and **intercepted `11 / 12` (`91.7%`)** because `verify_grounded_numbers` detected unanchored numeric tokens (such as year/filter literals like `2025` or `0` not explicitly bound in metric values). **Zero ungrounded narrated numbers reached the user.**
-3. **Real Eval-Driven Bug Discovery (`v0 → v1`, +20.8pp Pass@1)**: Running live `deepseek-flash` immediately exposed **2 real production bugs** that 1,162 offline unit tests and deterministic fixtures never caught—fixing both without relaxing RFC §5's `6,000`-byte input / `1,800`-token output hard limits raised Pass@1 from `4/24` to `9/24` (`L1: 5/6`, `L4: 2/6`, `BUDGET_EXHAUSTED: 7 → 0`).
+### Core Architectural Observations
+1. **Evidence Binding & Fail-Closed Behavior Under Real LLM Errors**: Even when a fast, low-cost model (`deepseek-flash`, `$0.0018/task`) scores `0/6` on complex multi-step financial DAGs (`L3`), **every emitted number (`1,071 / 1,071`) carried valid same-run cryptographic evidence** and **none of the `62` matched numeric claims had a wrong value (`0 / 62`)**. Nine unrecoverable plans were rejected fail-closed at `PLAN` with zero output published.
+2. **Post-Publication Narrator Strict Grounding Gate**: Across `12` completed `verified_dsl` runs in `v1`, **`11 / 12` generated summaries failed `verify_grounded_numbers`** and were dropped before reaching the user. Note that this rule is deliberately conservative and also rejects valid filter/year literals (such as `2025` or `0` from `basis_card.filters`) not explicitly bound as metric values—so `11/12` measures strict rule-rejection rate (including false positives), not true hallucination precision.
+3. **Real Eval-Driven Bug Discovery (`v0 → v1`, `4/24 → 9/24`)**: Running live `deepseek-flash` immediately exposed **2 real production bugs** that 1,162 pre-fix offline unit tests and deterministic fixtures never caught—fixing both without relaxing RFC §5's `6,000`-byte input / `1,800`-token output hard limits raised single-round Pass@1 from `4/24 (16.7%)` to `9/24 (37.5%)` (`L1: 5/6`, `L4: 2/6`, `BUDGET_EXHAUSTED: 7 → 0`).
 
 ---
 
@@ -94,11 +97,11 @@ To test whether enabling DeepSeek's reasoning chain improves complex `L2`/`L3` m
 
 ---
 
-## 5. Guardrail Interception & Failure Attribution (`v1`)
+## 5. Pre-Execution Validation Rejections & Failure Attribution (`v1`)
 
 ### 5.1 Pre-Execution Validator & Bounded Retry Breakdown
-- **Total raw LLM plan proposals**: `48` calls across 24 tasks (`15` accepted, **`33` rejected pre-execution = `68.8%` interception rate**).
-- **Rejection codes**: `SCHEMA_INVALID` × `22` (`66.7%`), `COLUMN_MISMATCH` × `6` (`18.2%`), `POLICY_DENIED` × `5` (`15.2%`).
+- **Total raw LLM plan proposals**: `48` calls across 24 tasks (`15` accepted, **`33 / 48` proposals rejected pre-execution** by schema, column, or policy rules).
+- **Rejection codes**: `SCHEMA_INVALID` × `22`, `COLUMN_MISMATCH` × `6`, `POLICY_DENIED` × `5`.
 - **Auto-retry recovery**: `13` tasks triggered `plan_retry`; `4` recovered to valid `verified_dsl` execution (`L1-03`, `L2-01`, `L2-05`, `L3-01`), of which `L1-03` (bar chart) passed full `evaluate.py` grading on retry 2. The other `9` tasks exhausted 2 retries and failed closed with **0 unverified numbers published**.
 
 ### 5.2 Root-Cause Taxonomy of All 15 Failed Tasks in `v1`
@@ -145,6 +148,6 @@ To test whether enabling DeepSeek's reasoning chain improves complex `L2`/`L3` m
 
 ## 7. Actionable Next Steps Derived from This Evaluation
 
-1. **Actionable `SCHEMA_INVALID` Retry Feedback (Highest Leverage)**: `22 / 33` pre-execution rejections (`66.7%`) were `SCHEMA_INVALID`, where the planner currently receives an opaque error string. Extending Sprint 1's privacy-safe `PlanFeedbackDetail` to emit sanitized Pydantic field-path hints (e.g., `steps[1].options.metrics[0].fields` type/missing-key reason, zero raw column/cell leaks) directly targets all 6 `L3` schema failures.
+1. **Actionable `SCHEMA_INVALID` Retry Feedback (Highest Leverage)**: `22 / 33` pre-execution rejections (`66.7%`) were `SCHEMA_INVALID`, where the planner currently receives an opaque error string. Extending Sprint 1's privacy-safe `PlanFeedbackDetail` to emit sanitized Pydantic field-path hints (e.g., `steps[1].options.metrics[0].fields` type/missing-key reason, zero raw column/cell leaks) directly targets the `4` `L3` `SCHEMA_INVALID` failures (`L3-02`, `L3-03`, `L3-05`, `L3-06`; the other two `L3` tasks were `L3-04` `COLUMN_MISMATCH` and `L3-01` executing as `table` instead of `scalar`).
 2. **Stronger Planner Model Comparison**: Re-run the identical harness with a stronger non-thinking planner (e.g., `deepseek-chat`, `gpt-4o`, or `claude-sonnet`) to separate *model capability ceiling* on 4–6 step financial DAGs (`L3`) from *DSL prompt ergonomics*.
 3. **Narrator Grounding Whitelist Calibration**: `PostPublicationNarrator` achieved `0` ungrounded number leaks but rejected `11 / 12` summaries (`91.7%`), largely because filter/date literals already present in `basis_card.filters` (e.g., `2025`, `0`) were treated as ungrounded metric numbers. Whitelisting verified `basis_card.filters` literals and calendar years from `basis_card` dates will improve usable narration rate without loosening metric-number grounding.
