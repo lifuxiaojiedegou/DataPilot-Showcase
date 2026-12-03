@@ -257,7 +257,7 @@ uv run python -m agent_app.cli eval-m3 --output-dir tmp/eval-m3-run
 
 1. **宿主机零 `.xlsx` 解析**：所有 Excel 读取均在具备严格 CPU/内存/PIDs/文件系统配额的 `agent-sandbox:m1` 内完成。
 2. **纯标准库 `runtime_core`**：`src/agent_app/runtime_core/` 零第三方依赖（审计 PNG 的 `matplotlib` 渲染隔离在 `docker/sandbox/entrypoint.py`）。
-3. **不可变版本与 Route A 确定性回放**：数据集选项更新须先通过沙箱画像验证再原子发布 `v+1`，历史报告严格绑定原始快照与 `v2` 画像版本；Route A 支持确定性计划重放，Route B 重跑会重新生成沙箱脚本以核验可复现性并维持 `sandbox_audited` 级别。
+3. **不可变版本与 Route A 确定性回放**：在默认 `auto_profile=true` 下，数据集选项更新须先通过沙箱画像验证再原子发布 `v+1`，历史报告严格绑定原始快照与 `v2` 画像版本；Route A 支持确定性计划重放，Route B 重跑会重新生成沙箱脚本以核验可复现性并维持 `sandbox_audited` 级别。
 4. **严格发布边界**：`SYNTHESIZE` 阶段零模型调用，任何候选表格或图表未通过独立核验均不得对外发布。
 
 ---
