@@ -4,14 +4,14 @@
 
 **本地优先、可审计的商业与财务数据分析 Agent**
 
-确定性 DSL 执行 · SHA-256 锁定 Docker 沙箱 · 独立核验发布 · 离线 `eval-m3` 0.0% 数值幻觉
+确定性 DSL 执行 · SHA-256 锁定 Docker 沙箱 · 发布前独立核验
 
 [![CI](https://github.com/lifuxiaojiedegou/DataPilot-Showcase/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lifuxiaojiedegou/DataPilot-Showcase/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![React 19 + Vite](https://img.shields.io/badge/Frontend-React%2019%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
 [![Docker Sandbox](https://img.shields.io/badge/Sandbox-Docker%20Locked-2496ED?logo=docker&logoColor=white)](docker/sandbox/Dockerfile)
-[![Benchmark](https://img.shields.io/badge/eval--m3%20(offline)-24%2F24%20(100%25)-2EA043)](benchmark/EVAL-SPEC.md)
-[![Hallucination](https://img.shields.io/badge/eval--m3%20Hallucination-0.0%25-2EA043)](benchmark/EVAL-SPEC.md)
+[![固定规划器端到端回归（24/24）](https://img.shields.io/badge/Fixed%20planner%20E2E%20regression-24%2F24-2EA043)](benchmark/EVAL-SPEC.md)
+[![真实模型历史单轮评测报告](https://img.shields.io/badge/Live%20LLM%20evaluation-single%20round%20report-526780)](reports/LIVE-EVAL-REPORT.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 [English](README.md) | **简体中文**

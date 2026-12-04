@@ -4,14 +4,14 @@
 
 **Local-First, Auditable Business & Financial Data Analysis Agent**
 
-Deterministic DSL execution · SHA-256 locked Docker sandbox · Independent verification · 0.0% hallucination on offline `eval-m3`
+Deterministic DSL execution · SHA-256 locked Docker sandbox · Independent verification before publication
 
 [![CI](https://github.com/lifuxiaojiedegou/DataPilot-Showcase/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lifuxiaojiedegou/DataPilot-Showcase/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![React 19 + Vite](https://img.shields.io/badge/Frontend-React%2019%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
 [![Docker Sandbox](https://img.shields.io/badge/Sandbox-Docker%20Locked-2496ED?logo=docker&logoColor=white)](docker/sandbox/Dockerfile)
-[![Benchmark](https://img.shields.io/badge/eval--m3%20(offline)-24%2F24%20(100%25)-2EA043)](benchmark/EVAL-SPEC.md)
-[![Hallucination](https://img.shields.io/badge/eval--m3%20Hallucination-0.0%25-2EA043)](benchmark/EVAL-SPEC.md)
+[![Fixed-planner end-to-end regression (24/24)](https://img.shields.io/badge/Fixed%20planner%20E2E%20regression-24%2F24-2EA043)](benchmark/EVAL-SPEC.md)
+[![Historical single-round live-model evaluation report](https://img.shields.io/badge/Live%20LLM%20evaluation-single%20round%20report-526780)](reports/LIVE-EVAL-REPORT.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md)
