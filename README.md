@@ -11,7 +11,7 @@ Deterministic DSL execution · SHA-256 locked Docker sandbox · Independent veri
 [![React 19 + Vite](https://img.shields.io/badge/Frontend-React%2019%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
 [![Docker Sandbox](https://img.shields.io/badge/Sandbox-Docker%20Locked-2496ED?logo=docker&logoColor=white)](docker/sandbox/Dockerfile)
 [![Fixed-planner end-to-end regression (24/24)](https://img.shields.io/badge/Fixed%20planner%20E2E%20regression-24%2F24-2EA043)](benchmark/EVAL-SPEC.md)
-[![Historical single-round live-model evaluation report](https://img.shields.io/badge/Live%20LLM%20evaluation-single%20round%20report-526780)](reports/LIVE-EVAL-REPORT.md)
+[![Paired live-model evaluation report](https://img.shields.io/badge/Live%20LLM%20evaluation-3%20paired%20rounds-526780)](reports/LIVE-EVAL-REPORT.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md)
@@ -107,14 +107,16 @@ All gates below are reproducible locally and automatically enforced in [GitHub A
 
 | Gate | Scope | Verified Result |
 | :--- | :--- | :--- |
-| **Offline Unit Suite** | `tests/unit/` (31 test modules: DSL, tabular, point-in-time disclosure binding, verifier, sandbox policy, API, RAG, MCP, LLM budget/isolation) | **1,164 passed** |
+| **Offline Unit Suite** | `tests/unit/` (32 test modules: DSL, tabular, point-in-time disclosure binding, verifier, sandbox policy, API, RAG, MCP, LLM budget/isolation) | **1,177 passed** |
 | **24-Task Benchmark (`eval-m3`, offline)** | Fixed-planner regression suite (`M3FixturePlanner`) on retail orders (20,120 rows), corporate financials, and daily NAV across L1–L4 (`21 verified_dsl` + `3 planning-stage boundary decisions`) | **24 / 24 passed (100%)** |
 | **Hallucination Metrics (offline)** | Task-level & claim-level numeric hallucination rate across offline `eval-m3` | **0.0% / 0.0%** |
 | **Docker Security Smoke** | Live container checks: non-root `10001:10001`, `network=none`, read-only rootfs, `cap_drop=ALL`, PID/CPU/RAM limits, crash recovery | **All gates passed** |
 | **Offline Secret Isolation** | File-open hook on repo `.env` with process env `AGENT_LLM_ENABLED=false` (including Chroma & FastMCP startup) | **0 `.env` open attempts** |
 | **Frontend Tests & Build** | `npm test` (3 unit tests) + `tsc -b && vite build` (strict TypeScript + production bundle) | **Passed (0 errors)** |
 
-### Historical Single-Round Live LLM Evaluation (Not Run in CI)
+### Live LLM Evaluations (Run Outside CI)
+
+The follow-up paired experiment compared generic and field-level retry feedback on the same 24 tasks across three rounds. Both arms passed **27/72 (37.5%)**. [Paired evaluation](reports/LIVE-EVAL-REPORT.md#9-paired-live-evaluation-of-field-level-feedback-2026-12-05)
 
 To measure real online model behavior separately from the offline fixture regression above, we ran a standalone single-round 24-task evaluation with **`deepseek-flash`** (`thinking=off`, strict RFC `6,000B / 1,800` caps, real Docker sandbox) scored verbatim by the frozen `benchmark/evaluate.py` ([full report](reports/LIVE-EVAL-REPORT.md)):
 
@@ -213,7 +215,7 @@ uv run python -m agent_app.cli serve --host 127.0.0.1 --port 8000
 
 ### 5. Run verification & benchmark suites
 ```bash
-# Unit test suite (1,164 tests, offline, no Docker needed)
+# Unit test suite (1,177 tests, offline, no Docker needed)
 uv run pytest tests/unit/ -q
 
 # Live Docker sandbox security smoke gates
@@ -247,7 +249,7 @@ uv run python -m agent_app.cli eval-m3 --output-dir tmp/eval-m3-run
 │   ├── storage/                    # SQLite store, immutable versioned intake, content-addressed snapshots
 │   └── verify/                     # Independent verifier, source row-key auditor, atomic two-stage publisher
 └── tests/
-    ├── unit/                       # 1,164 fast offline unit tests
+    ├── unit/                       # 1,177 fast offline unit tests
     └── integration/                # Live Docker security, Route B, and M1–M3 benchmark gates
 ```
 

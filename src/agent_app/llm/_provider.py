@@ -9,7 +9,6 @@ from .client import (
     LlmClientError,
     OpenAICompatibleClient,
     contains_secret,
-    extract_json_object,
 )
 from .config import LlmSettings
 
@@ -51,7 +50,7 @@ class _Provider:
         self._usage.last = response.usage
         if contains_secret(response.content, self.settings.api_key):
             raise LlmClientError("LLM response contained credentials")
-        payload = extract_json_object(response.content)
+        payload = response.json_object()
         normalized = json.dumps(payload, ensure_ascii=False)
         if contains_secret(normalized, self.settings.api_key):
             raise LlmClientError("LLM response contained credentials")

@@ -108,7 +108,7 @@ To test whether enabling DeepSeek's reasoning chain improves complex `L2`/`L3` m
 
 | Failure Category | Count | Tasks | Concrete Root Cause |
 | --- | --- | --- | --- |
-| **1. Complex DSL Schema / Op-Syntax Exhaustion (Fail-Closed)** | **8** | `L1-04`, `L3-02`, `L3-03`, `L3-04`, `L3-05`, `L3-06`, `L4-04`, `L4-06` | `deepseek-flash` mis-parameterized multi-step `clean` / `period_shift` / `metric` / `boundary` options or dropped columns across steps (`SCHEMA_INVALID` × 6, `COLUMN_MISMATCH` × 2). Because `SCHEMA_INVALID` retry feedback is currently a generic message (without Pydantic field path), the model repeated the same structural mistake across retries. **0 unverified output published.** |
+| **1. Complex DSL Schema / Op-Syntax Exhaustion (Fail-Closed)** | **8** | `L1-04`, `L3-02`, `L3-03`, `L3-04`, `L3-05`, `L3-06`, `L4-04`, `L4-06` | `deepseek-flash` mis-parameterized multi-step `clean` / `period_shift` / `metric` / `boundary` options or dropped columns across steps (`SCHEMA_INVALID` × 6, `COLUMN_MISMATCH` × 2). In this round, `SCHEMA_INVALID` retries received a generic message without a Pydantic field path. **0 unverified output published.** |
 | **2. Route-Policy Interception (Fail-Closed)** | **1** | `L2-04` | Model attempted disallowed operations / unauthorized route on calendar-diff missing-date enumeration; intercepted `POLICY_DENIED` × 3 with **0 output published**. |
 | **3. Verified DSL — Semantic Filter / Scope Omission** | **2** | `L2-05`, `L2-06` | Valid DSL executed cleanly in Docker (`0` wrong matched values, `0` evidence-missing claims), but `L2-05` ran `clean(action="mark")` without filtering `is_spike == True` (emitting 998 extra verified non-spike rows) and `L2-06` emitted 5 extra verified grouping rows (`table:row_keys`). |
 | **4. Verified DSL — Output Kind / Boundary Contract Mismatch** | **4** | `L2-01`, `L3-01`, `L4-03`, `L4-05` | `L2-01` & `L3-01` returned verified `table` rows instead of `scalar`; `L4-03` returned verified `scalar` (`matched_rows=0`) instead of `decision/empty/no_matching_rows` via `boundary`; `L4-05` correctly returned `decision/clarification/ambiguous_metric` in `0.70s` but proposed different `clarification_fields` IDs than the benchmark's required field list. |
@@ -148,6 +148,47 @@ To test whether enabling DeepSeek's reasoning chain improves complex `L2`/`L3` m
 
 ## 7. Actionable Next Steps Derived from This Evaluation
 
-1. **Actionable `SCHEMA_INVALID` Retry Feedback (Highest Leverage)**: `22 / 33` pre-execution rejections (`66.7%`) were `SCHEMA_INVALID`, where the planner currently receives an opaque error string. Extending Sprint 1's privacy-safe `PlanFeedbackDetail` to emit sanitized Pydantic field-path hints (e.g., `steps[1].options.metrics[0].fields` type/missing-key reason, zero raw column/cell leaks) directly targets the `4` `L3` `SCHEMA_INVALID` failures (`L3-02`, `L3-03`, `L3-05`, `L3-06`; the other two `L3` tasks were `L3-04` `COLUMN_MISMATCH` and `L3-01` executing as `table` instead of `scalar`).
+1. **Field-level retry feedback (tested)**. In the v1 round, `22 / 33` pre-execution rejections shared the `SCHEMA_INVALID` code. This motivated a test of field-level feedback. Both arms subsequently passed 27/72 task runs. Field paths remain available for diagnosis. [Paired results and failure analysis](#9-paired-live-evaluation-of-field-level-feedback-2026-12-05)
 2. **Stronger Planner Model Comparison**: Re-run the identical harness with a stronger non-thinking planner (e.g., `deepseek-chat`, `gpt-4o`, or `claude-sonnet`) to separate *model capability ceiling* on 4–6 step financial DAGs (`L3`) from *DSL prompt ergonomics*.
 3. **Narrator Grounding Whitelist Calibration**: `PostPublicationNarrator` achieved `0` ungrounded number leaks but rejected `11 / 12` summaries (`91.7%`), largely because filter/date literals already present in `basis_card.filters` (e.g., `2025`, `0`) were treated as ungrounded metric numbers. Whitelisting verified `basis_card.filters` literals and calendar years from `basis_card` dates will improve usable narration rate without loosening metric-number grounding.
+
+## 8. Replaying a round and comparing planning feedback
+
+The fixture round exercises the production graph, sandbox and grader. With a required field deliberately removed from the first L1-01 proposal, the retry received `missing_field` at `result.source`. The fixture supplied a complete plan on retry. All 24 tasks passed, and grading the archived submission again produced the same report byte for byte. The live result in Section 1 remains the historical single-round measurement.
+
+From the repository root, use a fresh output directory for each run:
+
+```sh
+uv run python scripts/live_eval_m3.py --inject-fault L1-01 --output-dir reports/live-runs/fixture-example
+uv run python benchmark/evaluate.py reports/live-runs/fixture-example/submission.json --output reports/live-runs/fixture-example/rescored.json
+uv run python scripts/analyze_live_eval.py reports/live-runs/fixture-example
+```
+
+Each archive contains the official submission and report, per-task proposals, the feedback each attempt actually saw, and SHA-256 digests. Individual submissions under `tasks/<id>/` can also be graded with the same command. Completed tasks remain available after an interruption. The archive stays local under the Git-ignored `reports/live-runs/` directory.
+
+For a paid comparison, explicitly select `--live` and supply the model configuration in the process environment, including `AGENT_LLM_ENABLED=true`. Both arms run the same code. `--feedback legacy` sends the earlier generic schema error; `--feedback field` sends the bounded field hint. Alternate the starting arm across three paired rounds using `--round 1` through `--round 3`. Fix the model, thinking setting, token caps, and narration setting across arms. The live runner shares its evaluation ledger across rounds for daily limits.
+
+The analyzer classifies saved proposals identically in both arms. It reports repeated error category and sanitized path, schema recovery on the next proposal, and final task Pass@1 separately. Cache counts cover planning calls with provider-reported hit and miss tokens, split by initial attempt and retry. An unavailable hit ratio is reported as `null`.
+
+## 9. Paired live evaluation of field-level feedback (2026-12-05)
+
+Both arms passed **27/72 (37.5%)** on the same 24 tasks repeated three times with `deepseek-flash`, temperature 0, thinking off, the 6,000-byte input estimate, 1,800 output tokens and up to two planning retries. The first arm alternated across rounds. Only the schema-error message shown to the planner differed. The frozen grader independently rescored all 144 archived task submissions. Of 72 matched pairs, both arms passed 26, both failed 44, and each arm passed one that the other failed. [Aggregate results by task and arm](live-eval-v2-paired-summary.json)
+
+| Metric | Generic feedback | Field-level feedback |
+|---|---:|---:|
+| Pass@1 by round (out of 24) | 10, 8, 9 | 9, 9, 9 |
+| L1 / L2 / L3 / L4 (out of 18 each) | 16 / 5 / 0 / 6 | 15 / 6 / 0 / 6 |
+| Schema rejections across all proposals | 58 | 70 |
+| Same diagnosed error and path on the next comparable proposal | 2/19 | 11/24 |
+| Next proposal passed schema after the first field error (observable retries) | 8/14 | 7/18 |
+| Ultimately passed among all task runs with a field error | 0/16 | 0/21 |
+| Formal end-to-end P95 (72 runs per arm, before narration) | 5.77 s | 6.21 s |
+| Provider-reported input cache hit share, first proposal / retries | 85.9% / 86.4% | 85.9% / 85.7% |
+| Planning + narration calls | 136 + 34 | 141 + 34 |
+| Estimated USD, including narration, for scored runs | $0.1208610 | $0.1237725 |
+
+**What the error code covers.** `SCHEMA_INVALID` covers both structural validation and DSL business rules. Offline replay traced 33/58 generic-arm and 35/70 field-arm rejections to checks that run after structural parsing, including calendar grouping and boundary trigger/outcome compatibility.
+
+**What changed for one task.** On L3-01 in field round 1, the first proposal omitted `steps[0].options`. After feedback, the retry produced a schema-valid scalar, but the grader found an incorrect `cumulative_return` value. Both arms scored 0/18 on L3. The experiment varied retry feedback only, so the separate contributions of model capability and DSL design remain open. Repeated-error rates describe different subsets of failed proposals in each arm. The P95 values are end-to-end observations across whole runs.
+
+**Execution record.** The first generic round exposed a runner issue when the next round opened the shared ledger against a fresh temporary staging directory. Subsequent rounds used a persistent runtime directory; the planner, evaluation prompts apart from the tested feedback, image and grader stayed fixed. A host interruption in field round 2 left 12 completed submissions and one in-flight request. The completed submissions were retained, and evaluation resumed at L3-01. The ledger carried $0.0037305 of estimated cost for the uncertain request, bringing the whole experiment to **$0.2483640 across 346 ledger entries**, within the $0.30 estimate cap. The daily call ceiling was 200 in round 1 and 450 thereafter. Neither ceiling stopped an arm. Costs use the repository price schedule; the provider invoice was not collected.

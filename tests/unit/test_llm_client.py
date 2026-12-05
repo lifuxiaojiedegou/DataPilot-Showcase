@@ -33,6 +33,7 @@ from agent_app.llm import (
     load_llm_settings,
     parse_dotenv,
 )
+from agent_app.llm.client import LlmOutputTruncatedError
 from agent_app.storage.db import RunStore
 
 
@@ -229,7 +230,10 @@ def test_client_chat_json_and_usage_extraction():
                         "finish_reason": "stop",
                     }
                 ],
-                "usage": {"prompt_tokens": 321, "completion_tokens": 99, "total_tokens": 420},
+                "usage": {
+                    "prompt_tokens": 321, "completion_tokens": 99, "total_tokens": 420,
+                    "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 321,
+                },
             },
         )
 
@@ -245,10 +249,41 @@ def test_client_chat_json_and_usage_extraction():
     assert data == {"route": "dsl", "steps": []}
     assert resp.usage.prompt_tokens == 321
     assert resp.usage.completion_tokens == 99
+    assert resp.usage.prompt_cache_hit_tokens == 0
+    assert resp.usage.prompt_cache_miss_tokens == 321
     assert resp.usage.is_observed is True
     assert captured[0][0] == "https://api.deepseek.com/v1/chat/completions"
     assert captured[0][1]["authorization"] == "Bearer sk-live-secret-999"
     assert captured[0][2]["response_format"] == {"type": "json_object"}
+
+
+@pytest.mark.parametrize(
+    "content,finish_reason,error",
+    [
+        ('{"steps":[', "length", LlmOutputTruncatedError),
+        ('{"steps":[', "stop", LlmResponseFormatError),
+        ('{"steps":[]}', "length", None),
+    ],
+)
+def test_json_output_limit_and_optional_cache_usage(content, finish_reason, error):
+    def handler(request):
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": content}, "finish_reason": finish_reason}],
+            "usage": {"prompt_tokens": 17, "completion_tokens": 9, "prompt_cache_hit_tokens": False},
+        })
+
+    settings = LlmSettings(enabled=True, base_url="http://localhost:11434/v1", model="local-model")
+    with OpenAICompatibleClient(settings, transport=httpx.MockTransport(handler)) as client:
+        response = client.chat([{"role": "user", "content": "plan"}], json_mode=True)
+    assert response.usage.is_observed
+    assert response.usage.prompt_cache_hit_tokens is None
+    assert response.usage.prompt_cache_miss_tokens is None
+    if error is None:
+        assert response.json_object() == {"steps": []}
+    else:
+        with pytest.raises(error) as caught:
+            response.json_object()
+        assert type(caught.value) is error
 
 
 def test_client_falls_back_when_response_format_unsupported():

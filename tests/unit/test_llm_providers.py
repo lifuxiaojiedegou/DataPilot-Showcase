@@ -14,7 +14,12 @@ from fastapi.testclient import TestClient
 from agent_app.api import app as api_module
 from agent_app.api.scenarios import InteractiveDemoPlanner
 from agent_app.budget import MAX_CALL_INPUT_TOKENS, estimate_tokens_upper_bound
+from agent_app.dsl.validator import PlanValidationError
 from agent_app.llm import LlmSettings, OpenAICompatibleClient, OpenAICompatiblePlanner
+from agent_app.llm.planner import parse_plan_proposal
+from agent_app.planner.service import safe_plan_feedback
+from agent_app.runtime_core.profile import profile_csv_path
+from agent_app.sandbox.profile_runner import project_columns_for_plan
 from agent_app.schemas import Column, Context, Dataset, PlanIn
 from agent_app.storage.db import RunStore
 
@@ -225,6 +230,59 @@ def test_invalid_plan_retries_with_feedback(harness, failure, expected, offendin
     for marker in markers:
         # Short column IDs can occur incidentally inside an opaque trace ID or digest.
         assert not re.search(rf"\b{re.escape(marker)}\b", trace)
+
+
+@pytest.mark.parametrize(("change", "reason", "location"), [
+    ({"fields": []}, "length_out_of_range", "steps[0].options.metrics[0].fields"),
+    ({"fields": 1}, "wrong_type", "steps[0].options.metrics[0].fields"),
+    ({"name": SECRET_CELL}, "invalid_enum", "steps[0].options.metrics[0].name"),
+    ({SECRET_CELL: SECRET_CELL}, "unknown_field", "steps[0].options.metrics[0].<extra>"),
+])
+def test_schema_feedback_only_exposes_contract_keys(change, reason, location):
+    plan = _dsl_plan()
+    plan["steps"][0].update(op="metric", options={"metrics": [{
+        "output": "metric", "name": "mean", "fields": ["c02"], **change,
+    }]})
+    with pytest.raises(PlanValidationError) as caught:
+        parse_plan_proposal(plan)
+    err = caught.value
+    assert (err.code, err.feedback.reason, err.feedback.location) == ("SCHEMA_INVALID", reason, location)
+    feedback = safe_plan_feedback(err.code, detail=err.feedback)
+    assert SECRET_CELL not in feedback and len(feedback.encode("utf-8")) <= 160
+
+
+@pytest.mark.parametrize(("failure", "expected"), [
+    ("missing", "[missing_field] at result.fields[0].source_field"),
+    ("length", "[output_truncated] at $"),
+    ("stop", "[invalid_json] at $"),
+])
+def test_schema_error_retries_in_live_graph(harness, failure, expected):
+    create, _, calls, _ = harness
+
+    def respond(body, data):
+        plan = _dsl_plan()
+        if len(calls) == 1:
+            if failure == "missing":
+                del plan["result"]["fields"][0]["source_field"]
+                content = json.dumps(plan)
+                finish_reason = "stop"
+            else:
+                content = '{"route":"dsl","steps":['
+                finish_reason = failure
+        else:
+            assert data["retry_index"] == 1
+            assert expected in data["retry_feedback"]
+            content, finish_reason = json.dumps(plan), "stop"
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": finish_reason, "message": {"content": content}}],
+            "usage": {"prompt_tokens": 321, "completion_tokens": 79},
+        })
+
+    with TestClient(create(None, raw_handler=respond)) as client:
+        _, headers = _upload_custom(client)
+        run = _ok(_submit(client, headers, "Sum the amount.", ["custom_sales"]), 202)
+        _assert_published(client, headers, run["run_id"], "verified_dsl")
+    assert len(calls) == 2
 
 
 def test_clarification_interrupt_resumes_with_selected_option(harness):
@@ -573,3 +631,35 @@ def test_two_table_financial_prompt_stays_within_rfc_6000_byte_cap():
     assert data["datasets"][1]["published_at_column"] == "c03"
     assert len(data["datasets"][0]["columns"]) == 7
     assert len(data["datasets"][1]["columns"]) == 12
+
+
+def test_l2_06_schema_retry_budget(monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO))
+    from scripts.live_eval_m3 import BenchmarkSchemaPlanner, extract_task_public_schema
+
+    bench = REPO / "benchmark"
+    tasks = json.loads((bench / "tasks.json").read_text(encoding="utf-8"))["tasks"]
+    task = next(task for task in tasks if task["id"] == "L2-06")
+    schemas = json.loads((bench / "output_schemas.json").read_text(encoding="utf-8"))
+    datasets, columns = [], []
+    for filename in task["datasets"]:
+        dataset_id = Path(filename).stem
+        datasets.append(Dataset(id=dataset_id, sha256="f" * 64, sheet=None, parser_profile_id="csv_utf8_v1"))
+        profile = profile_csv_path(bench / "data" / filename, dataset_id=dataset_id, profile_id="prof_test")
+        columns.extend(Column.model_validate(value) for value in profile["columns"])
+    plan_in = PlanIn(
+        ctx=Context(run_id="run_check", datasets=datasets, policy_id="m1", remaining_ms=60_000,
+                    plan_retry_count=1, heal_count=0),
+        question=task["question"], catalog_id="m1",
+        available_columns=project_columns_for_plan(columns, task["question"]),
+    )
+    settings = LlmSettings(enabled=False)
+    feedback = "SCHEMA_INVALID: ".ljust(160, "x")
+    with OpenAICompatibleClient(settings) as client:
+        contract = extract_task_public_schema(schemas, task["id"])
+        planner = BenchmarkSchemaPlanner(client, settings, contract)
+        legacy = BenchmarkSchemaPlanner(client, settings, contract, feedback_mode="legacy")
+        request = planner.serialized_request_for_budget(plan_in, retry_feedback=feedback, retry_index=2)
+        before = legacy.serialized_request_for_budget(plan_in, retry_feedback=feedback, retry_index=2)
+    assert before == request.replace(feedback, safe_plan_feedback("SCHEMA_INVALID"))
+    assert estimate_tokens_upper_bound(request) <= MAX_CALL_INPUT_TOKENS

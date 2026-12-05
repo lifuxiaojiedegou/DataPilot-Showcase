@@ -22,7 +22,10 @@ _RETRY_MESSAGES: dict[PlanErrorCode, str] = {
 def safe_plan_feedback(code: PlanErrorCode, *, detail: PlanFeedbackDetail | None = None) -> str:
     if detail is None:
         return f"{code}: {_RETRY_MESSAGES[code]}"
-    return f"{code}: [{detail.reason}] at {detail.location}. {detail.fix_hint}"[:256]
+    message = f"{code}: [{detail.reason}] at {detail.location}. {detail.fix_hint}"
+    if code == "SCHEMA_INVALID":
+        return message.encode("utf-8")[:160].decode("utf-8", errors="ignore")
+    return message[:256]
 
 
 @dataclass(frozen=True)
@@ -58,6 +61,8 @@ def plan_with_retries(
         try:
             try:
                 proposal = planner.propose_plan(attempt, retry_feedback=feedback, retry_index=plan_retry_count)
+            except PlanValidationError:
+                raise
             except Exception:
                 raise PlanValidationError("SCHEMA_INVALID", _RETRY_MESSAGES["SCHEMA_INVALID"]) from None
             if isinstance(proposal, TerminalDecision):

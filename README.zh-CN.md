@@ -11,7 +11,7 @@
 [![React 19 + Vite](https://img.shields.io/badge/Frontend-React%2019%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
 [![Docker Sandbox](https://img.shields.io/badge/Sandbox-Docker%20Locked-2496ED?logo=docker&logoColor=white)](docker/sandbox/Dockerfile)
 [![固定规划器端到端回归（24/24）](https://img.shields.io/badge/Fixed%20planner%20E2E%20regression-24%2F24-2EA043)](benchmark/EVAL-SPEC.md)
-[![真实模型历史单轮评测报告](https://img.shields.io/badge/Live%20LLM%20evaluation-single%20round%20report-526780)](reports/LIVE-EVAL-REPORT.md)
+[![真实模型三轮配对评测报告](https://img.shields.io/badge/Live%20LLM%20evaluation-3%20paired%20rounds-526780)](reports/LIVE-EVAL-REPORT.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 [English](README.md) | **简体中文**
@@ -107,14 +107,16 @@ flowchart LR
 
 | 验证维度 | 覆盖范围 | 实测结果 |
 | :--- | :--- | :--- |
-| **离线单元测试** | `tests/unit/`（31 个测试模块：DSL、表格解析、时点防前视披露日绑定、核验器、沙箱策略、API、RAG、MCP、LLM 预算与隔离） | **1,164 项全部通过** |
+| **离线单元测试** | `tests/unit/`（32 个测试模块：DSL、表格解析、时点防前视披露日绑定、核验器、沙箱策略、API、RAG、MCP、LLM 预算与隔离） | **1,177 项全部通过** |
 | **24 题基准评测 (`eval-m3` 离线)** | 固定确定性规划器（`M3FixturePlanner`）的离线回归基准（20,120 行零售订单、企业财务、日度净值，L1–L4，含 `21 题 verified_dsl` + `3 题规划期边界判断`） | **24 / 24 通过（100%）** |
 | **幻觉率指标（离线）** | 离线固定规划器 `eval-m3` 的任务级与声明级数值幻觉率 | **0.0% / 0.0%** |
 | **Docker 沙箱安全冒烟** | 真实容器验证：非 root `10001:10001`、断网、只读根文件系统、`cap_drop=ALL`、资源限额与崩溃回收 | **全部闸门通过** |
 | **离线密钥零读取隔离** | 进程环境显式设 `AGENT_LLM_ENABLED=false` 时监控仓库 `.env` 打开尝试（含 Chroma 与 FastMCP 启动） | **0 次 `.env` 打开** |
 | **前端单测与构建** | `npm test`（3 项单测）+ `tsc -b && vite build`（严格 TypeScript 类型检查与生产打包） | **通过（0 错误）** |
 
-### 历史单轮在线 LLM 实测（非 CI 执行）
+### 真实模型评测（在 CI 之外运行）
+
+后续在同一套 24 题上做了三轮配对实验，对比通用报错与字段级重试反馈。两组均通过 **27/72（37.5%）**。[三轮配对评测](reports/LIVE-EVAL-REPORT.md#9-paired-live-evaluation-of-field-level-feedback-2026-12-05)
 
 为将“真实大模型规划能力”与上述离线固定规划器回归区分评估，我们在本地使用 **`deepseek-flash`**（`thinking=off`、严格守住 RFC `6,000B / 1,800` 上界、真实锁定 Docker 沙箱）独立跑完 24 题单轮实测，并交由冻结 `benchmark/evaluate.py` 原样评分（[完整报告](reports/LIVE-EVAL-REPORT.md)）：
 
@@ -213,7 +215,7 @@ uv run python -m agent_app.cli serve --host 127.0.0.1 --port 8000
 
 ### 5. 运行测试与基准评测
 ```bash
-# 离线单元测试（1,164 项，无需启动 Docker）
+# 离线单元测试（1,177 项，无需启动 Docker）
 uv run pytest tests/unit/ -q
 
 # 真实 Docker 沙箱安全与恢复冒烟测试
@@ -247,7 +249,7 @@ uv run python -m agent_app.cli eval-m3 --output-dir tmp/eval-m3-run
 │   ├── storage/                    # SQLite 状态库、不可变版本摄取与内容寻址快照
 │   └── verify/                     # 独立核验器、源表行键审计与原子两阶段发布器
 └── tests/
-    ├── unit/                       # 1,164 项快速离线单元测试
+    ├── unit/                       # 1,177 项快速离线单元测试
     └── integration/                # 真实 Docker 安全、Route B 与 M1–M3 基准门禁测试
 ```
 

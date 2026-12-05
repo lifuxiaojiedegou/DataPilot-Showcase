@@ -39,6 +39,10 @@ class LlmResponseFormatError(LlmClientError):
     """Provider returned a response that could not be parsed as the expected JSON object."""
 
 
+class LlmOutputTruncatedError(LlmResponseFormatError):
+    """The provider hit its output limit without delivering a usable JSON object."""
+
+
 class LlmCompatRetryError(LlmClientError, CompatRetryableError):
     """Provider rejected an optional parameter; client recorded fallback for the next budgeted call."""
 
@@ -113,6 +117,8 @@ class LlmUsage:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     total_tokens: int | None = None
+    prompt_cache_hit_tokens: int | None = None
+    prompt_cache_miss_tokens: int | None = None
 
     @property
     def is_observed(self) -> bool:
@@ -130,6 +136,14 @@ class LlmResponse:
     model: str
     finish_reason: str | None
     usage: LlmUsage
+
+    def json_object(self) -> dict[str, Any]:
+        try:
+            return extract_json_object(self.content)
+        except LlmResponseFormatError:
+            if self.finish_reason == "length":
+                raise LlmOutputTruncatedError("Model hit the output limit before returning a JSON object") from None
+            raise
 
 
 def _extract_balanced_object(text: str) -> str | None:
@@ -212,6 +226,8 @@ def _parse_usage(payload: dict[str, Any]) -> LlmUsage:
         prompt_tokens=_nonneg_int(raw.get("prompt_tokens")),
         completion_tokens=_nonneg_int(raw.get("completion_tokens")),
         total_tokens=_nonneg_int(raw.get("total_tokens")),
+        prompt_cache_hit_tokens=_nonneg_int(raw.get("prompt_cache_hit_tokens")),
+        prompt_cache_miss_tokens=_nonneg_int(raw.get("prompt_cache_miss_tokens")),
     )
 
 
@@ -435,4 +451,4 @@ class OpenAICompatibleClient:
             json_mode=True,
             deadline_monotonic=deadline_monotonic,
         )
-        return extract_json_object(response.content), response
+        return response.json_object(), response

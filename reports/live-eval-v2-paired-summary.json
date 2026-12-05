@@ -1,0 +1,393 @@
+{
+  "rounds_verified": 6,
+  "task_submissions_verified": 144,
+  "rounds_daily_call_limits": {
+    "r1-legacy": 200,
+    "r2-legacy": 450,
+    "r3-legacy": 450,
+    "r1-field": 200,
+    "r2-field": 450,
+    "r3-field": 450
+  },
+  "arms": {
+    "legacy": {
+      "round_passed": [
+        10,
+        8,
+        9
+      ],
+      "levels": {
+        "L1": {
+          "passed": 16,
+          "n": 18
+        },
+        "L2": {
+          "passed": 5,
+          "n": 18
+        },
+        "L3": {
+          "passed": 0,
+          "n": 18
+        },
+        "L4": {
+          "passed": 6,
+          "n": 18
+        }
+      },
+      "official": {
+        "n": 72,
+        "complete_rounds": 3,
+        "formal_latency": true,
+        "verification_levels": {
+          "sandbox_audited": 0,
+          "verified_dsl": 34
+        },
+        "pass_at_1": {
+          "passed": 27,
+          "rate": 0.375
+        },
+        "pass_at_3": {
+          "passed": 27,
+          "rate": 0.375
+        },
+        "numeric_hallucination": {
+          "tasks": {
+            "bad": 13,
+            "total": 72,
+            "rate": 0.18055555555555555
+          },
+          "claims": {
+            "bad": 3028,
+            "total": 3215,
+            "rate": 0.9418351477449456
+          },
+          "wrong_claims": 9,
+          "unsupported_claims": 3019,
+          "coverage": {
+            "covered": 151,
+            "total": 264,
+            "rate": 0.571969696969697
+          }
+        },
+        "average_retries": 0.0,
+        "latency_and_cost": {
+          "all": {
+            "n": 72,
+            "p95_ms": 5772.210600000108
+          },
+          "container_triggered": {
+            "n": 34,
+            "p95_ms": 4028.314199997112
+          },
+          "no_container": {
+            "n": 38,
+            "p95_ms": 6508.305199997267
+          },
+          "known_token_runs": 72,
+          "known_cost_runs": 72,
+          "mean_input_tokens": 2588.6944444444443,
+          "mean_output_tokens": 635.8472222222222,
+          "mean_total_tokens": 3224.5416666666665,
+          "mean_cost_usd": "0.001539625"
+        }
+      },
+      "logical_proposal_errors": {
+        "SCHEMA_INVALID": 58,
+        "POLICY_DENIED": 23,
+        "COLUMN_MISMATCH": 12
+      },
+      "schema_rejections": {
+        "unclassified": 33,
+        "missing_field": 6,
+        "unknown_field": 7,
+        "schema_violation": 4,
+        "wrong_type": 6,
+        "length_out_of_range": 1,
+        "invalid_enum": 1
+      },
+      "semantic_replay_for_unclassified": {
+        "BoundaryRule requires scalar or decision output": 9,
+        "Claimed missing field exists in an authorized dataset": 3,
+        "Calendar operations need one to four distinct group columns": 7,
+        "BoundaryRule outcome does not match its trigger condition": 10,
+        "Spike cleaning needs exactly one value column": 3,
+        "Metric options do not match roe requirements": 1
+      },
+      "same_schema_error_on_next_proposal": {
+        "repeated": 2,
+        "comparable_pairs": 19
+      },
+      "tasks_with_field_error": {
+        "tasks": 16,
+        "with_next_observed": 14,
+        "next_schema_valid": 8,
+        "ultimately_passed": 0
+      },
+      "cache": {
+        "initial": {
+          "calls": 72,
+          "reported_calls": 72,
+          "hit_tokens": 83328,
+          "miss_tokens": 13680,
+          "hit_fraction": 0.8589807026224642
+        },
+        "retry": {
+          "calls": 64,
+          "reported_calls": 64,
+          "hit_tokens": 77184,
+          "miss_tokens": 12194,
+          "hit_fraction": 0.863568215892054
+        }
+      },
+      "ledger": {
+        "calls_by_stage": {
+          "PLAN": 136,
+          "NARRATE": 34
+        },
+        "calls_by_usage_source": {
+          "provider": 170
+        },
+        "estimated_usd_by_stage": {
+          "PLAN": "0.1108530",
+          "NARRATE": "0.0100080"
+        },
+        "estimated_total_usd_including_narration": "0.1208610"
+      }
+    },
+    "field": {
+      "round_passed": [
+        9,
+        9,
+        9
+      ],
+      "levels": {
+        "L1": {
+          "passed": 15,
+          "n": 18
+        },
+        "L2": {
+          "passed": 6,
+          "n": 18
+        },
+        "L3": {
+          "passed": 0,
+          "n": 18
+        },
+        "L4": {
+          "passed": 6,
+          "n": 18
+        }
+      },
+      "official": {
+        "n": 72,
+        "complete_rounds": 3,
+        "formal_latency": true,
+        "verification_levels": {
+          "sandbox_audited": 0,
+          "verified_dsl": 34
+        },
+        "pass_at_1": {
+          "passed": 27,
+          "rate": 0.375
+        },
+        "pass_at_3": {
+          "passed": 27,
+          "rate": 0.375
+        },
+        "numeric_hallucination": {
+          "tasks": {
+            "bad": 13,
+            "total": 72,
+            "rate": 0.18055555555555555
+          },
+          "claims": {
+            "bad": 3017,
+            "total": 3193,
+            "rate": 0.94487942373943
+          },
+          "wrong_claims": 1,
+          "unsupported_claims": 3016,
+          "coverage": {
+            "covered": 150,
+            "total": 264,
+            "rate": 0.5681818181818182
+          }
+        },
+        "average_retries": 0.0,
+        "latency_and_cost": {
+          "all": {
+            "n": 72,
+            "p95_ms": 6214.3066999997245
+          },
+          "container_triggered": {
+            "n": 34,
+            "p95_ms": 3840.6923999937135
+          },
+          "no_container": {
+            "n": 38,
+            "p95_ms": 7760.857500004931
+          },
+          "known_token_runs": 72,
+          "known_cost_runs": 72,
+          "mean_input_tokens": 2687.9583333333335,
+          "mean_output_tokens": 649.2222222222222,
+          "mean_total_tokens": 3337.1805555555557,
+          "mean_cost_usd": "0.001585454166666666666666666667"
+        }
+      },
+      "logical_proposal_errors": {
+        "SCHEMA_INVALID": 70,
+        "POLICY_DENIED": 20,
+        "COLUMN_MISMATCH": 9
+      },
+      "schema_rejections": {
+        "unclassified": 35,
+        "length_out_of_range": 3,
+        "schema_violation": 3,
+        "missing_field": 13,
+        "unknown_field": 16
+      },
+      "semantic_replay_for_unclassified": {
+        "BoundaryRule requires scalar or decision output": 11,
+        "Claimed missing field exists in an authorized dataset": 2,
+        "Calendar operations need one to four distinct group columns": 8,
+        "BoundaryRule outcome does not match its trigger condition": 9,
+        "Metric options do not match roe requirements": 2,
+        "Metric options do not match annualized_return requirements": 1,
+        "Spike cleaning needs exactly one value column": 1,
+        "Scalar output requires a whole-table aggregate or metric without group_by": 1
+      },
+      "same_schema_error_on_next_proposal": {
+        "repeated": 11,
+        "comparable_pairs": 24
+      },
+      "tasks_with_field_error": {
+        "tasks": 21,
+        "with_next_observed": 18,
+        "next_schema_valid": 7,
+        "ultimately_passed": 0
+      },
+      "cache": {
+        "initial": {
+          "calls": 72,
+          "reported_calls": 72,
+          "hit_tokens": 83328,
+          "miss_tokens": 13680,
+          "hit_fraction": 0.8589807026224642
+        },
+        "retry": {
+          "calls": 69,
+          "reported_calls": 69,
+          "hit_tokens": 82688,
+          "miss_tokens": 13837,
+          "hit_fraction": 0.8566485366485367
+        }
+      },
+      "ledger": {
+        "calls_by_stage": {
+          "PLAN": 141,
+          "NARRATE": 34
+        },
+        "calls_by_usage_source": {
+          "provider": 175
+        },
+        "estimated_usd_by_stage": {
+          "PLAN": "0.1141527",
+          "NARRATE": "0.0096198"
+        },
+        "estimated_total_usd_including_narration": "0.1237725"
+      }
+    }
+  },
+  "paired_outcomes": {
+    "both_passed": 26,
+    "legacy_only": 1,
+    "both_failed": 44,
+    "field_only": 1
+  },
+  "paired_outcomes_by_task": {
+    "L1-01": {
+      "both_passed": 3
+    },
+    "L1-02": {
+      "both_passed": 3
+    },
+    "L1-03": {
+      "both_passed": 3
+    },
+    "L1-04": {
+      "legacy_only": 1,
+      "both_failed": 2
+    },
+    "L1-05": {
+      "both_passed": 3
+    },
+    "L1-06": {
+      "both_passed": 3
+    },
+    "L2-01": {
+      "both_failed": 3
+    },
+    "L2-02": {
+      "both_passed": 2,
+      "field_only": 1
+    },
+    "L2-03": {
+      "both_passed": 3
+    },
+    "L2-04": {
+      "both_failed": 3
+    },
+    "L2-05": {
+      "both_failed": 3
+    },
+    "L2-06": {
+      "both_failed": 3
+    },
+    "L3-01": {
+      "both_failed": 3
+    },
+    "L3-02": {
+      "both_failed": 3
+    },
+    "L3-03": {
+      "both_failed": 3
+    },
+    "L3-04": {
+      "both_failed": 3
+    },
+    "L3-05": {
+      "both_failed": 3
+    },
+    "L3-06": {
+      "both_failed": 3
+    },
+    "L4-01": {
+      "both_passed": 3
+    },
+    "L4-02": {
+      "both_passed": 3
+    },
+    "L4-03": {
+      "both_failed": 3
+    },
+    "L4-04": {
+      "both_failed": 3
+    },
+    "L4-05": {
+      "both_failed": 3
+    },
+    "L4-06": {
+      "both_failed": 3
+    }
+  },
+  "estimated_experiment_usd_including_narration": "0.2446335",
+  "ungraded_billed_requests": [
+    {
+      "run_id": "run_6191f7bd2fd7462699c37c8dc7cb62de",
+      "cost_usd": "0.0037305",
+      "status": "uncertain"
+    }
+  ],
+  "whole_experiment_ledger_usd": "0.2483640"
+}
