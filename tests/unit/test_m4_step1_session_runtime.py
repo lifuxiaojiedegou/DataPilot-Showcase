@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier, Event, get_ident
@@ -11,13 +12,15 @@ from agent_app.graph import m1_graph
 from agent_app.interactive import runtime as runtime_module
 from agent_app.interactive.runtime import ExecutionSlotBusyError, InteractiveRuntime, PendingClarificationError
 from agent_app.interactive.schemas import ClarificationPrompt, ClarificationResponse, RowFollowupRequest
-from agent_app.planner.fixtures import _l1_plan
+from agent_app.planner.fixtures import _aggregate, _field, _l1_plan, _make_plan, _order_dates, _refund
+from agent_app.runtime_core import dsl_engine
 from agent_app.runtime_core.dsl_engine import execute_dsl_job
-from agent_app.runtime_core.profile import profile_csv_path
+from agent_app.runtime_core.profile import profile_cache_version, profile_csv_path
 from agent_app.sandbox.collector import collect_outputs
 from agent_app.sandbox.executor import RunResult
 from agent_app.sandbox.profile_runner import ProfileRunResult
 from agent_app.schemas import BoundaryPair, ProfileOut, TerminalDecision
+from agent_app.schemas.plan import ChartSpec, SortKey
 from agent_app.storage.db import InterruptConflictError, RunStore
 from agent_app.storage.intake import ingest_csv, load_authorized_dataset_bytes
 from agent_app.verify.verifier import VerificationError
@@ -339,6 +342,97 @@ def test_interrupt_resume_exactly_once(setup):
     assert runtime.store.get_run(resumed.run_id)["parent_run_id"] == handle.run_id
     _submit(runtime).result(10)
     assert planner.calls[-1][2].confirmed_clarifications == context.confirmed_clarifications
+
+
+def test_time_clarification_expires_on_fresh_turn(setup, monkeypatch):
+    runtime, record, planner, _, _ = setup
+    assert _submit(runtime, record).result(10).failure is None
+    persisted = {"comparison_metric": "total_amount_cny", "published_at_column": "c03"}
+    summary = runtime.get_session_summary(SESSION, THREAD).model_copy(update={"confirmed_clarifications": persisted})
+    runtime._dispatch(lambda: runtime._graph.update_state(
+        runtime._config(THREAD), {"summary": summary.model_dump(mode="json")}, as_node="SAVE_SUMMARY",
+    )).result(10)
+    original_propose_plan = planner.propose_plan
+
+    def ask_time(plan_in, *, retry_feedback, retry_index, turn_context):
+        if plan_in.question == "帮我看看最近销售额怎么样" and "time_range" not in turn_context.confirmed_clarifications:
+            planner.calls.append((plan_in, retry_index, turn_context))
+            return TerminalDecision(
+                route="decision", decision=BoundaryPair(status="clarification", reason_code="ambiguous_metric"),
+                detail_ids=["time_range"],
+            )
+        return original_propose_plan(
+            plan_in, retry_feedback=retry_feedback, retry_index=retry_index, turn_context=turn_context,
+        )
+
+    monkeypatch.setattr(planner, "propose_plan", ask_time)
+    question = "帮我看看最近销售额怎么样"
+    assert _submit(runtime, question=question).result(10).answer.details.clarification_fields == ["time_range"]
+    pending = runtime.store.get_pending_interrupt(THREAD, session_id=SESSION)
+    resumed = runtime.resume_clarification(
+        THREAD, session_id=SESSION, interrupt_id=pending["interrupt_id"],
+        response=ClarificationResponse(clarifications={"time_range": "最近20天"}),
+    )
+    assert resumed.result(10).failure is None
+    assert planner.calls[-1][2].confirmed_clarifications == {**persisted, "time_range": "最近20天"}
+    assert runtime.get_session_summary(SESSION, THREAD).confirmed_clarifications["time_range"] == "最近20天"
+
+    assert _submit(runtime, question=question).result(10).answer.details.clarification_fields == ["time_range"]
+    assert planner.calls[-1][2].confirmed_clarifications == persisted
+    assert runtime.get_session_summary(SESSION, THREAD).confirmed_clarifications == persisted
+
+
+def test_planner_receives_recent_turns_with_readable_replay_labels(setup, monkeypatch):
+    runtime, record, planner, executor, _ = setup
+    png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==")
+    monkeypatch.setattr(dsl_engine, "render_bar_chart", lambda _, path: path.write_bytes(png))
+    profile = ProfileOut.model_validate(profile_csv_path(
+        record.stored_path, dataset_id=record.dataset_id, profile_id="prof_test",
+    ))
+    runtime.store.put_cached_profile(
+        record.sha256, profile.model_dump_json(), sheet=record.sheet, parser_profile_id=record.parser_profile_id,
+        profile_version=profile_cache_version(record.header_row, record.text_columns),
+    )
+    chart_question = "帮我把销售额按天画个图"
+    original_propose_plan = planner.propose_plan
+
+    def plan_chart(plan_in, *, retry_feedback, retry_index, turn_context):
+        if plan_in.question == chart_question:
+            return _make_plan(
+                record.dataset_id, [*_order_dates("2025-10-01", "2025-12-31"), _refund(0)],
+                [_field("order_date", "string", source="c03"), _field("daily_sales", "decimal", "CNY")],
+                group_by=["c03"], aggregations=[_aggregate("daily_sales", "sum", "c06")],
+                order_by=[SortKey(column_id="c03", direction="asc")], key_columns=["order_date"],
+                chart=ChartSpec(kind="bar", step_id="s3", x="c03", y="daily_sales"),
+            )
+        return original_propose_plan(
+            plan_in, retry_feedback=retry_feedback, retry_index=retry_index, turn_context=turn_context,
+        )
+
+    monkeypatch.setattr(planner, "propose_plan", plan_chart)
+    assert _submit(runtime, record, question=chart_question).result(10).failure is None
+    assert _submit(runtime, question="你好").guidance
+    _, pending = _pause(runtime, record)
+    runtime.cancel_clarification(THREAD, session_id=SESSION, interrupt_id=pending["interrupt_id"])
+    executor.fail = True
+    assert _submit(runtime, question="Failed analysis").result(10).failure.code == "RESOURCE_LIMIT"
+    executor.fail = False
+    for status in ("CANCELLED", "INTERRUPTED"):
+        run_id = f"run_{status.lower()}"
+        runtime.store.create_run(run_id, session_id=SESSION, thread_id=THREAD, question=status)
+        runtime.store.finish_run(run_id, status)
+
+    assert _submit(runtime, question="不是最近二十天的图，是整张表的").result(10).failure is None
+    chart, guidance, clarification, failed = planner.calls[-1][2].recent_turns
+    assert (chart.question, chart.status, chart.output_kind) == (chart_question, "completed", "chart")
+    assert "chart(bar x=order_date, y=daily_sales)" in chart.summary
+    assert "group_by=order_date" in chart.summary
+    assert 'order_date ≥ "2025-10-01", order_date ≤ "2025-12-31", is_refunded = 0' in chart.summary
+    assert "daily_sales=sum(amount_cny)" in chart.summary
+    assert guidance.output_kind == "guidance"
+    assert clarification.summary == "asked clarification: comparison_metric"
+    assert failed.summary == "failed(RESOURCE_LIMIT)"
+    assert "recent_turns" not in runtime.get_session_summary(SESSION, THREAD).model_dump()
 
 
 def test_crash_reconciliation_and_cancel_clarification(setup):

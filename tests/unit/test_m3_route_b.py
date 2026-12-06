@@ -19,6 +19,7 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from agent_app.budget import offline_model_metadata
+from agent_app.config import TIMEOUT_PROFILE_SEC
 from agent_app.dsl.validator import PlanValidationError, ValidatedPythonIntent, validate_python_intent
 from agent_app.eval_adapter import build_attempt_from_bundle, build_run_entry
 from agent_app.eval_route_b import _APPROVAL, _CODE, _QUESTION, _SCENARIOS, _PortfolioPlanner, _grade_run, _summarize
@@ -1250,7 +1251,7 @@ def test_excel_source_audits_require_a_trusted_sandbox(scenario, monkeypatch, wi
             return run_container(ticket, **kwargs)
         assert kwargs["inputs"] == {"dataset.xlsx": frozen}
         assert kwargs["finalize_on_success"] and "run_id" not in kwargs
-        assert 0 < kwargs["timeout"] <= 25
+        assert 0 < kwargs["timeout"] <= TIMEOUT_PROFILE_SEC
         audit_calls.append(ticket["action"])
         staging = scenario.root / f"audit_{ticket['action']}"
         for name in ("in", "job", "out"):

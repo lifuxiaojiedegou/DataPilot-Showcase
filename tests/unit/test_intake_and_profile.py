@@ -357,24 +357,29 @@ def test_profile_cache_separates_hash_sheet_parser_and_version(store):
 def test_csv_profiler_infers_types_over_all_rows_and_keeps_zero(tmp_path):
     path = tmp_path / "types.csv"
     path.write_text(
-        "day,instant,indicator,quantity,amount,enabled,note,unknown,mixed\n"
-        "2024-02-29,2024-02-29T03:01:00Z,0,+9,0.00,TRUE,unique-secret-a,,15\n"
-        "2024-03-01,2024-03-01 03:01:00+08:00,1,0,2e-4,false,unique-secret-b,  ,tail-secret\n"
-        "2024-03-02,2024-03-02T03:01:00,0,-2,0.0,True,unique-secret-c,,17\n",
+        "day,instant,indicator,quantity,amount,enabled,note,unknown,mixed,locked\n"
+        "2024-03-01,2024-03-01T03:01:00Z,0,+9,0.00,TRUE,unique-secret-a,,2020-01-01,2019-01-01\n"
+        "2024-03-02,2024-03-02 03:01:00+08:00,1,0,2e-4,false,unique-secret-b,  ,tail-secret,2019-01-02\n"
+        "2024-02-29,2024-02-29T03:01:00,0,-2,0.0,True,unique-secret-c,,17,2019-01-03\n",
         encoding="utf-8-sig",
     )
 
-    result = profiler.profile_csv_path(path, dataset_id="types", profile_id="prof_types")
+    result = profiler.profile_dataset_path(path, dataset_id="types", profile_id="prof_types", text_columns=("c10",))
     profile = ProfileOut.model_validate(result)
     assert (profile.dataset_id, profile.profile_id, profile.row_count) == ("types", "prof_types", 3)
-    assert [column.id for column in profile.columns] == [f"c{i:02d}" for i in range(1, 10)]
+    assert [column.id for column in profile.columns] == [f"c{i:02d}" for i in range(1, 11)]
     assert [column.kind for column in profile.columns] == [
-        "date", "timestamp", "integer", "integer", "decimal", "boolean", "text", "unknown", "text",
+        "date", "timestamp", "integer", "integer", "decimal", "boolean", "text", "unknown", "text", "text",
     ]
-    assert [column.null_count for column in profile.columns] == [0, 0, 0, 0, 0, 0, 0, 3, 0]
-    assert [column.nullable for column in profile.columns] == [False] * 7 + [True, False]
+    assert [column.null_count for column in profile.columns] == [0, 0, 0, 0, 0, 0, 0, 3, 0, 0]
+    assert [column.nullable for column in profile.columns] == [False] * 7 + [True, False, False]
     assert all(column.parse_errors == 0 for column in profile.columns)
     assert profile.issue_codes == []
+    assert [(column.min_date, column.max_date) for column in profile.columns[:2]] == [
+        ("2024-02-29", "2024-03-02"), ("2024-02-29", "2024-03-02"),
+    ]
+    assert all({"min_date", "max_date"}.isdisjoint(column) for column in result["columns"][2:])
+    assert profile.model_dump(mode="json") == result
     assert "secret" not in json.dumps(result)
 
 
@@ -423,6 +428,7 @@ def test_csv_profiler_preserves_types_with_whitespace_and_invalid_values(tmp_pat
     assert [column.parse_errors for column in profile.columns] == [0, 1, 1, 1]
     assert [column.null_count for column in profile.columns] == [0, 1, 1, 1]
     assert [column.nullable for column in profile.columns] == [False, True, True, True]
+    assert [(column.min_date, column.max_date) for column in profile.columns[2:]] == [("2025-02-28", "2025-02-28")] * 2
 
 
 def test_csv_profiler_accepts_headers_without_data(tmp_path):

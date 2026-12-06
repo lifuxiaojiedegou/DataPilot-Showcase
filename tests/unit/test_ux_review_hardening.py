@@ -37,6 +37,10 @@ def test_legacy_profile_is_display_only_and_historical_snapshot_is_reprofiled(ap
         profile_version="v1:h2:tc01",
     )
     assert _column_labels(store, [opt_pointer])["sales.c01"] == "legacy store ID"
+    legacy["columns"][0]["label"] = "v2 store ID"
+    store.put_cached_profile(pointer.sha256, json.dumps(legacy), parser_profile_id=pointer.parser_profile_id,
+                             profile_version="v2")
+    assert _column_labels(store, [pointer])["sales.c01"] == "v2 store ID"
 
     _ok(client.patch(f"/api/sessions/{session_id}/datasets/sales/options", headers=headers,
                      json={"auto_profile": False, "text_columns": ["c02"]}))

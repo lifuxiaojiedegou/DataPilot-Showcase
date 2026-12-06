@@ -158,6 +158,37 @@ def test_validation_and_local_ollama_without_api_key(tmp_path: Path):
     assert price.input_per_1m_usd == Decimal(0)
 
 
+@pytest.mark.parametrize(("overrides", "expected"), [
+    ({}, (24_000, 3_200, 200_000, 24_000)),
+    ({"AGENT_LLM_MAX_INPUT_TOKENS": "6000", "AGENT_LLM_MAX_OUTPUT_TOKENS": "1"}, (6_000, 1, 200_000, 24_000)),
+    ({"AGENT_LLM_MAX_INPUT_TOKENS": "64000", "AGENT_LLM_MAX_OUTPUT_TOKENS": "8192"}, (64_000, 8_192, 384_000, 49_152)),
+])
+def test_live_budget_settings_and_reservations(tmp_path, overrides, expected):
+    settings = load_llm_settings(
+        env={"AGENT_LLM_ENABLED": "true", "AGENT_LLM_BASE_URL": "http://localhost:11434/v1", **overrides},
+        env_file=tmp_path / "missing.env",
+    )
+    budget = build_budget_config(settings)
+    assert (settings.max_input_tokens, settings.max_output_tokens) == expected[:2]
+    assert (
+        budget.max_call_input_tokens, budget.max_call_output_tokens, budget.max_run_input_tokens, budget.max_run_output_tokens,
+    ) == expected
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("AGENT_LLM_MAX_INPUT_TOKENS", "5999"),
+    ("AGENT_LLM_MAX_INPUT_TOKENS", "64001"),
+    ("AGENT_LLM_MAX_OUTPUT_TOKENS", "0"),
+    ("AGENT_LLM_MAX_OUTPUT_TOKENS", "8193"),
+])
+def test_live_budget_rejects_out_of_range_limits(tmp_path, name, value):
+    with pytest.raises(LlmConfigError, match=name):
+        load_llm_settings(
+            env={"AGENT_LLM_ENABLED": "true", "AGENT_LLM_BASE_URL": "http://localhost:11434/v1", name: value},
+            env_file=tmp_path / "missing.env",
+        )
+
+
 def test_budget_config_integrates_with_budget_guard(tmp_path: Path):
     settings = LlmSettings(
         enabled=True,

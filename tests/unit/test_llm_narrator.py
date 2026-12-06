@@ -549,3 +549,54 @@ def test_post_publication_narrator_handles_http_and_db_write_errors_gracefully(t
     assert detail_db["status"] == "SUCCEEDED"
     assert detail_db["verification_level"] == "verified_dsl"
     assert detail_db["narration"] is None
+
+
+def test_verify_grounded_numbers_allows_descriptive_extrema_and_amount_sales_synonym():
+    chart_ctx = {
+        "verification_level": "verified_dsl",
+        "verified_blocks": ["柱状图横轴为 order_date，纵轴为 amount_cny，共 3 个数据点。"],
+        "metrics": [],
+        "basis_card": {"filters": []},
+        "table_preview": {
+            "x": "order_date",
+            "y": "amount_cny",
+            "unit": "CNY",
+            "points_preview": [
+                {"order_date": "2026-01-15", "amount_cny": 100},
+                {"order_date": "2026-03-10", "amount_cny": 50},
+                {"order_date": "2026-03-31", "amount_cny": 900},
+            ],
+        },
+    }
+    assert verify_grounded_numbers(
+        "整体销售额呈上升趋势。2026-01-15 为 100 元，2026-03-31 达到最高 900 元，2026-03-10 回落至最低 50 元。",
+        chart_ctx,
+    )
+    # Fabricated peaks must still be rejected.
+    assert not verify_grounded_numbers("2026-03-31 达到最高 9999 元。", chart_ctx)
+
+    cat_ctx = {
+        "verification_level": "sandbox_audited",
+        "verified_blocks": ["表格共 2 行，行键为 category。"],
+        "metrics": [],
+        "basis_card": {"filters": []},
+        "table_preview": {
+            "total_rows": 2,
+            "key_columns": ["category"],
+            "columns": {
+                "category": {"type": "string"},
+                "sales_amount": {"type": "decimal", "unit": "CNY"},
+                "sales_percentage": {"type": "decimal", "unit": "%"},
+            },
+            "units": {"sales_amount": "CNY", "sales_percentage": "%"},
+            "rows_preview": [
+                {"category": "食品", "sales_amount": 2050, "sales_percentage": 69.49},
+                {"category": "数码", "sales_amount": 900, "sales_percentage": 30.51},
+            ],
+        },
+    }
+    assert verify_grounded_numbers(
+        "各品类占比中，食品最高（2050 元，占 69.49%），数码最低（900 元，占 30.51%）。",
+        cat_ctx,
+    )
+    assert not verify_grounded_numbers("食品最高（900 元，占 30.51%）。", cat_ctx)

@@ -3,10 +3,14 @@ import json
 
 import pytest
 
-from agent_app.dsl.validator import PlanFeedbackDetail, PlanValidationError, validate_plan, validate_python_intent
+from agent_app.dsl.validator import (
+    PlanFeedbackDetail, PlanValidationError, validate_decision, validate_plan, validate_python_intent,
+)
 from agent_app.planner.fixtures import L1FixturePlanner
 from agent_app.planner.service import plan_with_retries, safe_plan_feedback
-from agent_app.schemas import Column, Context, Dataset, PlanIn, PlanOut, ProfileOut, PythonIntent
+from agent_app.schemas import (
+    BoundaryPair, Column, Context, Dataset, PlanIn, PlanOut, ProfileOut, PythonIntent, TerminalDecision,
+)
 
 
 @pytest.fixture
@@ -34,6 +38,80 @@ def planning_inputs():
 
 def _dump_plan(plan_in, task_id="L1-02"):
     return L1FixturePlanner(task_id=task_id).propose_plan(plan_in).model_dump()
+
+
+@pytest.mark.parametrize(
+    ("question", "fields", "time_kind", "allowed"),
+    [
+        pytest.param("帮我看看最近销售额表现怎么样", ["time_range"], "date", True, id="concrete-column"),
+        pytest.param("帮我看看最近营收怎么样", ["start_date", "end_date"], "timestamp", True, id="concrete-metric"),
+        pytest.param("How has revenue looked recently?", ["date_range"], "date", True, id="english"),
+        pytest.param("最近30天销售额", ["time_range"], "date", False, id="explicit-relative-range"),
+        pytest.param("最近一个月销售额", ["period"], "date", False, id="explicit-numeral-range"),
+        pytest.param("近期2025/11的销售额", ["period"], "date", False, id="explicit-calendar-range"),
+        pytest.param("最近销售额", ["time_range"], "text", False, id="no-time-column"),
+        pytest.param("销售额怎么样", ["time_range"], "date", False, id="no-time-intent"),
+        pytest.param("最近销售额表现怎么样", ["metric", "time_range"], "date", False, id="metric-still-specified"),
+    ],
+)
+def test_validate_time_range_clarification(planning_inputs, question, fields, time_kind, allowed):
+    plan_in, profiles = planning_inputs
+    profile = profiles["ds_orders"]
+    profile.columns[2] = profile.columns[2].model_copy(update={"kind": time_kind})
+    profile.columns[5] = profile.columns[5].model_copy(update={"label": "销售额"})
+    decision = TerminalDecision(
+        route="decision", decision=BoundaryPair(status="clarification", reason_code="ambiguous_metric"),
+        detail_ids=fields,
+    )
+
+    if allowed:
+        answer = validate_decision(decision, ctx=plan_in.ctx, profiles=profiles, question=question)
+        assert answer.details.clarification_fields == fields
+    else:
+        with pytest.raises(PlanValidationError) as error:
+            validate_decision(decision, ctx=plan_in.ctx, profiles=profiles, question=question)
+        assert error.value.code == "POLICY_DENIED"
+        if fields == ["metric", "time_range"]:
+            assert error.value.feedback == PlanFeedbackDetail(
+                reason="clarify_time_only",
+                location="detail_ids",
+                fix_hint='Metric is clear; use detail_ids ["time_range"] only.',
+            )
+
+
+@pytest.mark.parametrize(
+    ("question", "allowed"),
+    [
+        ("我要整张表的数据图", True),
+        ("画个图看看", True),
+        ("做个趋势图", True),
+        ("帮我分析一下数据", True),
+        ("看看各地区情况", True),
+        ("chart", True),
+        ("plot", True),
+        ("graph", True),
+        ("analyze", True),
+        ("统计订单总行数", False),
+        ("按订单总行数，哪个地区最好？", False),
+        ("Which order is best by AMOUNT_CNY?", False),
+        ("我需要整张表的销售额的图", False),
+        ("Plot AMOUNT_CNY", False),
+    ],
+)
+def test_validate_metric_clarification_for_chart_or_analysis(planning_inputs, question, allowed):
+    plan_in, profiles = planning_inputs
+    decision = TerminalDecision(
+        route="decision", decision=BoundaryPair(status="clarification", reason_code="ambiguous_metric"),
+        detail_ids=["metric"],
+    )
+
+    if allowed:
+        answer = validate_decision(decision, ctx=plan_in.ctx, profiles=profiles, question=question)
+        assert answer.details.clarification_fields == ["metric"]
+    else:
+        with pytest.raises(PlanValidationError) as error:
+            validate_decision(decision, ctx=plan_in.ctx, profiles=profiles, question=question)
+        assert error.value.code == "POLICY_DENIED"
 
 
 @pytest.mark.parametrize(

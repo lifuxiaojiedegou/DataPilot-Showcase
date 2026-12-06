@@ -37,7 +37,7 @@ def frozen_run(tmp_path):
     ))
     ctx = Context(
         run_id="run_tiny", datasets=[record.dataset], policy_id="m1",
-        remaining_ms=30_000, plan_retry_count=0, heal_count=0,
+        remaining_ms=60_000, plan_retry_count=0, heal_count=0,
     )
     plan = PlanOut.model_validate({
         "route": "dsl", "boundary": None,

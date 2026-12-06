@@ -19,10 +19,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agent_app.api.app import create_app
-from agent_app.llm import LlmSettings
+from agent_app.interactive.guidance import is_guidance_question
+from agent_app.llm import LlmSettings, OpenAICompatibleClient
 from agent_app.sandbox.collector import collect_outputs
 from agent_app.sandbox.executor import RunResult
-from agent_app.schemas import Candidate, OutputSpec, ResultField
+from agent_app.schemas import BoundaryPair, Candidate, OutputSpec, ResultField, TerminalDecision
+from agent_app.schemas.plan import TableOverview
 from agent_app.storage.db import RunStore
 
 
@@ -224,6 +226,131 @@ def _paused_run(client, headers):
     assert events[-1]["status"] == "PAUSED", events[-1]
     prompt = next(e["payload"] for e in events if e["event_type"] == "clarification")
     return handle, prompt
+
+
+@pytest.mark.parametrize("question", ["你好！", "👋 您好。", "在吗？", "HI", "Hello 👋", "帮助", "怎么用？", "你能做什么？"])
+def test_guidance_matches_whole_phrases(question):
+    assert is_guidance_question(question)
+    assert not is_guidance_question(f"{question}，帮我按品类汇总销售额")
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_guidance_uses_only_cached_profile_for_selected_version(setup, monkeypatch, enabled):
+    _, store, executor = setup
+    provider_calls = []
+
+    def reject_provider_call(request):
+        provider_calls.append(request)
+        pytest.fail("Guidance must not send a provider request")
+
+    monkeypatch.setattr(
+        "agent_app.api.app.OpenAICompatibleClient",
+        lambda settings: OpenAICompatibleClient(settings, transport=httpx.MockTransport(reject_provider_call)),
+    )
+    app = create_app(
+        store=store, executor=executor, data_root=executor.staging_root.parent, image_id=IMAGE,
+        enable_mcp=False, enable_rag=False, llm_settings=LlmSettings(enabled=enabled, api_key="fixture-key"),
+    )
+
+    def guide(client, headers, question, datasets):
+        ticket_count = len(executor.tickets)
+        result = _ok(_submit(client, headers, question, datasets, rag_enabled=True, authorize_python=True), 202)
+        assert result["status"] == "SUCCEEDED" and result["outcome_kind"] == "guidance"
+        run_id = result["run_id"]
+        event, = _events(client, run_id, headers)
+        assert event["event_type"] == "terminal"
+        assert event["payload"]["model_call_count"] == 0
+        assert event["payload"]["container_triggered"] is False
+        assert len(executor.tickets) == ticket_count
+        assert store.get_run_model_usage(run_id)["call_count"] == 0
+        detail = _ok(client.get(f"/api/runs/{run_id}", headers=headers))
+        assert detail["manifest"] is None and detail["verification_level"] is None
+        assert detail["answer"] is None and detail["guidance"] == result["guidance"]
+        return result["guidance"]
+
+    with TestClient(app) as client:
+        _, headers = _session(client)
+        no_dataset_reply = guide(client, headers, "你好！", [])
+        assert "上传表格" in no_dataset_reply and "内置示例" in no_dataset_reply
+        assert guide(client, headers, "怎么用？", None) == no_dataset_reply
+        _error(_submit(client, headers, "汇总销售额", []), 400, "INPUT_INVALID")
+        selected = ["sales"]
+        first = _ok(_upload(client, headers, "品类,销售额\n食品,40\n".encode(),
+                            dataset_id="sales", filename="sales.csv"), 201)
+        no_cache_reply = guide(client, headers, "Hello 👋", selected)
+        assert "sales.csv" in no_cache_reply and all(value not in no_cache_reply for value in ("1 行", "品类", "销售额"))
+        _, other_headers = _session(client, "other_session")
+        _error(_submit(client, other_headers, "Hello 👋", selected), 403, "POLICY_DENIED")
+        profile_endpoint = f"/api/sessions/{headers['X-Session-Id']}/datasets/sales/profile"
+        _ok(client.post(profile_endpoint, headers=headers))
+        cached_reply = guide(client, headers, "你能做什么？", selected)
+        assert all(value in cached_reply for value in ("sales.csv", "1 行", "品类", "销售额"))
+        second = _ok(_upload(client, headers, "区域,收入\n东,20\n西,30\n".encode(),
+                             dataset_id="sales", filename="sales.csv"), 201)
+        assert second["version"] == first["version"] + 1
+        assert guide(client, headers, "Hello 👋", selected) == no_cache_reply
+        _ok(client.post(profile_endpoint, headers=headers))
+        new_reply = guide(client, headers, "你能做什么？", selected)
+        assert all(value in new_reply for value in ("2 行", "区域", "收入"))
+        assert all(value not in new_reply for value in ("品类", "销售额"))
+        runs = _ok(client.get(f"/api/sessions/{headers['X-Session-Id']}/state", headers=headers))["runs"]
+        assert {run["guidance"] for run in runs} >= {cached_reply, new_reply}
+    assert provider_calls == []
+
+
+def test_dataset_deletion_keeps_overview_and_other_runs_readable(api, monkeypatch):
+    client, app, store, _ = api
+    session, headers = _session(client)
+    session_id = session["session_id"]
+    session_url = f"/api/sessions/{session_id}"
+    dataset = _ok(_upload(client, headers, b"amount\n40\n", dataset_id="overview_data"), 201)
+    dataset_id = dataset["dataset_id"]
+
+    def propose_overview(plan_in, **kwargs):
+        return TableOverview(
+            route="table_overview", dataset_id=dataset_id, column_ids=[plan_in.available_columns[0].id],
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app.state.runtime.planner, "propose_plan", propose_overview)
+        overview_id = _ok(_submit(client, headers, "查看这张表的结构", [dataset_id]), 202)["run_id"]
+        terminal = _events(client, overview_id, headers)[-1]
+        assert terminal["status"] == "SUCCEEDED" and terminal["payload"]["outcome_kind"] == "guidance"
+
+    overview_url = f"/api/runs/{overview_id}"
+    assert store.get_run_for_session(overview_id, session_id)["dataset_id"] == dataset_id
+    assert _ok(client.get(overview_url, headers=headers))["guidance"]
+
+    other_id = _retail_run(client, headers)
+    assert _events(client, other_id, headers)[-1]["status"] == "SUCCEEDED"
+    other_url = f"/api/runs/{other_id}"
+    other_detail = _ok(client.get(other_url, headers=headers))
+    assert other_detail["answer"]["status"] == "completed"
+
+    assert _ok(client.delete(f"{session_url}/datasets/{dataset_id}", headers=headers)) == {
+        "deleted": True, "dataset_id": dataset_id,
+    }
+    state = _ok(client.get(f"{session_url}/state", headers=headers))
+    assert [dataset["dataset_id"] for dataset in state["datasets"]] == ["retail_orders"]
+    assert _ok(client.get("/api/runs", headers=headers))["runs"] == state["runs"]
+    runs = {run["run_id"]: run for run in state["runs"]}
+    assert set(runs) == {overview_id, other_id}
+    assert runs[overview_id]["status"] == "SUCCEEDED"
+    assert runs[overview_id]["outcome_kind"] == "guidance"
+    assert runs[overview_id]["guidance"] is None
+    overview = _ok(client.get(overview_url, headers=headers))
+    assert overview["guidance"] is None and overview["answer"] is None
+    assert _ok(client.get(other_url, headers=headers)) == other_detail
+
+
+def test_greeting_with_analysis_reaches_plan(api):
+    client, _, _, _ = api
+    _, headers = _session(client)
+    dataset = _ok(_upload(client, headers), 201)
+    result = _ok(_submit(client, headers, "你好，帮我按品类汇总销售额", [dataset["dataset_id"]]), 202)
+    assert result["status"] == "RUNNING"
+    assert any(event["state"] == "PLAN" and event["event_type"] == "enter"
+               for event in _events(client, result["run_id"], headers))
 
 
 def test_health_sessions_and_cors(api):
@@ -692,6 +819,39 @@ def test_resume_clarification_is_single_use_and_executes_selected_metric(api, op
     assert state["summary"]["confirmed_clarifications"] == {"metric": option}
 
 
+def test_duplicate_time_clarification_fails_resume_and_restores_confirmations(api, monkeypatch):
+    client, app, _, _ = api
+    session, headers = _session(client)
+    dataset = _ok(_upload(client, headers), 201)
+    feedback = []
+
+    def clarify(plan_in, *, retry_feedback, **kwargs):
+        feedback.append(retry_feedback)
+        return TerminalDecision(
+            route="decision",
+            decision=BoundaryPair(status="clarification", reason_code="ambiguous_metric"),
+            detail_ids=["time_range"],
+        )
+
+    monkeypatch.setattr(app.state.runtime.planner, "propose_plan", clarify)
+    run = _ok(_submit(client, headers, "最近的 amount_cny 总和是多少？", [dataset["dataset_id"]]), 202)
+    events = _events(client, run["run_id"], headers)
+    assert events[-1]["status"] == "PAUSED"
+    prompt = next(event["payload"] for event in events if event["event_type"] == "clarification")
+    assert "2025-10-03 至 2025-11-04" in prompt["prompt_text"]
+
+    resumed = _ok(client.post(f'/api/threads/{session["thread_id"]}/resume', headers=headers, json={
+        "interrupt_id": prompt["interrupt_id"], "clarifications": {"time_range": "最近20天"},
+    }), 202)
+    terminal = _events(client, resumed["run_id"], headers)[-1]
+    assert terminal["status"] == "FAILED"
+    assert terminal["payload"]["reason_code"] == "POLICY_DENIED"
+    assert any(item and "[already_confirmed] at detail_ids" in item for item in feedback)
+    state = _ok(client.get(f'/api/sessions/{session["session_id"]}/state', headers=headers))
+    assert state["pending_interrupt"] is None
+    assert state["summary"]["confirmed_clarifications"] == {}
+
+
 def test_cancel_clarification(api):
     client, _, _, _ = api
     session, headers = _session(client)
@@ -1101,3 +1261,89 @@ def test_session_state_does_not_block_during_running_run(api):
         executor.release.set()
         executor.block_dsl = False
     assert _events(client, run_id, headers)[-1]["status"] == "SUCCEEDED"
+
+
+@pytest.mark.parametrize("header, expected", [
+    ("品类,销售额", ["按品类汇总销售额", "汇总销售额"]),
+    ("订单编号,净值", []),
+])
+def test_planning_failures_use_only_frozen_profile_for_suggestions(api, monkeypatch, header, expected):
+    from agent_app.dsl.validator import PlanFeedbackDetail, PlanValidationError
+
+    client, app, _, executor = api
+    session, headers = _session(client)
+    planner = app.state.runtime.planner
+    attempts = []
+
+    def reject(plan_in, *, retry_feedback, retry_index, **kwargs):
+        attempts.append((plan_in.question, retry_index, retry_feedback))
+        if retry_index < 2:
+            raise PlanValidationError("POLICY_DENIED", "Fixture policy rejection")
+        raise PlanValidationError(
+            "SCHEMA_INVALID", "Fixture missing route",
+            feedback=PlanFeedbackDetail("missing_field", "route", "Supply the required field."),
+        )
+
+    monkeypatch.setattr(planner, "propose_plan", reject)
+    rows = "食品,40\n数码,30" if expected else "123,40\n456,30"
+    data = f"门店,成交金额\n{header}\n{rows}\n".encode()
+    dataset = _ok(_upload(client, headers, data, dataset_id="retail"), 201)
+    options_url = f"/api/sessions/{session['session_id']}/datasets/{dataset['dataset_id']}/options"
+    _ok(client.patch(options_url, headers=headers, json={"header_row": 2, "auto_profile": False}))
+
+    question = "你好，帮我按品类汇总销售额"
+    run = _ok(_submit(client, headers, question, [dataset["dataset_id"]]), 202)
+    assert run["status"] == "RUNNING"
+    run_url = f"/api/runs/{run['run_id']}"
+    events = _events(client, run["run_id"], headers)
+    codes = [e["payload"]["reason_code"] for e in events if e["state"] == "PLAN" and e["event_type"] == "exit"]
+    assert codes == ["POLICY_DENIED", "POLICY_DENIED", "SCHEMA_INVALID"]
+    assert [attempt[:2] for attempt in attempts] == [(question, 0), (question, 1), (question, 2)]
+    assert events[-1]["status"] == "FAILED"
+    assert events[-1]["payload"]["failure_stage"] == "PLAN"
+    assert [ticket[0] for ticket in executor.tickets].count("profile") == 1
+    detail = _ok(client.get(run_url, headers=headers))
+    assert detail["error_hint"] == "SCHEMA_INVALID: [missing_field] at route. Supply the required field."
+    assert detail["failure_stage"] == "PLAN"
+    assert detail["failure_suggestions"] == expected
+
+    _ok(client.patch(options_url, headers=headers, json={"header_row": 1}))
+    different = _ok(_upload(client, headers, "城市,实付金额\n上海,10\n".encode(), dataset_id="other"), 201)
+    assert different["dataset_id"] != dataset["dataset_id"]
+    assert _ok(client.get(run_url, headers=headers))["failure_suggestions"] == expected
+
+
+@pytest.mark.parametrize("stage", ["PROFILE", "CODEGEN"])
+def test_nonplanning_schema_failure_keeps_terminal_stage(api, monkeypatch, stage):
+    from agent_app.graph import m1_graph
+    from agent_app.sandbox.profile_runner import ProfileExecutionError
+
+    client, app, _, executor = api
+    session, headers = _session(client)
+    if stage == "PROFILE":
+        def invalid_profile(*args, **kwargs):
+            raise ProfileExecutionError("SCHEMA_INVALID", "Bad profile schema")
+
+        dataset = _ok(_upload(client, headers, "品类,销售额\n食品,40\n".encode(), dataset_id="sales"), 201)
+        monkeypatch.setattr(m1_graph, "run_profile_dataset", invalid_profile)
+        question = "按品类汇总销售额"
+        datasets = [dataset["dataset_id"]]
+    else:
+        scenario = _scenario(client, headers, "python_audited_demo")
+        question = scenario["question"]
+        datasets = [dataset["dataset_id"] for dataset in scenario["datasets"]]
+        options = app.state.runtime._graph_options
+        monkeypatch.setitem(options, "max_heals", 0)
+        monkeypatch.setattr(options["codegen"], "generate_code", lambda _: {})
+
+    run_id = _ok(_submit(client, headers, question, datasets, authorize_python=stage == "CODEGEN"), 202)["run_id"]
+    terminal = _events(client, run_id, headers)[-1]
+    assert terminal["status"] == "FAILED"
+    assert terminal["payload"]["reason_code"] == "SCHEMA_INVALID"
+    assert terminal["payload"]["failure_stage"] == stage
+    details = _ok(client.get(f"/api/runs/{run_id}", headers=headers))
+    assert details["failure_stage"] == stage
+    assert details["failure_suggestions"] == []
+    state = _ok(client.get(f"/api/sessions/{session['session_id']}/state", headers=headers))
+    assert next(run for run in state["runs"] if run["run_id"] == run_id)["failure_stage"] == stage
+    assert not [ticket for mode, _, ticket in executor.tickets if mode in {"dsl_run", "python_run"}]
