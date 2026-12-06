@@ -12,7 +12,7 @@ import {
   User,
   XCircle,
 } from 'lucide-react';
-import { artifactUrl, getRunPlotData, getRunTable, getRunTrace, tableCsvUrl } from '../api';
+import { artifactUrl, getRunPlotData, getRunTable, getRunTrace, runBriefUrl, tableCsvUrl } from '../api';
 import InteractiveChart from './InteractiveChart';
 import InvestigationCard from './InvestigationCard';
 import type {
@@ -67,6 +67,7 @@ interface ReportCardProps {
   liveEvents: RunEventRecord[];
   isLiveRunning: boolean;
   isLatest?: boolean;
+  defaultUnitScale?: 'raw' | 'wan';
   askedQuestions?: string[];
   selectedEvidenceRunId: string | null;
   selectedEvidenceRowIndex: number | null;
@@ -104,6 +105,7 @@ export default function ReportCard({
   liveEvents,
   isLiveRunning,
   isLatest = false,
+  defaultUnitScale = 'raw',
   askedQuestions = [],
   selectedEvidenceRunId,
   selectedEvidenceRowIndex,
@@ -142,7 +144,9 @@ export default function ReportCard({
 
   const [plotData, setPlotData] = useState<PlotDataArtifact | null>(null);
   const [plotLoading, setPlotLoading] = useState(false);
-  const [displayScale, setDisplayScale] = useState<'exact' | 'wan'>('exact');
+  const [displayScale, setDisplayScale] = useState<'exact' | 'wan'>(
+    defaultUnitScale === 'wan' ? 'wan' : 'exact',
+  );
   const [copiedNotice, setCopiedNotice] = useState<string | null>(null);
 
   const rowBtnRefs = useRef<Record<number, HTMLButtonElement | null>>({});
@@ -470,6 +474,8 @@ export default function ReportCard({
       <div className="dp-report-card">
         {investigation || isLiveInvestigation ? (
           <InvestigationCard
+            sessionId={sessionId}
+            runId={runId}
             investigation={investigation}
             liveEvents={liveEvents}
             isLiveRunning={isLiveRunning}
@@ -620,36 +626,60 @@ export default function ReportCard({
                     <span>{effectiveLevel === 'verified_dsl' ? '已验核 DSL' : '沙箱审计'}</span>
                   </span>
                 )}
-                {ragSources.map((src) => (
-                  <span key={src} className="dp-chip">
-                    词典: {src}
-                  </span>
-                ))}
+                {ragSources.map((src) => {
+                  const isSemantic = src.startsWith('semantic:');
+                  const label = isSemantic ? src.slice('semantic:'.length) : src;
+                  return (
+                    <span key={src} className="dp-chip">
+                      {isSemantic ? `业务口径: ${label}` : `词典: ${label}`}
+                    </span>
+                  );
+                })}
                 {run?.stale_inputs && (
                   <span className="dp-chip is-amber">源数据集已变更</span>
                 )}
               </div>
 
-              {manifest && !run?.stale_inputs && (() => {
-                const isRouteB = effectiveLevel === 'sandbox_audited';
-                const actionLabel = isRouteB ? '重新生成并运行' : '重放验证';
-                return (
-                  <button
-                    type="button"
-                    className="dp-ghost-link"
-                    disabled={busy}
-                    onClick={() => onReplay(runId, actionLabel)}
-                    title={
-                      isRouteB
-                        ? '基于同一冻结输入重新生成沙箱 Python 并运行（仅用于核验可复现性，结果维持 sandbox_audited）'
-                        : '基于同一冻结输入与已审 DSL 计划进行确定性重放验证'
-                    }
-                  >
-                    <RefreshCw size={13} />
-                    <span>{actionLabel}</span>
-                  </button>
-                );
-              })()}
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                <a
+                  className="dp-ghost-link"
+                  href={runBriefUrl(sessionId, runId, 'markdown')}
+                  download
+                  title="导出 Markdown 审计简报"
+                >
+                  <Download size={13} />
+                  <span>简报 MD</span>
+                </a>
+                <a
+                  className="dp-ghost-link"
+                  href={runBriefUrl(sessionId, runId, 'html')}
+                  download
+                  title="导出可打印 HTML 审计报告"
+                >
+                  <Download size={13} />
+                  <span>HTML</span>
+                </a>
+                {manifest && !run?.stale_inputs && (() => {
+                  const isRouteB = effectiveLevel === 'sandbox_audited';
+                  const actionLabel = isRouteB ? '重新生成并运行' : '重放验证';
+                  return (
+                    <button
+                      type="button"
+                      className="dp-ghost-link"
+                      disabled={busy}
+                      onClick={() => onReplay(runId, actionLabel)}
+                      title={
+                        isRouteB
+                          ? '基于同一冻结输入重新生成沙箱 Python 并运行（仅用于核验可复现性，结果维持 sandbox_audited）'
+                          : '基于同一冻结输入与已审 DSL 计划进行确定性重放验证'
+                      }
+                    >
+                      <RefreshCw size={13} />
+                      <span>{actionLabel}</span>
+                    </button>
+                  );
+                })()}
+              </div>
             </div>
           </>
         )}

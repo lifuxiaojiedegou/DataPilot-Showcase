@@ -54,6 +54,7 @@ from agent_app.schemas import (
 )
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import DatasetRecord, IntakeError
+from agent_app.synthesize.brief import BriefFormat, render_run_brief
 from agent_app.synthesize.templates import synthesize_answer
 from agent_app.verify.verifier import VerificationError, VerifiedBundle, verify_and_publish
 
@@ -101,12 +102,17 @@ async def _run_tool(work: Callable[..., CallToolResult], *args, **kwargs) -> Cal
         return _tool_result({"code": code, "message": message}, error=True)
 
 
-def _authorized_dataset(runtime: InteractiveRuntime, session_id: str, dataset_id: str) -> tuple[Row, Row]:
+def _authorized_session(runtime: InteractiveRuntime, session_id: str) -> Row:
     if not runtime.ready:
         raise _ToolError("INFRA_ERROR", "Interactive runtime is unavailable")
     session = runtime.store.get_session(session_id)
     if session is None:
         raise _ToolError("NOT_FOUND", "Session was not found")
+    return session
+
+
+def _authorized_dataset(runtime: InteractiveRuntime, session_id: str, dataset_id: str) -> tuple[Row, Row]:
+    session = _authorized_session(runtime, session_id)
     try:
         return session, runtime.store.get_dataset_for_session(session_id, dataset_id)
     except PermissionError as exc:
@@ -341,15 +347,17 @@ def build_mcp_server(
     *,
     get_runtime: Callable[[], InteractiveRuntime],
     get_inputs_root: Callable[[], Path],
+    include_agent_tools: bool = False,
+    streamable_http_path: str = "/mcp",
 ) -> FastMCP:
-    """Create the loopback FastMCP server exposing the 3 RFC §7 thin-wrapper tools."""
+    """Create the loopback FastMCP server exposing the RFC §7 tools (and optional Agent tools)."""
     # Prevent FastMCP's pydantic-settings from auto-reading a repository root .env file.
     FastMCPSettings.model_config["env_file"] = None
     mcp = FastMCP(
         "agent-research",
         host="127.0.0.1",
         port=8000,
-        streamable_http_path="/mcp",
+        streamable_http_path=streamable_http_path,
     )
 
     @mcp.tool(
@@ -593,5 +601,277 @@ def build_mcp_server(
             raise
         finally:
             runtime.finish_profile(lease, cleanup_confirmed=_sandbox_clean(runtime, cleanup_confirmed))
+
+    if include_agent_tools:
+        from agent_app.api.publications import run_detail
+
+        @mcp.tool(
+            name="list_session_metrics",
+            description="List business semantic metric definitions for a session along with workspace preferences.",
+        )
+        async def list_session_metrics_tool(session_id: str) -> CallToolResult:
+            return await _run_tool(list_session_metrics_impl, session_id)
+
+        def list_session_metrics_impl(session_id: str) -> CallToolResult:
+            runtime = get_runtime()
+            _authorized_session(runtime, session_id)
+            return _tool_result({
+                "session_id": session_id,
+                "metrics": [m.model_dump(mode="json") for m in runtime.list_session_metrics(session_id)],
+                "preferences": runtime.get_workspace_preferences().model_dump(mode="json"),
+            })
+
+        @mcp.tool(
+            name="run_verified_dsl",
+            description=(
+                "Execute any validated audited DSL plan (including filter, date_trunc, aggregate, sort, "
+                "period_shift, align, and financial metrics) inside the locked sandbox and return verified_dsl evidence."
+            ),
+        )
+        async def run_verified_dsl_tool(
+            session_id: str,
+            plan: dict[str, Any],
+            question: str | None = None,
+        ) -> CallToolResult:
+            return await _run_tool(run_verified_dsl_impl, session_id, plan, question)
+
+        def run_verified_dsl_impl(
+            session_id: str, plan_payload: dict[str, Any], question: str | None,
+        ) -> CallToolResult:
+            runtime = get_runtime()
+            session = _authorized_session(runtime, session_id)
+            try:
+                parsed_plan = PlanOut.model_validate(plan_payload)
+            except ValidationError as exc:
+                raise _ToolError("SCHEMA_INVALID", "DSL plan does not match the audited PlanOut schema") from exc
+            step_ids = {step.id for step in parsed_plan.steps}
+            dataset_ids: list[str] = []
+            for step in parsed_plan.steps:
+                for inp in step.inputs:
+                    if inp not in step_ids and inp not in dataset_ids:
+                        dataset_ids.append(inp)
+            if not dataset_ids:
+                raise _ToolError("SCHEMA_INVALID", "DSL plan must reference at least one authorized dataset")
+            rows = [_authorized_dataset(runtime, session_id, ds_id)[1] for ds_id in dataset_ids]
+            store = runtime.store
+            run_id = f"run_{uuid4().hex}"
+            lease = runtime.execution_slot.try_acquire(run_id, "mcp_dsl")
+            started_at = datetime.now(timezone.utc).isoformat()
+            started = monotonic()
+            state = "PROFILE"
+            created = False
+            container_triggered = False
+            cleanup_confirmed = True
+            bundle: VerifiedBundle | None = None
+            trace: TraceWriter | None = None
+
+            def write_terminal(*, verification_level: str | None = None, code: str | None = None) -> None:
+                if trace is None:
+                    return
+                trace.write(
+                    state=state, event="terminal", status="ok" if code is None else "failed",
+                    verification_level=verification_level, plan_retry_count=0, reason_code=code, route="dsl",
+                    started_at_utc=started_at, duration_ms=max(0, int((monotonic() - started) * 1000)),
+                    container_triggered=container_triggered, image_digest=runtime.image_id, model_call_count=0,
+                )
+
+            try:
+                trace = TraceWriter(runtime.logs_root, trace_id=f"trace_{uuid4().hex}", run_id=run_id)
+                store.create_run(
+                    run_id, session_id=session_id, thread_id=session["thread_id"],
+                    question=(question or f"MCP DSL ({', '.join(dataset_ids)})")[:2000],
+                    dataset_ids=dataset_ids, route="dsl",
+                )
+                created = True
+                profiles: dict[str, ProfileOut] = {}
+                records: list[DatasetRecord] = []
+                for row in rows:
+                    ds_id = row["dataset_id"]
+                    prof = run_profile_dataset(
+                        runtime.executor, store, runtime.image_id, session_id=session_id,
+                        dataset_id=ds_id, dataset_version=row["version"], inputs_root=get_inputs_root(),
+                    )
+                    container_triggered = container_triggered or prof.container_triggered
+                    cleanup_confirmed = _sandbox_clean(
+                        runtime, cleanup_confirmed and (not prof.container_triggered or prof.cleanup_confirmed),
+                    )
+                    if not cleanup_confirmed:
+                        raise RuntimeError("Profile sandbox cleanup could not be confirmed")
+                    profiles[ds_id] = prof.profile
+                    records.append(DatasetRecord(
+                        dataset=Dataset(
+                            id=ds_id, sha256=row["sha256"], sheet=row["sheet"],
+                            parser_profile_id=row["parser_profile_id"], header_row=row["header_row"],
+                            text_columns=json.loads(row["text_columns_json"]),
+                            published_at_column=row["published_at_column"],
+                        ),
+                        version=row["version"],
+                        stored_path=Path(row["stored_path"]),
+                        byte_size=row["byte_size"],
+                    ))
+                ctx = Context(
+                    run_id=run_id, datasets=[rec.dataset for rec in records], policy_id="m1",
+                    remaining_ms=60_000, plan_retry_count=0, heal_count=0,
+                )
+                state = "PLAN"
+                validated = validate_plan(parsed_plan, ctx=ctx, profiles=profiles)
+                state = "DSL_RUN"
+                dsl_outcome = run_dsl_plan(
+                    runtime.executor, store, runtime.image_id, session_id=session_id,
+                    ctx=ctx, validated=validated, profiles=profiles, inputs_root=get_inputs_root(),
+                )
+                container_triggered = container_triggered or dsl_outcome.container_id is not None
+                cleanup_confirmed = _sandbox_clean(
+                    runtime, cleanup_confirmed and (dsl_outcome.container_id is None or dsl_outcome.cleanup_confirmed),
+                )
+                if not cleanup_confirmed:
+                    raise RuntimeError("DSL sandbox cleanup could not be confirmed")
+                state = "VERIFY"
+                bundle = verify_and_publish(
+                    dsl_outcome, validated=validated, dataset_records=records,
+                    published_root=runtime.published_root, store=store, commit_publication=False,
+                )
+                state = "SYNTHESIZE"
+                answer = synthesize_answer(bundle)
+                evidence_refs = [
+                    ref.model_dump(mode="json")
+                    for block in (answer.blocks if hasattr(answer, "blocks") else [])
+                    for ref in block.evidence
+                ]
+                response = _tool_result({
+                    "run_id": run_id,
+                    "verification_level": bundle.published.verification_level,
+                    "engine_version": DSL_ENGINE_VERSION,
+                    "result_id": bundle.published.result_id,
+                    "result_sha256": bundle.published.result_sha256,
+                    "basis_card": bundle.published.basis_card.model_dump(mode="json"),
+                    "metrics": [m.model_dump(mode="json") for m in bundle.manifest.metrics],
+                    "table": bundle.table_data,
+                    "evidence": evidence_refs,
+                    "answer": answer.model_dump(mode="json"),
+                })
+                assert bundle.pending_artifacts is not None
+                store.publish_run_artifacts(
+                    run_id, bundle.pending_artifacts, expected_attempt=bundle.publication_attempt,
+                    route="dsl", verification_level=bundle.published.verification_level,
+                    outcome_kind=answer.outcome.status if hasattr(answer, "outcome") else answer.status,
+                    answer_json=answer.model_dump_json(), trace_path=trace.path,
+                )
+                write_terminal(verification_level=bundle.published.verification_level)
+                return response
+            except Exception as exc:
+                if isinstance(exc, (SandboxRunnerError, SandboxInfraError)):
+                    container_triggered = container_triggered or exc.container_triggered
+                    cleanup_confirmed = cleanup_confirmed and (
+                        not exc.container_triggered or getattr(exc, "cleanup_confirmed", False)
+                    )
+                cleanup_confirmed = _sandbox_clean(runtime, cleanup_confirmed)
+                code, message = _safe_error(exc)
+                if not cleanup_confirmed:
+                    code, message = "INFRA_ERROR", "Sandbox cleanup could not be confirmed"
+                try:
+                    if created:
+                        _rollback_metric(store, run_id, bundle, clean=cleanup_confirmed, code=code, message=message)
+                except Exception:
+                    cleanup_confirmed = False
+                    raise
+                finally:
+                    write_terminal(code=code if cleanup_confirmed else "INTERRUPTED")
+                    if created and trace is not None:
+                        store.update_run_metadata(run_id, trace_path=trace.path)
+                if code == "INFRA_ERROR":
+                    raise _ToolError(code, message) from exc
+                raise
+            finally:
+                runtime.finish_profile(lease, cleanup_confirmed=_sandbox_clean(runtime, cleanup_confirmed))
+
+        @mcp.tool(
+            name="investigate_question",
+            description=(
+                "Run a natural-language DataPilot analysis or multi-step autonomous investigation on an "
+                "authorized session (strictly read-only DSL; Route B Python remains gated by human approval)."
+            ),
+        )
+        async def investigate_question_tool(
+            session_id: str,
+            question: str,
+            dataset_ids: list[str] | None = None,
+            rag_enabled: bool = False,
+        ) -> CallToolResult:
+            return await _run_tool(investigate_question_impl, session_id, question, dataset_ids, rag_enabled)
+
+        def investigate_question_impl(
+            session_id: str, question: str, dataset_ids: list[str] | None, rag_enabled: bool,
+        ) -> CallToolResult:
+            runtime = get_runtime()
+            session = _authorized_session(runtime, session_id)
+            dataset_records = None
+            if dataset_ids is not None:
+                dataset_records = []
+                for ds_id in dataset_ids:
+                    _, row = _authorized_dataset(runtime, session_id, ds_id)
+                    dataset_records.append({
+                        "dataset_id": row["dataset_id"],
+                        "version": row["version"],
+                        "sha256": row["sha256"],
+                        "sheet": row["sheet"],
+                        "parser_profile_id": row["parser_profile_id"],
+                        "header_row": row["header_row"],
+                        "text_columns": json.loads(row["text_columns_json"]),
+                        "published_at_column": row["published_at_column"],
+                    })
+            handle = runtime.submit_run(
+                session_id,
+                session["thread_id"],
+                question=question,
+                dataset_records=dataset_records,
+                rag_enabled=rag_enabled,
+                authorize_python=False,
+            )
+            handle.result(timeout=180.0)
+            run = runtime.store.get_run_for_session(handle.run_id, session_id)
+            detail = run_detail(runtime.store, run, None)
+            return _tool_result({
+                "run_id": detail["run_id"],
+                "status": detail["status"],
+                "route": detail["route"],
+                "outcome_kind": detail["outcome_kind"],
+                "verification_level": detail["verification_level"],
+                "rag_sources": detail.get("rag_sources") or [],
+                "basis_card": detail.get("basis_card"),
+                "answer": detail.get("answer"),
+                "investigation": detail.get("investigation"),
+                "error_code": detail.get("error_code"),
+                "error_hint": detail.get("error_hint"),
+            })
+
+        @mcp.tool(
+            name="export_run_brief",
+            description="Export an audited Markdown or printable HTML executive brief for a completed run.",
+        )
+        async def export_run_brief_tool(
+            session_id: str,
+            run_id: str,
+            format: BriefFormat = "markdown",
+        ) -> CallToolResult:
+            return await _run_tool(export_run_brief_impl, session_id, run_id, format)
+
+        def export_run_brief_impl(session_id: str, run_id: str, fmt: BriefFormat) -> CallToolResult:
+            runtime = get_runtime()
+            _authorized_session(runtime, session_id)
+            try:
+                run = runtime.store.get_run_for_session(run_id, session_id)
+            except PermissionError as exc:
+                raise _ToolError("POLICY_DENIED", "Run belongs to another session") from exc
+            except LookupError as exc:
+                raise _ToolError("NOT_FOUND", "Run was not found") from exc
+            filename, media_type, content = render_run_brief(runtime.store, run, fmt=fmt)
+            return _tool_result({
+                "run_id": run_id,
+                "format": fmt,
+                "filename": filename,
+                "media_type": media_type,
+                "content": content,
+            })
 
     return mcp

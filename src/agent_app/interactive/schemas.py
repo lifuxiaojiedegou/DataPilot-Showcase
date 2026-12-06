@@ -190,3 +190,4 @@ class DynamicTurnContext(SessionSummary):
     rag_excerpts: Annotated[list[RagExcerpt], Field(max_length=8)] = Field(default_factory=list)
     prior_plan: PlanOut | None = None
     recent_turns: Annotated[list[TurnMemory], Field(max_length=6)] = Field(default_factory=list)
+    user_preferences: dict[str, object] | None = None

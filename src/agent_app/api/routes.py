@@ -21,9 +21,15 @@ from agent_app.sandbox.executor import SandboxInfraError, SandboxRunnerError
 from agent_app.sandbox.profile_runner import run_preview_dataset, run_profile_dataset
 from agent_app.schemas.common import Contract, IdStr, Text, unique_ids
 from agent_app.schemas.profile import ProfileOut
-from agent_app.semantic import MetricDefinitionInput, MetricIdStr, list_preset_packs
+from agent_app.semantic import (
+    MetricDefinitionInput,
+    MetricIdStr,
+    WorkspacePreferencesInput,
+    list_preset_packs,
+)
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import ingest_dataset, prepare_dataset_options, register_dataset_options
+from agent_app.synthesize.brief import BriefFormat, render_run_brief
 
 from .publications import ARTIFACT_MEDIA_TYPES, Publication, artifact_bytes, replay_datasets, replay_plan, run_detail, run_summary
 from .scenarios import DEMO_DATA_ROOT, SCENARIOS, SCENARIOS_BY_ID
@@ -226,6 +232,17 @@ def rag_dictionary(runtime: Runtime):
 @router.get("/semantic/presets")
 def list_semantic_presets():
     return {"presets": [pack.model_dump(mode="json") for pack in list_preset_packs()]}
+
+
+@router.get("/preferences")
+def get_preferences(runtime: Runtime):
+    return {"preferences": runtime.get_workspace_preferences().model_dump(mode="json")}
+
+
+@router.put("/preferences")
+def update_preferences(body: WorkspacePreferencesInput, runtime: Runtime):
+    saved = runtime.update_workspace_preferences(body)
+    return {"preferences": saved.model_dump(mode="json")}
 
 
 @router.post("/sessions", status_code=201)
@@ -623,6 +640,25 @@ def table_csv(
             "Access-Control-Expose-Headers": (
                 "X-DataPilot-Total-Rows, X-DataPilot-Published-Rows, X-DataPilot-Truncated"
             ),
+        },
+    )
+
+
+@router.get("/runs/{run_id}/brief", response_class=StreamingResponse)
+def export_run_brief(
+    run_id: str,
+    request: Request,
+    runtime: Runtime,
+    format: BriefFormat = "markdown",
+):
+    session_id = _caller(request, query_fallback=True)
+    run = runtime.store.get_run_for_session(run_id, session_id)
+    filename, media_type, content = render_run_brief(runtime.store, run, fmt=format)
+    return StreamingResponse(
+        iter((content.encode("utf-8"),)),
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
         },
     )
 

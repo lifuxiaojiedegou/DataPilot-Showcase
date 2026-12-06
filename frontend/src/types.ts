@@ -289,6 +289,17 @@ export interface SemanticPresetPack {
   metrics: MetricDefinition[];
 }
 
+export interface WorkspacePreferencesInput {
+  default_unit_scale: 'raw' | 'wan';
+  preferred_date_grain: 'auto' | 'day' | 'week' | 'month' | 'quarter';
+  default_exclude_refunded: boolean;
+  custom_notes: string[];
+}
+
+export interface WorkspacePreferences extends WorkspacePreferencesInput {
+  updated_at_utc?: string | null;
+}
+
 export interface RunSummaryView {
   run_id: string;
   session_id: string;

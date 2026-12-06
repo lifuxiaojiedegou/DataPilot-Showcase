@@ -4,15 +4,19 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Download,
   Layers,
   Loader2,
   Sparkles,
   XCircle,
 } from 'lucide-react';
+import { runBriefUrl } from '../api';
 import type { InvestigationReport, InvestigationStepResult, RunEventRecord } from '../types';
 import { formatCellValue, formatExactNumber, isNumericValue, parseNumericValue } from '../utils';
 
 interface InvestigationCardProps {
+  sessionId?: string;
+  runId?: string;
   investigation: InvestigationReport | null;
   liveEvents: RunEventRecord[];
   isLiveRunning: boolean;
@@ -81,6 +85,8 @@ function formatStepElapsed(ms?: number): string {
 }
 
 export default function InvestigationCard({
+  sessionId,
+  runId,
   investigation,
   liveEvents,
   isLiveRunning,
@@ -183,9 +189,33 @@ export default function InvestigationCard({
           <Layers size={13} />
           <span>{trustLabel}</span>
         </span>
-        <span className="dp-inv-header-meta">
-          {investigation.model ? `${investigation.model} · ` : ''}
-          {formatStepElapsed(investigation.total_elapsed_ms)}
+        <span className="dp-inv-header-meta" style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+          <span>
+            {investigation.model ? `${investigation.model} · ` : ''}
+            {formatStepElapsed(investigation.total_elapsed_ms)}
+          </span>
+          {sessionId && runId && (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <a
+                className="dp-ghost-link"
+                href={runBriefUrl(sessionId, runId, 'markdown')}
+                download
+                title="导出 Markdown 审计简报"
+              >
+                <Download size={12} />
+                <span>MD</span>
+              </a>
+              <a
+                className="dp-ghost-link"
+                href={runBriefUrl(sessionId, runId, 'html')}
+                download
+                title="导出可打印 HTML 审计报告"
+              >
+                <Download size={12} />
+                <span>HTML</span>
+              </a>
+            </span>
+          )}
         </span>
       </div>
 

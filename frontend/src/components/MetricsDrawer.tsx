@@ -1,10 +1,17 @@
 import { useState } from 'react';
-import { BookOpen, Check, Plus, Sparkles, Trash2, X } from 'lucide-react';
-import type { MetricDefinition, MetricDefinitionInput, SemanticPresetPack } from '../types';
+import { BookOpen, Check, Plus, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react';
+import type {
+  MetricDefinition,
+  MetricDefinitionInput,
+  SemanticPresetPack,
+  WorkspacePreferences,
+  WorkspacePreferencesInput,
+} from '../types';
 
 interface MetricsDrawerProps {
   metrics: MetricDefinition[];
   presets: SemanticPresetPack[];
+  preferences: WorkspacePreferences;
   saving: boolean;
   error: string | null;
   busy: boolean;
@@ -12,6 +19,7 @@ interface MetricsDrawerProps {
   onUpsertMetric: (metricId: string, body: MetricDefinitionInput) => Promise<void>;
   onDeleteMetric: (metricId: string) => Promise<void>;
   onApplyPreset: (packId: string) => Promise<void>;
+  onSavePreferences: (body: WorkspacePreferencesInput) => Promise<void>;
 }
 
 const ROUTE_LABELS: Record<'auto' | 'dsl' | 'python', string> = {
@@ -33,6 +41,7 @@ function slugifyMetricId(name: string): string {
 export default function MetricsDrawer({
   metrics,
   presets,
+  preferences,
   saving,
   error,
   busy,
@@ -40,8 +49,19 @@ export default function MetricsDrawer({
   onUpsertMetric,
   onDeleteMetric,
   onApplyPreset,
+  onSavePreferences,
 }: MetricsDrawerProps) {
-  const [tab, setTab] = useState<'metrics' | 'presets'>(metrics.length > 0 ? 'metrics' : 'presets');
+  const [tab, setTab] = useState<'metrics' | 'presets' | 'preferences'>(
+    metrics.length > 0 ? 'metrics' : 'presets',
+  );
+  const [prefScale, setPrefScale] = useState<'raw' | 'wan'>(preferences.default_unit_scale);
+  const [prefGrain, setPrefGrain] = useState<'auto' | 'day' | 'week' | 'month' | 'quarter'>(
+    preferences.preferred_date_grain,
+  );
+  const [prefExcludeRefunded, setPrefExcludeRefunded] = useState<boolean>(
+    preferences.default_exclude_refunded,
+  );
+  const [prefNotesText, setPrefNotesText] = useState<string>(preferences.custom_notes.join('\n'));
   const [creating, setCreating] = useState(false);
   const [metricId, setMetricId] = useState('');
   const [name, setName] = useState('');
@@ -141,7 +161,7 @@ export default function MetricsDrawer({
               style={{ flex: 1 }}
               onClick={() => setTab('metrics')}
             >
-              当前会话口径 ({metrics.length})
+              口径 ({metrics.length})
             </button>
             <button
               type="button"
@@ -149,7 +169,15 @@ export default function MetricsDrawer({
               style={{ flex: 1 }}
               onClick={() => setTab('presets')}
             >
-              预设口径包 ({presets.length})
+              预设 ({presets.length})
+            </button>
+            <button
+              type="button"
+              className={`dp-seg-btn ${tab === 'preferences' ? 'is-active' : ''}`}
+              style={{ flex: 1 }}
+              onClick={() => setTab('preferences')}
+            >
+              偏好记忆
             </button>
           </div>
         </div>
@@ -389,7 +417,7 @@ export default function MetricsDrawer({
                 </div>
               )}
             </>
-          ) : (
+          ) : tab === 'presets' ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               {presets.map((pack) => (
                 <div
@@ -440,6 +468,105 @@ export default function MetricsDrawer({
                 </div>
               ))}
             </div>
+          ) : (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const custom_notes = prefNotesText
+                  .split(/\r?\n/)
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+                  .slice(0, 8);
+                await onSavePreferences({
+                  default_unit_scale: prefScale,
+                  preferred_date_grain: prefGrain,
+                  default_exclude_refunded: prefExcludeRefunded,
+                  custom_notes,
+                });
+              }}
+              style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--dp-muted)' }}>
+                <SlidersHorizontal size={13} />
+                <span>跨会话生效的显式分析偏好（所有筛选与口径仍在审计卡片中透明展示）</span>
+              </div>
+
+              <label style={{ fontSize: 12.5, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <span>默认数值展示尺度</span>
+                <select
+                  className="dp-input"
+                  value={prefScale}
+                  onChange={(e) => setPrefScale(e.target.value as 'raw' | 'wan')}
+                >
+                  <option value="raw">精确原值</option>
+                  <option value="wan">万元视图</option>
+                </select>
+              </label>
+
+              <label style={{ fontSize: 12.5, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <span>时间趋势默认汇总粒度</span>
+                <select
+                  className="dp-input"
+                  value={prefGrain}
+                  onChange={(e) =>
+                    setPrefGrain(e.target.value as 'auto' | 'day' | 'week' | 'month' | 'quarter')
+                  }
+                >
+                  <option value="auto">自动按问题决定</option>
+                  <option value="day">按天 (day)</option>
+                  <option value="week">按周 (ISO week)</option>
+                  <option value="month">按月 (month)</option>
+                  <option value="quarter">按季度 (quarter)</option>
+                </select>
+              </label>
+
+              <label style={{ fontSize: 12.5, display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={prefExcludeRefunded}
+                  onChange={(e) => setPrefExcludeRefunded(e.target.checked)}
+                />
+                <span>销售额统计默认优先排除已退款订单</span>
+              </label>
+
+              <label style={{ fontSize: 12.5, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <span>自定义分析习惯（每行 1 条，最多 8 条）</span>
+                <textarea
+                  className="dp-input"
+                  rows={4}
+                  placeholder={'例如：\n多维诊断优先按渠道与品类拆解\n关注异常退款率和低毛利品类'}
+                  value={prefNotesText}
+                  onChange={(e) => setPrefNotesText(e.target.value)}
+                  style={{ resize: 'vertical', fontFamily: 'inherit' }}
+                />
+              </label>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                <button
+                  type="button"
+                  className="dp-pill-btn"
+                  disabled={saving}
+                  onClick={async () => {
+                    setPrefScale('raw');
+                    setPrefGrain('auto');
+                    setPrefExcludeRefunded(false);
+                    setPrefNotesText('');
+                    await onSavePreferences({
+                      default_unit_scale: 'raw',
+                      preferred_date_grain: 'auto',
+                      default_exclude_refunded: false,
+                      custom_notes: [],
+                    });
+                  }}
+                >
+                  恢复默认
+                </button>
+                <button type="submit" className="dp-pill-btn is-active" disabled={saving}>
+                  <Check size={13} />
+                  <span>{saving ? '保存中…' : '保存偏好'}</span>
+                </button>
+              </div>
+            </form>
           )}
         </div>
       </aside>

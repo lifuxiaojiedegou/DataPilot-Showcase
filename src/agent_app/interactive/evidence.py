@@ -55,10 +55,14 @@ def build_dynamic_turn_context(
     rag_excerpts: Sequence[dict[str, str]] = (),
     prior_plan: PlanOut | None = None,
     recent_turns: Sequence[TurnMemory | dict] = (),
+    user_preferences: Mapping[str, object] | None = None,
 ) -> DynamicTurnContext:
-    return DynamicTurnContext.model_validate(summary.model_dump(mode="json") | {
+    payload = summary.model_dump(mode="json") | {
         "rag_excerpts": list(rag_excerpts), "prior_plan": prior_plan, "recent_turns": list(recent_turns),
-    })
+    }
+    if user_preferences:
+        payload["user_preferences"] = dict(user_preferences)
+    return DynamicTurnContext.model_validate(payload)
 
 
 def summarize_turn_plan(plan: PlanOut | PythonIntent, labels: Mapping[str, Mapping[str, str]]) -> str:

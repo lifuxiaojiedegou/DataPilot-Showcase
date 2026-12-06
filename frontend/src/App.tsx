@@ -14,6 +14,7 @@ import {
   getRowEvidence,
   getRunDetail,
   getSessionState,
+  getWorkspacePreferences,
   listScenarios,
   listSemanticPresets,
   listSessions,
@@ -27,6 +28,7 @@ import {
   submitRun,
   subscribeRunEvents,
   updateDatasetOptions,
+  updateWorkspacePreferences,
   uploadDataset,
   upsertSessionMetric,
 } from './api';
@@ -53,6 +55,8 @@ import type {
   SemanticPresetPack,
   SessionInfo,
   SessionStateResponse,
+  WorkspacePreferences,
+  WorkspacePreferencesInput,
 } from './types';
 import { buildColumnLabelMap, isGuidanceQuestion, nextSessionTitle, sessionDisplayTitle } from './utils';
 
@@ -123,6 +127,12 @@ export default function App() {
   const [sessionState, setSessionState] = useState<SessionStateResponse | null>(null);
   const [scenarios, setScenarios] = useState<ScenarioView[]>([]);
   const [semanticPresets, setSemanticPresets] = useState<SemanticPresetPack[]>([]);
+  const [workspacePrefs, setWorkspacePrefs] = useState<WorkspacePreferences>({
+    default_unit_scale: 'raw',
+    preferred_date_grain: 'auto',
+    default_exclude_refunded: false,
+    custom_notes: [],
+  });
   const [metricsSaving, setMetricsSaving] = useState(false);
   const [metricsError, setMetricsError] = useState<string | null>(null);
 
@@ -508,14 +518,18 @@ export default function App() {
     async function boot() {
       await refreshHealth();
       try {
-        const [{ sessions: existing }, { scenarios: sc }, presetRes] = await Promise.all([
+        const [{ sessions: existing }, { scenarios: sc }, presetRes, prefsRes] = await Promise.all([
           listSessions(),
           listScenarios(),
           listSemanticPresets().catch(() => ({ presets: [] as SemanticPresetPack[] })),
+          getWorkspacePreferences().catch(() => null),
         ]);
         if (cancelled) return;
         setScenarios(sc);
         setSemanticPresets(presetRes.presets);
+        if (prefsRes?.preferences) {
+          setWorkspacePrefs(prefsRes.preferences);
+        }
         let targetList = existing;
         if (targetList.length === 0) {
           const created = await createSession('会话 1');
@@ -1291,6 +1305,7 @@ export default function App() {
                       liveEvents={isLive ? liveEvents : []}
                       isLiveRunning={isLive}
                       isLatest={isLatest}
+                      defaultUnitScale={workspacePrefs.default_unit_scale}
                       askedQuestions={askedQuestions}
                       selectedEvidenceRunId={
                         rightDrawer.kind === 'evidence' ? evidenceCtx?.runId ?? null : null
@@ -1419,10 +1434,24 @@ export default function App() {
           <MetricsDrawer
             metrics={sessionState?.metrics ?? []}
             presets={semanticPresets}
+            preferences={workspacePrefs}
             saving={metricsSaving}
             error={metricsError}
             busy={isBusy}
             onClose={() => setRightDrawer({ kind: 'none' })}
+            onSavePreferences={async (body: WorkspacePreferencesInput) => {
+              setMetricsSaving(true);
+              setMetricsError(null);
+              try {
+                const { preferences } = await updateWorkspacePreferences(body);
+                setWorkspacePrefs(preferences);
+                setNoticeBanner('已保存跨会话分析偏好，后续新建与当前会话均将生效');
+              } catch (err) {
+                setMetricsError(err instanceof Error ? err.message : '保存分析偏好失败');
+              } finally {
+                setMetricsSaving(false);
+              }
+            }}
             onUpsertMetric={async (metricId, body: MetricDefinitionInput) => {
               if (!sessionId) return;
               setMetricsSaving(true);

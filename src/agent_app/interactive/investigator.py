@@ -1107,6 +1107,7 @@ def run_investigation(
     codegen_provider: CodegenProvider | None = None,
     authorized_python_approvals: frozenset[str] = frozenset(),
     rag_excerpts: Sequence[Mapping[str, str]] = (),
+    user_preferences: Mapping[str, Any] | None = None,
 ) -> InvestigationOutcome:
     """Execute a bounded multi-step investigation loop over verified DSL and authorized Python steps."""
     started = monotonic()
@@ -1334,6 +1335,8 @@ def run_investigation(
                 initial_state["available_columns"] = columns_meta
             if normalized_excerpts:
                 initial_state["business_definitions"] = list(normalized_excerpts)
+            if user_preferences:
+                initial_state["user_preferences"] = dict(user_preferences)
             if python_capable:
                 initial_state["python_invariants"] = list(REGISTERED_PYTHON_INVARIANTS)
                 if authorized_python_approvals:
@@ -1397,6 +1400,8 @@ def run_investigation(
             state_payload["available_columns"] = columns_meta
         if normalized_excerpts:
             state_payload["business_definitions"] = list(normalized_excerpts)
+        if user_preferences:
+            state_payload["user_preferences"] = dict(user_preferences)
         if python_capable:
             state_payload["python_invariants"] = list(REGISTERED_PYTHON_INVARIANTS)
             state_payload["python_authorized"] = bool(authorized_python_approvals)

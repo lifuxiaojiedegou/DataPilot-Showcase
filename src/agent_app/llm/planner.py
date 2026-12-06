@@ -551,6 +551,8 @@ class OpenAICompatiblePlanner(_Provider):
             context_data.update(turn_context.model_dump(
                 mode="json", include={"confirmed_clarifications", "rag_excerpts", "last_basis_card"},
             ))
+            if turn_context.user_preferences:
+                context_data["user_preferences"] = turn_context.user_preferences
             if previous is not None:
                 context_data["previous_verified_plan"] = previous
             data["turn_context"] = context_data

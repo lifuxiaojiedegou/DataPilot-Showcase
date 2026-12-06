@@ -33,10 +33,13 @@ from agent_app.rag.dictionary import RagQueryError
 from agent_app.semantic import (
     MetricDefinition,
     MetricDefinitionInput,
+    WorkspacePreferences,
+    WorkspacePreferencesInput,
     build_semantic_excerpts,
     get_preset_pack,
     list_preset_packs,
     merge_rag_excerpts,
+    preferences_to_prompt_dict,
 )
 from agent_app.runtime_core.profile import is_period_end_label, resolve_disclosure_column
 from agent_app.sandbox.executor import SandboxExecutor
@@ -259,6 +262,7 @@ class InteractiveRuntime:
         self.execution_slot = execution_slot if execution_slot is not None else ExecutionSlot()
         self.rag_retriever = rag_retriever
         self.narrator = narrator
+        self._investigation_proposer = graph_options.pop("investigation_proposer", None)
         self._graph_options = graph_options
         self._commands: SimpleQueue = SimpleQueue()
         self._worker_thread: Thread | None = None
@@ -688,6 +692,17 @@ class InteractiveRuntime:
     def delete_session_metric(self, session_id: str, metric_id: str) -> bool:
         return self.store.delete_session_metric(session_id, metric_id)
 
+    def get_workspace_preferences(self) -> WorkspacePreferences:
+        stored = self.store.get_workspace_preferences()
+        if stored is None:
+            return WorkspacePreferences()
+        return WorkspacePreferences.model_validate(stored)
+
+    def update_workspace_preferences(self, prefs: WorkspacePreferencesInput) -> WorkspacePreferences:
+        validated = WorkspacePreferencesInput.model_validate(prefs)
+        saved = self.store.save_workspace_preferences(validated.model_dump(mode="json"))
+        return WorkspacePreferences.model_validate(saved)
+
     def apply_metric_preset(self, session_id: str, pack_id: str) -> list[MetricDefinition]:
         pack = get_preset_pack(pack_id)
         if pack is None:
@@ -786,7 +801,7 @@ class InteractiveRuntime:
                 and parent_run_id is None
                 and is_investigation_question(question)
                 and (
-                    self._graph_options.get("investigation_proposer") is not None
+                    self._investigation_proposer is not None
                     or (
                         getattr(self.planner, "client", None) is not None
                         and getattr(self.planner, "settings", None) is not None
@@ -1367,10 +1382,11 @@ class InteractiveRuntime:
             stage_event=emit_stage,
             cancel=job.cancel,
             deadline_monotonic=monotonic() + 180.0,
-            step_proposer=self._graph_options.get("investigation_proposer"),
+            step_proposer=self._investigation_proposer,
             codegen_provider=self._graph_options.get("codegen"),
             authorized_python_approvals=options.authorized_python_approvals,
             rag_excerpts=options.rag_excerpts,
+            user_preferences=preferences_to_prompt_dict(self.get_workspace_preferences()),
         )
         if outcome.failure is not None or outcome.report is None:
             status = "CANCELLED" if job.cancel.is_set() else "FAILED"
@@ -1536,6 +1552,7 @@ class InteractiveRuntime:
                     build_dynamic_turn_context(
                         summary, rag_excerpts=options.rag_excerpts, prior_plan=load_prior_plan(self.store, summary),
                         recent_turns=self._load_recent_turns(job.session_id, job.run_id, records),
+                        user_preferences=preferences_to_prompt_dict(self.get_workspace_preferences()),
                     )
                     if self._context_arg == "turn_context" else summary.model_copy(deep=True)
                 )}

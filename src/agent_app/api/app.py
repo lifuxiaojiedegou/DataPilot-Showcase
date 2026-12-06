@@ -81,6 +81,7 @@ def create_app(
     rag_assets_dir: Path | None = None,
     rag_index_dir: Path | None = None,
     enable_mcp: bool = True,
+    enable_extended_mcp: bool = False,
     extra_lifespan=None,
     mcp_app=None,
     llm_settings: LlmSettings | None = None,
@@ -92,13 +93,23 @@ def create_app(
     effective_llm = load_llm_settings() if runtime is None and llm_settings is None else llm_settings
     app_ref: dict[str, FastAPI] = {}
     mcp_server = None
+    agent_mcp_server = None
     mounted_mcp_app = mcp_app if enable_mcp else None
+    mounted_agent_mcp_app = None
     if enable_mcp and mounted_mcp_app is None:
         mcp_server = build_mcp_server(
             get_runtime=lambda: app_ref["app"].state.runtime,
             get_inputs_root=lambda: app_ref["app"].state.inputs_root,
         )
         mounted_mcp_app = mcp_server.streamable_http_app()
+    if enable_mcp and enable_extended_mcp:
+        agent_mcp_server = build_mcp_server(
+            get_runtime=lambda: app_ref["app"].state.runtime,
+            get_inputs_root=lambda: app_ref["app"].state.inputs_root,
+            include_agent_tools=True,
+            streamable_http_path="/mcp/agent",
+        )
+        mounted_agent_mcp_app = agent_mcp_server.streamable_http_app()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -156,6 +167,8 @@ def create_app(
                 try:
                     if mcp_server is not None:
                         await stack.enter_async_context(mcp_server.session_manager.run())
+                    if agent_mcp_server is not None:
+                        await stack.enter_async_context(agent_mcp_server.session_manager.run())
                 except Exception:
                     _LOG.exception("MCP session manager startup failed")
                 else:
@@ -203,11 +216,16 @@ def create_app(
     if mounted_mcp_app is not None:
         async def guarded_mcp(scope: Scope, receive: Receive, send: Send) -> None:
             active = app.state.runtime
-            if scope["type"] == "http" and get_route_path(scope).rstrip("/") == "/mcp" and (
+            route_path = get_route_path(scope).rstrip("/") if scope["type"] == "http" else ""
+            is_agent_mcp = mounted_agent_mcp_app is not None and route_path == "/mcp/agent"
+            if scope["type"] == "http" and (route_path == "/mcp" or is_agent_mcp) and (
                 not app.state.mcp_running or active is None or not active.ready
             ):
                 response = _response(503, "INFRA_ERROR", "Interactive runtime or MCP server is unavailable")
                 await response(scope, receive, send)
+                return
+            if is_agent_mcp and mounted_agent_mcp_app is not None:
+                await mounted_agent_mcp_app(scope, receive, send)
                 return
             await mounted_mcp_app(scope, receive, send)
 

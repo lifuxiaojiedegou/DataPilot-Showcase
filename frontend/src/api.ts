@@ -16,6 +16,8 @@ import type {
   SemanticPresetPack,
   SessionInfo,
   SessionStateResponse,
+  WorkspacePreferences,
+  WorkspacePreferencesInput,
 } from './types';
 
 export class ApiError extends Error {
@@ -107,6 +109,16 @@ export function fetchRagDictionary(): Promise<{
 
 export function listSemanticPresets(): Promise<{ presets: SemanticPresetPack[] }> {
   return requestJson('/api/semantic/presets');
+}
+
+export function getWorkspacePreferences(): Promise<{ preferences: WorkspacePreferences }> {
+  return requestJson('/api/preferences');
+}
+
+export function updateWorkspacePreferences(
+  body: WorkspacePreferencesInput,
+): Promise<{ preferences: WorkspacePreferences }> {
+  return requestJson('/api/preferences', { method: 'PUT', body });
 }
 
 export function listSessionMetrics(
@@ -376,6 +388,15 @@ export function tableCsvUrl(sessionId: string, runId: string, artifactId?: strin
   const qs = new URLSearchParams({ session_id: sessionId });
   if (artifactId) qs.set('artifact_id', artifactId);
   return `/api/runs/${encodeURIComponent(runId)}/table.csv?${qs.toString()}`;
+}
+
+export function runBriefUrl(
+  sessionId: string,
+  runId: string,
+  format: 'markdown' | 'html' = 'markdown',
+): string {
+  const qs = new URLSearchParams({ session_id: sessionId, format });
+  return `/api/runs/${encodeURIComponent(runId)}/brief?${qs.toString()}`;
 }
 
 export function subscribeRunEvents(

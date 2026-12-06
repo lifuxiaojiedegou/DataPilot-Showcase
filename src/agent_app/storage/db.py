@@ -120,6 +120,12 @@ CREATE TABLE IF NOT EXISTS session_metrics (
     updated_at_utc TEXT NOT NULL,
     PRIMARY KEY (session_id, metric_id)
 );
+
+CREATE TABLE IF NOT EXISTS workspace_preferences (
+    profile_key TEXT PRIMARY KEY,
+    preferences_json TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL
+);
 """
 
 _MODEL_USAGE_TABLE = """
@@ -1652,3 +1658,33 @@ class RunStore:
                 (session_id, metric_id),
             )
             return cursor.rowcount > 0
+
+    def get_workspace_preferences(self, profile_key: str = "default") -> dict | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT preferences_json, updated_at_utc FROM workspace_preferences WHERE profile_key = ?",
+                (profile_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        data = json.loads(row["preferences_json"])
+        data["updated_at_utc"] = row["updated_at_utc"]
+        return data
+
+    def save_workspace_preferences(self, preferences: dict, profile_key: str = "default") -> dict:
+        now = _utc_now()
+        payload = {k: v for k, v in preferences.items() if k != "updated_at_utc"}
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """
+                INSERT INTO workspace_preferences (profile_key, preferences_json, updated_at_utc)
+                VALUES (?, ?, ?)
+                ON CONFLICT(profile_key) DO UPDATE SET
+                    preferences_json = excluded.preferences_json,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (profile_key, encoded, now),
+            )
+        return {**payload, "updated_at_utc": now}
