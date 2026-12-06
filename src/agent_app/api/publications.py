@@ -8,8 +8,9 @@ from sqlite3 import Row
 from pydantic import ValidationError
 
 from agent_app.interactive.evidence import _json_object, _read_verified
+from agent_app.interactive.guidance import cached_dataset_profile
 from agent_app.interactive.schemas import DatasetPointer
-from agent_app.runtime_core.profile import profile_cache_version
+from agent_app.runtime_core.profile import PROFILE_VERSION, profile_cache_version
 from agent_app.schemas.plan import PlanOut, PythonIntent
 from agent_app.schemas.profile import ProfileOut
 from agent_app.schemas.result import ResultManifest
@@ -29,11 +30,26 @@ RUN_SUMMARY_FIELDS = (
     "verification_level", "error_code", "error_hint", "created_at_utc", "updated_at_utc", "finished_at_utc",
 )
 
+_ADDITIVE_LABELS = {
+    "销售额", "销售金额", "成交金额", "订单金额", "实付金额", "营业收入",
+    "sales_amount", "amount_cny", "revenue_cny", "sales amount",
+}
+_GROUP_LABELS = {
+    "品类", "类别", "地区", "区域", "城市", "门店", "店铺",
+    "category", "region", "city", "store",
+}
+
 
 def run_summary(run: Row) -> dict:
     view = {key: run[key] for key in RUN_SUMMARY_FIELDS}
     if run["outcome_kind"] == "clarification" and run["status"] == "SUCCEEDED":
         view["status"] = "PAUSED"
+    if run["outcome_kind"] == "guidance":
+        view["guidance"] = json.loads(run["answer_json"]) if run["answer_json"] else None
+    if run["outcome_kind"] == "investigation":
+        view["investigation"] = json.loads(run["answer_json"]) if run["answer_json"] else None
+    if run["failure_stage"] is not None:
+        view["failure_stage"] = run["failure_stage"]
     return view
 
 
@@ -184,17 +200,15 @@ def _column_labels(store: RunStore, datasets: list[DatasetPointer]) -> dict[str,
     labels: dict[str, str] = {}
     bare_labels: dict[str, str | None] = {}
     for dataset in datasets:
-        cached = store.get_cached_profile(
-            dataset.sha256, sheet=dataset.sheet, parser_profile_id=dataset.parser_profile_id,
-            profile_version=profile_cache_version(dataset.header_row, dataset.text_columns),
-        )
-        if cached is None:
+        for version in (PROFILE_VERSION, "v2", "v1"):
             cached = store.get_cached_profile(
                 dataset.sha256, sheet=dataset.sheet, parser_profile_id=dataset.parser_profile_id,
                 profile_version=profile_cache_version(
-                    dataset.header_row, dataset.text_columns, base_version="v1",
+                    dataset.header_row, dataset.text_columns, base_version=version,
                 ),
             )
+            if cached is not None:
+                break
         if cached is None:
             continue
         try:
@@ -218,6 +232,38 @@ def _parent_replay_datasets(store: RunStore, run: Row) -> list[DatasetPointer]:
         return replay_datasets(parent.replay(manifest), manifest)
     except (LookupError, PermissionError, TypeError, ValidationError, VerificationError):
         return []
+
+
+def _failure_suggestions(store: RunStore, run: Row) -> list[str]:
+    if (
+        run["status"] != "FAILED" or run["failure_stage"] != "PLAN"
+        or run["error_code"] not in {"SCHEMA_INVALID", "COLUMN_MISMATCH", "TYPE_ERROR"}
+    ):
+        return []
+    if not run["input_refs_json"]:
+        return []
+    refs = json.loads(run["input_refs_json"])
+    if len(refs) != 1:
+        return []
+    profile = cached_dataset_profile(store, DatasetPointer.model_validate(refs[0]))
+    if profile is None or profile.row_count == 0:
+        return []
+    labels = [column.label.strip().casefold() for column in profile.columns]
+    columns = [
+        column for column, label in zip(profile.columns, labels, strict=True)
+        if labels.count(label) == 1 and column.parse_errors == 0 and column.null_count < profile.row_count
+    ]
+    amount = next((
+        column.label.strip() for column in columns
+        if column.kind in {"integer", "decimal"} and column.label.strip().casefold() in _ADDITIVE_LABELS
+    ), None)
+    if amount is None:
+        return []
+    group = next((
+        column.label.strip() for column in columns
+        if column.kind == "text" and column.label.strip().casefold() in _GROUP_LABELS
+    ), None)
+    return [f"按{group}汇总{amount}", f"汇总{amount}"] if group else [f"汇总{amount}"]
 
 
 def run_detail(store: RunStore, run: Row, pending_interrupt: dict | None) -> dict:
@@ -248,7 +294,16 @@ def run_detail(store: RunStore, run: Row, pending_interrupt: dict | None) -> dic
         replay.setdefault("route", run["route"])
     elif run["outcome_kind"] == "row_followup" and run["parent_run_id"]:
         datasets = _parent_replay_datasets(store, run)
-    answer = json.loads(run["answer_json"]) if run["answer_json"] else None
+    answer = (
+        json.loads(run["answer_json"])
+        if run["answer_json"] and run["outcome_kind"] not in {"guidance", "investigation"}
+        else None
+    )
+    investigation = (
+        json.loads(run["answer_json"])
+        if run["answer_json"] and run["outcome_kind"] == "investigation"
+        else None
+    )
     evidence = answer if run["outcome_kind"] == "row_followup" else None
     rag_sources = json.loads(run["rag_sources_json"]) if run["rag_sources_json"] else []
     narration = json.loads(run["narration_json"]) if run["narration_json"] else None
@@ -259,10 +314,12 @@ def run_detail(store: RunStore, run: Row, pending_interrupt: dict | None) -> dic
     )
     return {
         **run_summary(run), "answer": evidence["answer"] if evidence is not None else answer,
+        "investigation": investigation,
         "row_evidence": evidence, "pending_interrupt": pending_interrupt,
         "manifest": manifest.model_dump(mode="json") if manifest else None,
         "basis_card": basis_card,
         "column_labels": _column_labels(store, datasets),
+        "failure_suggestions": _failure_suggestions(store, run),
         "rag_sources": rag_sources,
         "narration": narration,
         "replay_summary": replay,

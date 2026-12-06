@@ -21,7 +21,7 @@ from .tabular import (
     iter_tabular_rows,
 )
 
-PROFILE_VERSION = "v2"
+PROFILE_VERSION = "v3"
 
 _INTEGER = re.compile(r"[+-]?(0|[1-9][0-9]*)")
 _LEADING_ZERO_CODE = re.compile(r"[+-]?0[0-9]+")
@@ -182,6 +182,8 @@ class _ColumnStats:
     null_count: int = 0
     parse_errors: int = 0
     kind: str = "unknown"
+    min_date: str | None = None
+    max_date: str | None = None
 
     def add(self, cell: str, issues: set[str]) -> None:
         stripped = cell.strip()
@@ -201,6 +203,14 @@ class _ColumnStats:
             self.kind = "decimal"
         else:
             self.kind = "text"
+
+        if kind in ("date", "timestamp"):
+            # Classification already validated the ISO date prefix, including on timestamps.
+            calendar_date = stripped[:10]
+            if self.min_date is None or calendar_date < self.min_date:
+                self.min_date = calendar_date
+            if self.max_date is None or calendar_date > self.max_date:
+                self.max_date = calendar_date
 
 
 def profile_dataset_path(
@@ -274,8 +284,9 @@ def profile_dataset_path(
 
     if row_count == 0:
         issues.add("empty_dataset")
-    profiled_columns = [
-        {
+    profiled_columns = []
+    for index, column in enumerate(columns, 1):
+        profiled_column = {
             "id": f"c{index:02d}",
             "label": column.label,
             "kind": column.kind,
@@ -284,8 +295,9 @@ def profile_dataset_path(
             "parse_errors": column.parse_errors,
             "dataset_id": dataset_id,
         }
-        for index, column in enumerate(columns, 1)
-    ]
+        if column.kind in ("date", "timestamp") and column.min_date is not None and column.max_date is not None:
+            profiled_column.update(min_date=column.min_date, max_date=column.max_date)
+        profiled_columns.append(profiled_column)
     validate_published_at_column_override(published_at_column, profiled_columns, normalized_text_columns)
     return {
         "profile_id": profile_id,

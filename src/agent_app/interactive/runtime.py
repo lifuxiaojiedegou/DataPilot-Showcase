@@ -4,12 +4,13 @@ import inspect
 import json
 import re
 import sqlite3
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
+from itertools import islice
 from pathlib import Path
 from queue import SimpleQueue
 from threading import Condition, Event, Lock, Thread, get_ident
@@ -21,7 +22,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.config import get_stream_writer
 from langgraph.graph import END
 from langgraph.types import Command, interrupt
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from agent_app.budget import UsageSource, offline_model_metadata
 from agent_app.dsl.validator import NO_FILING_AT_CUTOFF_PUBLISHED_AT, _reachable_steps
@@ -38,10 +39,16 @@ from agent_app.storage.db import InterruptConflictError, RunStore, SessionInUseE
 from agent_app.storage.intake import DatasetRecord, IntakeError, prepare_dataset_options, register_dataset_options
 from agent_app.verify.verifier import VerificationError
 
-from .evidence import RowEvidenceResult, build_dynamic_turn_context, build_published_artifact_pointer, inspect_published_row_evidence
+from .evidence import (
+    RowEvidenceResult, _json_object, _read_verified, build_dynamic_turn_context, build_published_artifact_pointer,
+    inspect_published_row_evidence, summarize_turn_plan,
+)
+from .guidance import cached_dataset_profile, guidance_reply, is_guidance_question
+from .investigator import InvestigationOutcome, is_investigation_question, run_investigation
+from .refinement import load_prior_plan
 from .schemas import (
     BoundedText, ClarificationOption, ClarificationPrompt, ClarificationResponse, DatasetPointer,
-    RowFollowupRequest, SessionSummary,
+    InvestigationReport, RowFollowupRequest, SessionSummary, TurnMemory,
 )
 
 
@@ -94,7 +101,7 @@ class ExecutionSlot:
             return True, lease.owner_id if lease.kind in {"run", "resume", "row_followup"} else None
 
 
-RunResult = GraphRunOutcome | RowEvidenceResult
+RunResult = GraphRunOutcome | RowEvidenceResult | InvestigationOutcome | str
 _QUESTION = TypeAdapter(Text)
 _SESSION_IDENTIFIER = TypeAdapter(BoundedText)
 _PENDING = {"PENDING", "RESUMING"}
@@ -103,6 +110,36 @@ _SKIP_DISCLOSURE = "no_disclosure_constraint"
 _DISCLOSURE_PROMPT = "检测到历史时点或跨期财报分析，请选择哪一列表示当时已公开的披露日期："
 _DISCLOSURE_LABEL = re.compile(r"公告|披露|公布|发布|disclos|filing|publish|announc", re.IGNORECASE)
 _DATE_KINDS = {"date", "timestamp"}
+_TURN_SCOPED_CLARIFICATION_KEYS = frozenset({"time_range", "date_range", "period", "start_date", "end_date"})
+
+
+def _profile_date_range(profiles: Mapping[str, ProfileOut] | None) -> str | None:
+    if not profiles:
+        return None
+    mins = [
+        column.min_date for profile in profiles.values() for column in profile.columns
+        if column.kind in _DATE_KINDS and column.min_date
+    ]
+    maxs = [
+        column.max_date for profile in profiles.values() for column in profile.columns
+        if column.kind in _DATE_KINDS and column.max_date
+    ]
+    if not mins or not maxs:
+        return None
+    return f"{min(mins)} 至 {max(maxs)}"
+
+
+def _clarification_prompt_text(fields: Sequence[str], *, date_range: str | None = None) -> str:
+    requested = set(fields)
+    time_example = "最近 30 天（按表内最新日期回溯）或具体起止日期"
+    span_note = f"（当前表日期范围：{date_range}）" if date_range else ""
+    if requested & {"metric", "compare_metric"}:
+        if requested & _TURN_SCOPED_CLARIFICATION_KEYS:
+            return f"你想看哪个指标和哪段时间？{span_note}时间范围可以填写{time_example}。"
+        return "你想用哪个指标衡量表现？请选择或填写一个指标。"
+    if requested & _TURN_SCOPED_CLARIFICATION_KEYS:
+        return f"想看哪段时间的数据？{span_note}可以填写{time_example}。"
+    return "继续分析前，请补充下方所需的口径。"
 
 
 def _has_financial_disclosure_signal(profile: ProfileOut) -> bool:
@@ -122,6 +159,7 @@ def _rag_event_fields(run: sqlite3.Row) -> dict:
 class RunHandle:
     run_id: str
     _future: Future[RunResult] = field(repr=False)
+    guidance: str | None = None
 
     def result(self, timeout: float | None = None) -> RunResult:
         return self._future.result(timeout)
@@ -144,6 +182,7 @@ class _CheckpointState(TypedDict, total=False):
     summary: dict
     clarification_fields: list[str]
     clarification_options: list[dict]
+    clarification_date_range: str | None
     disclosure_dataset_id: str | None
     disclosure_confirmations: dict[str, int]
 
@@ -370,16 +409,19 @@ class InteractiveRuntime:
         try:
             if self._narration_cancel.is_set() or self.narrator is None:
                 return
-            narration = self.narrator.narrate(
-                run_id=run_id,
-                route=spec["route"],
-                question=spec["question"],
-                answer=spec["answer"],
-                bundle=spec["bundle"],
-                store=self.store,
-                budget_config=self._graph_options.get("budget_config"),
-                cancel=self._narration_cancel,
-            )
+            narrate_kwargs: dict[str, Any] = {
+                "run_id": run_id,
+                "route": spec["route"],
+                "question": spec["question"],
+                "answer": spec["answer"],
+                "bundle": spec["bundle"],
+                "store": self.store,
+                "budget_config": self._graph_options.get("budget_config"),
+                "cancel": self._narration_cancel,
+            }
+            if spec.get("column_labels") and "column_labels" in inspect.signature(self.narrator.narrate).parameters:
+                narrate_kwargs["column_labels"] = spec["column_labels"]
+            narration = self.narrator.narrate(**narrate_kwargs)
             if narration is None or self._narration_cancel.is_set():
                 return
             narration_payload = json.dumps(narration.to_dict(), ensure_ascii=False)
@@ -500,6 +542,8 @@ class InteractiveRuntime:
                 payload = {"outcome_kind": run["outcome_kind"], "route": run["route"]}
                 if run["error_code"] is not None:
                     payload["reason_code"] = run["error_code"]
+                if run["failure_stage"] is not None:
+                    payload["failure_stage"] = run["failure_stage"]
                 if run["verification_level"] is not None:
                     payload["verification_level"] = run["verification_level"]
                 self._emit(run["run_id"], "terminal", state, status, {**payload, **_rag_event_fields(run)})
@@ -619,6 +663,34 @@ class InteractiveRuntime:
             raise RagQueryError("Offline dictionary RAG is not loaded")
         return tuple(hit.to_excerpt() for hit in self.rag_retriever.retrieve(question, top_k=3))
 
+    def _submit_guidance(
+        self, session_id: str, thread_id: str, question: str, refs: Sequence[DatasetPointer] | None,
+    ) -> RunHandle:
+        latest = refs is None
+        if refs is None:
+            refs = self.get_session_summary(session_id, thread_id).active_datasets
+        with self._control:
+            self._require_ready()
+            session = self.store.get_session(session_id)
+            if session is None or session["thread_id"] != thread_id:
+                raise LookupError("Session is no longer available")
+            self._guard_pending(session_id, thread_id)
+            records = self._records(session_id, refs, latest=latest) if refs else []
+            datasets = []
+            for record in records:
+                row = self.store.get_dataset_for_session(session_id, record.dataset_id, record.version)
+                datasets.append((
+                    row["original_name"] or record.dataset_id, cached_dataset_profile(self.store, record.dataset),
+                ))
+            reply = guidance_reply(datasets)
+            run_id = f"run_{uuid4().hex}"
+            self.store.create_guidance_run(
+                run_id, session_id=session_id, thread_id=thread_id, question=question, guidance=reply,
+            )
+        future: Future[RunResult] = Future()
+        future.set_result(reply)
+        return RunHandle(run_id, future, guidance=reply)
+
     def submit_run(
         self, session_id: str, thread_id: str | None = None, *, question: str,
         dataset_records: Sequence[DatasetRecord | DatasetPointer] | None = None,
@@ -635,13 +707,18 @@ class InteractiveRuntime:
             self._pointer(item) if isinstance(item, DatasetRecord) else DatasetPointer.model_validate(item)
             for item in dataset_records
         )
+        guidance = replay_plan is None and parent_run_id is None and is_guidance_question(question)
         with self._control:
             self._require_ready()
             thread_id = self._session(session_id, thread_id)
             self._guard_pending(session_id, thread_id)
+            if not guidance and refs == ():
+                raise ValueError("请先上传表格或选择一个示例场景，再发送分析问题")
             if parent_run_id is not None:
                 self.store.get_run_for_session(parent_run_id, session_id)
-            job = self._admit(session_id, thread_id, "run")
+            job = None if guidance else self._admit(session_id, thread_id, "run")
+        if job is None:
+            return self._submit_guidance(session_id, thread_id, question, refs)
         try:
             registered_refs = refs
             if registered_refs is None:
@@ -666,11 +743,32 @@ class InteractiveRuntime:
                 self._guard_pending(session_id, thread_id)
                 if refs is None:
                     registered_refs = self._available_dataset_refs(session_id, registered_refs)
+                if not registered_refs:
+                    raise ValueError("请先上传表格或选择一个示例场景，再发送分析问题")
                 self.store.create_run(
                     job.run_id, session_id=session_id, thread_id=thread_id, question=question,
                     parent_run_id=parent_run_id, dataset_ids=(ref.dataset_id for ref in registered_refs),
                 )
                 try:
+                    can_investigate = (
+                        replay_plan is None
+                        and parent_run_id is None
+                        and not authorize_python
+                        and is_investigation_question(question)
+                        and (
+                            self._graph_options.get("investigation_proposer") is not None
+                            or (
+                                getattr(self.planner, "client", None) is not None
+                                and getattr(self.planner, "settings", None) is not None
+                                and bool(self.planner.settings.enabled)
+                            )
+                        )
+                    )
+                    if can_investigate:
+                        return self._launch(
+                            job,
+                            lambda: self._run_investigation(job, question, refs, options=options),
+                        )
                     return self._launch(job, lambda: self._run_graph(job, question, refs, options=options))
                 except BaseException:
                     self.store.finish_run(job.run_id, "FAILED", "INFRA_ERROR", "Interactive run did not launch")
@@ -732,7 +830,7 @@ class InteractiveRuntime:
             values[key] = response.selected_option
         if set(values) != set(prompt.clarification_fields):
             raise ValueError("Clarifications must answer exactly the requested fields")
-        if len(prompt.clarification_fields) == 1 and prompt.options:
+        if len(prompt.clarification_fields) == 1 and prompt.options and prompt.clarification_fields[0] == _DISCLOSURE_FIELD:
             if values[prompt.clarification_fields[0]] not in {option.id for option in prompt.options}:
                 raise ValueError("Selected option is unavailable for this clarification")
         return values
@@ -914,6 +1012,98 @@ class InteractiveRuntime:
             records.append(record)
         return records
 
+    def _load_recent_turns(
+        self, session_id: str, current_run_id: str, records: Sequence[DatasetRecord],
+    ) -> list[TurnMemory]:
+        active_dataset_ids = {record.dataset_id for record in records}
+        runs = list(islice((
+            run for run in self.store.list_runs_for_session(session_id)
+            if run["run_id"] != current_run_id
+            and run["status"] in {"SUCCEEDED", "FAILED"}
+            and run["question"]
+            and (run["dataset_id"] is None or not active_dataset_ids or run["dataset_id"] in active_dataset_ids)
+        ), 6))
+        current = {(record.dataset_id, record.version): record.dataset for record in records}
+        label_cache: dict[tuple[str, int], dict[str, str]] = {}
+        turns = []
+        for run in reversed(runs):
+            question = run["question"][:256]
+            kind = run["outcome_kind"]
+            if run["status"] == "FAILED":
+                code = run["error_code"] or "unknown"
+                turns.append(TurnMemory(question=question, status="failed", summary=f"failed({code})"))
+                continue
+            if kind == "clarification":
+                fields = []
+                if run["answer_json"]:
+                    try:
+                        answer = BoundaryAnswer.model_validate_json(run["answer_json"])
+                        fields = answer.details.clarification_fields or []
+                    except ValidationError:
+                        pass
+                summary = "asked clarification: " + ", ".join(fields) if fields else "asked clarification"
+                turns.append(TurnMemory(
+                    question=question, status="clarification", output_kind="clarification", summary=summary[:320],
+                ))
+                continue
+            if kind == "investigation":
+                inv_summary: str | None = None
+                if run["answer_json"]:
+                    try:
+                        report = InvestigationReport.model_validate_json(run["answer_json"])
+                        inv_summary = f"多步归因：{report.headline}；{report.summary}"
+                    except ValidationError:
+                        pass
+                summary = inv_summary or "multi_step_investigation"
+                turns.append(TurnMemory(
+                    question=question, status="completed", output_kind="investigation",
+                    summary=summary if len(summary) <= 320 else summary[:319] + "…",
+                ))
+                continue
+            if kind == "guidance":
+                guidance_text: str | None = None
+                if run["answer_json"]:
+                    try:
+                        decoded = json.loads(run["answer_json"])
+                        if isinstance(decoded, str) and decoded.strip():
+                            guidance_text = decoded.strip()
+                    except (TypeError, ValueError):
+                        pass
+                summary = guidance_text or ("table_overview" if run["dataset_id"] else "greeting")
+                turns.append(TurnMemory(
+                    question=question, status="guidance", output_kind="guidance",
+                    summary=summary if len(summary) <= 320 else summary[:319] + "…",
+                ))
+                continue
+            output_kind, summary = None, "empty(no_matching_rows)" if kind == "empty" else None
+            if run["published_dir"] and run["verification_level"]:
+                try:
+                    artifacts = self.store.list_artifacts_for_session(run["run_id"], session_id)
+                    entry = next((artifact for artifact in artifacts if artifact["name"] == "replay.json"), None)
+                    replay = _json_object(_read_verified(run, entry)) if entry is not None else {}
+                    if replay.get("run_id") == run["run_id"] and replay.get("verification_level") == run["verification_level"]:
+                        plan = PlanOut.model_validate(replay["plan"]) if "plan" in replay else PythonIntent.model_validate(replay["intent"])
+                        labels = {}
+                        for dataset in replay["datasets"]:
+                            pointer = DatasetPointer.model_validate({
+                                "dataset_id" if key == "id" else key: value for key, value in dataset.items()
+                            })
+                            key = (pointer.dataset_id, pointer.version)
+                            if key not in label_cache:
+                                profile = cached_dataset_profile(self.store, current.get(key, pointer))
+                                label_cache[key] = {col.id: col.label for col in profile.columns if col.label} if profile else {}
+                            labels[pointer.dataset_id] = label_cache[key]
+                        details = summarize_turn_plan(plan, labels)
+                        output_kind = plan.result.kind
+                        summary = f"{summary} {details}" if summary else details
+                except (KeyError, LookupError, PermissionError, TypeError, ValidationError, VerificationError):
+                    pass
+            turns.append(TurnMemory(
+                question=question, status=kind or "completed", output_kind=output_kind,
+                summary=summary if summary is None or len(summary) <= 320 else summary[:319] + "…",
+            ))
+        return turns
+
     def _core_state(self, state: _CheckpointState) -> _State:
         return self._invocations[state["run_id"]].state
 
@@ -1044,6 +1234,7 @@ class InteractiveRuntime:
                         "clarification_options": [
                             ClarificationOption.model_validate(option).model_dump(mode="json") for option in options
                         ],
+                        "clarification_date_range": _profile_date_range(turn.state.get("profiles")),
                     }
             except Exception as exc:
                 # Keep exceptions and their traceback out of LangGraph pending writes.
@@ -1058,20 +1249,112 @@ class InteractiveRuntime:
         payload = {
             "source_run_id": state["run_id"], "clarification_fields": fields,
             "prompt_text": _DISCLOSURE_PROMPT if state.get("disclosure_dataset_id") is not None
-            else "Confirm the metric basis for these fields: " + ", ".join(fields),
+            else _clarification_prompt_text(fields, date_range=state.get("clarification_date_range")),
             "options": state.get("clarification_options", []),
         }
         resumed_run_id = interrupt(payload)
         turn = self._invocations[resumed_run_id]
         return {
             "run_id": resumed_run_id, "summary": turn.summary.model_dump(mode="json"),
-            "clarification_fields": [], "clarification_options": [], "disclosure_dataset_id": None,
+            "clarification_fields": [], "clarification_options": [], "clarification_date_range": None,
+            "disclosure_dataset_id": None,
             "disclosure_confirmations": turn.disclosure_confirmations,
         }
 
     @staticmethod
     def _stage_event(state: str, event: str, status: str, payload: dict) -> None:
         get_stream_writer()({"state": state, "event_type": event, "status": status, "payload": payload})
+
+    def _run_investigation(
+        self, job: _Job, question: str, refs: Sequence[DatasetPointer] | None, *, options: _RunOptions = _RunOptions(),
+    ) -> InvestigationOutcome:
+        now = datetime.now(UTC).isoformat()
+        trace = TraceWriter(self.logs_root, trace_id=f"trace_{uuid4().hex}", run_id=job.run_id)
+        self.store.update_run_metadata(job.run_id, trace_path=trace.path)
+        snapshot = self._snapshot(job.thread_id)
+        summary = self._filter_summary(self._summary_from_snapshot(job.session_id, job.thread_id, snapshot))
+        records = self._records(job.session_id, summary.active_datasets if refs is None else refs, latest=refs is None)
+        pointers = [self._pointer(record) for record in records]
+        recent_turns = self._load_recent_turns(job.session_id, job.run_id, records)
+
+        def emit_stage(state: str, event: str, status: str, payload: dict[str, Any]) -> None:
+            self._emit(job.run_id, event, state, status, payload)
+            trace.write(
+                state=state, event=event, status=status, verification_level=None,
+                plan_retry_count=0, reason_code=payload.get("reason_code"), route="investigation",
+                started_at_utc=now, duration_ms=None, container_triggered=False,
+                image_digest=self.image_id, model_call_count=0,
+            )
+
+        outcome = run_investigation(
+            executor=_RunExecutor(self.executor, job),
+            store=self.store,
+            image_id=self.image_id,
+            session_id=job.session_id,
+            run_id=job.run_id,
+            question=question,
+            dataset_records=records,
+            published_root=self.published_root,
+            inputs_root=self.inputs_root,
+            llm_client=getattr(self.planner, "client", None),
+            llm_settings=getattr(self.planner, "settings", None),
+            budget_config=self._graph_options.get("budget_config"),
+            recent_turns=recent_turns,
+            stage_event=emit_stage,
+            cancel=job.cancel,
+            deadline_monotonic=monotonic() + 180.0,
+            step_proposer=self._graph_options.get("investigation_proposer"),
+        )
+        if outcome.failure is not None or outcome.report is None:
+            status = "CANCELLED" if job.cancel.is_set() else "FAILED"
+            code = outcome.failure.code if outcome.failure is not None else "EXEC_ERROR"
+            hint = outcome.failure.hint if outcome.failure is not None else "Investigation failed"
+            self.store.update_run_metadata(
+                job.run_id, route="investigation", outcome_kind="failure",
+                failure_stage=outcome.failure_stage,
+                input_refs_json=json.dumps([pointer.model_dump(mode="json") for pointer in pointers]),
+            )
+            self.store.finish_run(job.run_id, status, code, hint)
+            self._emit(job.run_id, "terminal", "INVESTIGATE", status, {
+                "outcome_kind": "failure", "route": "investigation", "reason_code": code,
+                "failure_stage": outcome.failure_stage,
+                "container_triggered": outcome.container_triggered,
+                "model_call_count": outcome.model_call_count,
+                "plan_retry_count": outcome.plan_retry_count,
+            })
+            return outcome
+
+        if self._seal(job):
+            self.store.finish_run(job.run_id, "CANCELLED", "CANCELLED", "Run cancelled")
+            self._emit(job.run_id, "terminal", "INVESTIGATE", "CANCELLED", {
+                "outcome_kind": "failure", "route": "investigation", "reason_code": "CANCELLED",
+            })
+            return InvestigationOutcome(
+                run_id=job.run_id, failure=Failure(code="CANCELLED", hint="Run cancelled"),
+                failure_stage="INVESTIGATE", container_triggered=outcome.container_triggered,
+                model_call_count=outcome.model_call_count, dsl_run_count=outcome.dsl_run_count,
+                plan_retry_count=outcome.plan_retry_count,
+            )
+
+        self.store.update_run_metadata(
+            job.run_id,
+            route="investigation",
+            verification_level="verified_dsl",
+            outcome_kind="investigation",
+            answer_json=outcome.report.model_dump_json(),
+        )
+        self.store.finish_run(job.run_id, "SUCCEEDED")
+        self._emit(job.run_id, "terminal", "INVESTIGATE", "SUCCEEDED", {
+            "outcome_kind": "investigation",
+            "route": "investigation",
+            "verification_level": "verified_dsl",
+            "container_triggered": outcome.container_triggered,
+            "model_call_count": outcome.model_call_count,
+            "plan_retry_count": outcome.plan_retry_count,
+            "completed_steps": len([s for s in outcome.report.steps if s.status != "failed"]),
+            "headline": outcome.report.headline,
+        })
+        return outcome
 
     def _run_graph(
         self, job: _Job, question: str, refs: Sequence[DatasetPointer] | None,
@@ -1142,8 +1425,14 @@ class InteractiveRuntime:
             updates = {"active_datasets": [item.model_dump() for item in pointers]}
             if pointers != summary.active_datasets:
                 updates.update(last_basis_card=None, last_basis_run_id=None, confirmed_clarifications={})
+            prior_confirmed = dict(updates.get("confirmed_clarifications", summary.confirmed_clarifications))
+            if pending is None and not values:
+                prior_confirmed = {
+                    key: value for key, value in prior_confirmed.items() if key not in _TURN_SCOPED_CLARIFICATION_KEYS
+                }
+                updates["confirmed_clarifications"] = prior_confirmed
             if disclosure_confirmations or values:
-                confirmations = dict(updates.get("confirmed_clarifications", summary.confirmed_clarifications))
+                confirmations = dict(prior_confirmed)
                 if disclosure_confirmations:
                     confirmations.setdefault(_DISCLOSURE_FIELD, _SKIP_DISCLOSURE)
                 confirmations.update(values or {})
@@ -1173,7 +1462,10 @@ class InteractiveRuntime:
                 )
             if options.replay_plan is None and self._context_arg is not None:
                 context = {self._context_arg: (
-                    build_dynamic_turn_context(summary, rag_excerpts=options.rag_excerpts)
+                    build_dynamic_turn_context(
+                        summary, rag_excerpts=options.rag_excerpts, prior_plan=load_prior_plan(self.store, summary),
+                        recent_turns=self._load_recent_turns(job.session_id, job.run_id, records),
+                    )
                     if self._context_arg == "turn_context" else summary.model_copy(deep=True)
                 )}
             outcome = run_m1_graph(
@@ -1199,9 +1491,16 @@ class InteractiveRuntime:
         }
         verification_level = None
         if outcome.failure is not None:
+            if pending is not None and values:
+                reverted = summary.model_copy(update={"confirmed_clarifications": prior_confirmed})
+                self._graph.update_state(
+                    config, {"summary": reverted.model_dump(mode="json")}, as_node="SAVE_SUMMARY",
+                )
             status = "CANCELLED" if job.cancel.is_set() else "FAILED"
             kind = "failure"
             payload["reason_code"] = outcome.failure.code
+            if outcome.failure_stage is not None:
+                payload["failure_stage"] = outcome.failure_stage
             run = self.store.get_run(job.run_id)
             if run["status"] != status:
                 self.store.update_run_outcome(
@@ -1220,6 +1519,9 @@ class InteractiveRuntime:
                 dataset_refs=[p.model_dump(mode="json") for p in pointers], prompt=prompt.model_dump(mode="json"),
                 rag_enabled=options.rag_enabled,
             )
+        elif outcome.guidance is not None:
+            kind = "guidance"
+            payload["guidance"] = outcome.guidance
         else:
             kind = outcome.answer.outcome.status if hasattr(outcome.answer, "outcome") else outcome.answer.status
             if outcome.bundle is not None:
@@ -1239,18 +1541,33 @@ class InteractiveRuntime:
                     and not job.cancel.is_set()
                     and hasattr(outcome.answer, "blocks")
                 ):
+                    narration_labels: dict[str, str] = {}
+                    for record in records:
+                        profile = cached_dataset_profile(self.store, record.dataset)
+                        if profile is None:
+                            continue
+                        for column in profile.columns:
+                            label = column.label.strip()
+                            if label:
+                                narration_labels[f"{record.dataset_id}.{column.id}"] = label
+                                if len(records) == 1:
+                                    narration_labels[column.id] = label
                     job.pending_narration = {
                         "run_id": job.run_id,
                         "route": route if route in {"dsl", "python"} else None,
                         "question": question,
                         "answer": outcome.answer,
                         "bundle": outcome.bundle,
+                        "column_labels": narration_labels,
                     }
         if status != "SUCCEEDED":
             self.store.update_run_metadata(
                 job.run_id, route=route, verification_level=verification_level, outcome_kind=kind,
                 answer_json=outcome.answer.model_dump_json() if outcome.answer is not None else None,
                 trace_path=outcome.trace_path, rag_sources_json=rag_sources_json,
+                input_refs_json=json.dumps([pointer.model_dump(mode="json") for pointer in pointers])
+                if status == "FAILED" else None,
+                failure_stage=outcome.failure_stage,
             )
         if status == "PAUSED":
             self.store.finish_run(job.run_id, "SUCCEEDED")

@@ -11,7 +11,9 @@ from urllib.parse import urlparse
 
 from agent_app.budget import (
     DEFAULT_PRICING,
-    MAX_CALL_OUTPUT_TOKENS,
+    MAX_CALL_INPUT_TOKENS,
+    MAX_RUN_INPUT_TOKENS,
+    MAX_RUN_OUTPUT_TOKENS,
     BudgetConfig,
     ModelPrice,
 )
@@ -19,6 +21,14 @@ from agent_app.budget import (
 DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
 DEFAULT_MODEL = "deepseek-chat"
 DEFAULT_PROVIDER_NAME = "openai_compatible"
+DEFAULT_LIVE_MAX_INPUT_TOKENS = 24_000
+MAX_LIVE_INPUT_TOKENS = 64_000
+DEFAULT_LIVE_MAX_OUTPUT_TOKENS = 3_200
+MAX_LIVE_OUTPUT_TOKENS = 8_192
+DEFAULT_LIVE_RUN_CALLS_DSL = 10
+DEFAULT_LIVE_RUN_CALLS_PYTHON = 16
+DEFAULT_LIVE_RUN_INPUT_TOKENS = 200_000
+DEFAULT_LIVE_RUN_OUTPUT_TOKENS = 24_000
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 # Reference USD pricing per 1M tokens (conservative upper bounds when provider prices vary).
@@ -121,13 +131,14 @@ class LlmSettings:
     narrate: bool = True
     disable_thinking: bool | None = None
     temperature: float = 0.0
-    timeout_sec: float = 45.0
-    max_output_tokens: int = MAX_CALL_OUTPUT_TOKENS
+    timeout_sec: float = 60.0
+    max_input_tokens: int = DEFAULT_LIVE_MAX_INPUT_TOKENS
+    max_output_tokens: int = DEFAULT_LIVE_MAX_OUTPUT_TOKENS
     input_price_per_1m_usd: Decimal | None = None
     output_price_per_1m_usd: Decimal | None = None
-    max_run_cost_usd: Decimal = Decimal("0.20")
-    daily_max_cost_usd: Decimal = Decimal("2.00")
-    daily_max_calls: int = 200
+    max_run_cost_usd: Decimal = Decimal("1.00")
+    daily_max_cost_usd: Decimal | None = None
+    daily_max_calls: int | None = None
     fallback_demo: bool = False
 
     @property
@@ -168,13 +179,21 @@ class LlmSettings:
             )
         if self.timeout_sec <= 0 or self.timeout_sec > 300:
             raise LlmConfigError("AGENT_LLM_TIMEOUT_SEC must be between 0 and 300")
-        if not 1 <= self.max_output_tokens <= MAX_CALL_OUTPUT_TOKENS:
+        if not MAX_CALL_INPUT_TOKENS <= self.max_input_tokens <= MAX_LIVE_INPUT_TOKENS:
             raise LlmConfigError(
-                f"AGENT_LLM_MAX_OUTPUT_TOKENS must be between 1 and {MAX_CALL_OUTPUT_TOKENS}"
+                f"AGENT_LLM_MAX_INPUT_TOKENS must be between {MAX_CALL_INPUT_TOKENS} and {MAX_LIVE_INPUT_TOKENS}"
+            )
+        if not 1 <= self.max_output_tokens <= MAX_LIVE_OUTPUT_TOKENS:
+            raise LlmConfigError(
+                f"AGENT_LLM_MAX_OUTPUT_TOKENS must be between 1 and {MAX_LIVE_OUTPUT_TOKENS}"
             )
         if not 0.0 <= self.temperature <= 2.0:
             raise LlmConfigError("AGENT_LLM_TEMPERATURE must be between 0.0 and 2.0")
-        if self.max_run_cost_usd < 0 or self.daily_max_cost_usd < 0 or self.daily_max_calls < 1:
+        if (
+            self.max_run_cost_usd < 0
+            or (self.daily_max_cost_usd is not None and self.daily_max_cost_usd < 0)
+            or (self.daily_max_calls is not None and self.daily_max_calls < 1)
+        ):
             raise LlmConfigError("Budget limits must be non-negative (daily_max_calls >= 1)")
         if (self.input_price_per_1m_usd is not None and self.input_price_per_1m_usd < 0) or (
             self.output_price_per_1m_usd is not None and self.output_price_per_1m_usd < 0
@@ -219,12 +238,16 @@ def load_llm_settings(
     provider_raw = (merged.get("AGENT_LLM_PROVIDER") or DEFAULT_PROVIDER_NAME).strip() or DEFAULT_PROVIDER_NAME
 
     max_run_cost_usd = _parse_decimal(
-        merged.get("AGENT_LLM_MAX_RUN_COST_USD"), Decimal("0.20"), "AGENT_LLM_MAX_RUN_COST_USD",
+        merged.get("AGENT_LLM_MAX_RUN_COST_USD"), Decimal("1.00"), "AGENT_LLM_MAX_RUN_COST_USD",
     )
     daily_max_cost_usd = _parse_decimal(
-        merged.get("AGENT_LLM_DAILY_MAX_COST_USD"), Decimal("2.00"), "AGENT_LLM_DAILY_MAX_COST_USD",
+        merged.get("AGENT_LLM_DAILY_MAX_COST_USD"), None, "AGENT_LLM_DAILY_MAX_COST_USD",
     )
-    assert max_run_cost_usd is not None and daily_max_cost_usd is not None
+    assert max_run_cost_usd is not None
+    raw_daily_calls = (merged.get("AGENT_LLM_DAILY_MAX_CALLS") or "").strip()
+    daily_max_calls = (
+        _parse_int(raw_daily_calls, 1, "AGENT_LLM_DAILY_MAX_CALLS") if raw_daily_calls else None
+    )
 
     settings = LlmSettings(
         enabled=enabled,
@@ -240,9 +263,12 @@ def load_llm_settings(
             else None
         ),
         temperature=_parse_float(merged.get("AGENT_LLM_TEMPERATURE"), 0.0, "AGENT_LLM_TEMPERATURE"),
-        timeout_sec=_parse_float(merged.get("AGENT_LLM_TIMEOUT_SEC"), 45.0, "AGENT_LLM_TIMEOUT_SEC"),
+        timeout_sec=_parse_float(merged.get("AGENT_LLM_TIMEOUT_SEC"), 60.0, "AGENT_LLM_TIMEOUT_SEC"),
+        max_input_tokens=_parse_int(
+            merged.get("AGENT_LLM_MAX_INPUT_TOKENS"), DEFAULT_LIVE_MAX_INPUT_TOKENS, "AGENT_LLM_MAX_INPUT_TOKENS",
+        ),
         max_output_tokens=_parse_int(
-            merged.get("AGENT_LLM_MAX_OUTPUT_TOKENS"), MAX_CALL_OUTPUT_TOKENS, "AGENT_LLM_MAX_OUTPUT_TOKENS",
+            merged.get("AGENT_LLM_MAX_OUTPUT_TOKENS"), DEFAULT_LIVE_MAX_OUTPUT_TOKENS, "AGENT_LLM_MAX_OUTPUT_TOKENS",
         ),
         input_price_per_1m_usd=_parse_decimal(
             merged.get("AGENT_LLM_INPUT_PRICE_PER_1M_USD"), None, "AGENT_LLM_INPUT_PRICE_PER_1M_USD",
@@ -252,9 +278,7 @@ def load_llm_settings(
         ),
         max_run_cost_usd=max_run_cost_usd,
         daily_max_cost_usd=daily_max_cost_usd,
-        daily_max_calls=_parse_int(
-            merged.get("AGENT_LLM_DAILY_MAX_CALLS"), 200, "AGENT_LLM_DAILY_MAX_CALLS",
-        ),
+        daily_max_calls=daily_max_calls,
         fallback_demo=_parse_bool(merged.get("AGENT_LLM_FALLBACK_DEMO"), False),
     )
     settings.validate()
@@ -285,7 +309,12 @@ def build_budget_config(settings: LlmSettings) -> BudgetConfig:
             if price is not None:
                 pricing[(settings.provider_name, alias)] = price
     return BudgetConfig(
+        max_call_input_tokens=settings.max_input_tokens,
+        max_run_input_tokens=max(MAX_RUN_INPUT_TOKENS, DEFAULT_LIVE_RUN_INPUT_TOKENS, settings.max_input_tokens * 6),
         max_call_output_tokens=settings.max_output_tokens,
+        max_run_output_tokens=max(MAX_RUN_OUTPUT_TOKENS, DEFAULT_LIVE_RUN_OUTPUT_TOKENS, settings.max_output_tokens * 6),
+        max_run_calls_dsl=DEFAULT_LIVE_RUN_CALLS_DSL,
+        max_run_calls_python=DEFAULT_LIVE_RUN_CALLS_PYTHON,
         max_run_cost_usd=settings.max_run_cost_usd,
         daily_max_cost_usd=settings.daily_max_cost_usd,
         daily_max_calls=settings.daily_max_calls,

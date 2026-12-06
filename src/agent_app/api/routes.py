@@ -13,6 +13,7 @@ from pydantic import Field
 from starlette.responses import StreamingResponse
 
 from agent_app.interactive.evidence import inspect_published_row_evidence
+from agent_app.interactive.guidance import is_guidance_question
 from agent_app.interactive.runtime import InteractiveRuntime
 from agent_app.interactive.schemas import BoundedText, ClarificationResponse, DatasetPointer, RowFollowupRequest
 from agent_app.runtime_core.profile import profile_cache_version
@@ -63,7 +64,7 @@ class UpdateDatasetOptions(Contract):
 
 class NewRun(Contract):
     question: Text
-    dataset_ids: Annotated[list[IdStr], Field(min_length=1, max_length=2)] | None = None
+    dataset_ids: Annotated[list[IdStr], Field(max_length=2)] | None = None
     thread_id: BoundedText | None = None
     authorize_python: bool = False
     rag_enabled: bool = False
@@ -422,12 +423,15 @@ def submit_run(body: NewRun, request: Request, runtime: Runtime):
                 header_row=row["header_row"], text_columns=json.loads(row["text_columns_json"]),
                 published_at_column=row["published_at_column"],
             ))
-    if body.rag_enabled and runtime.rag_retriever is None:
+    if body.rag_enabled and runtime.rag_retriever is None and not is_guidance_question(body.question):
         raise APIError(503, "INFRA_ERROR", "Offline dictionary RAG is not loaded")
     handle = runtime.submit_run(
         session_id, thread_id, question=body.question, dataset_records=pointers,
         authorize_python=body.authorize_python, rag_enabled=body.rag_enabled,
     )
+    if handle.guidance is not None:
+        return _run_response(handle.run_id, session_id, thread_id, status="SUCCEEDED",
+                             outcome_kind="guidance", guidance=handle.guidance)
     return _run_response(handle.run_id, session_id, thread_id)
 
 

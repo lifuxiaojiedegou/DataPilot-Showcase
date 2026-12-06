@@ -3,22 +3,23 @@
 import json
 import re
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 
 from pydantic import JsonValue, ValidationError
 
+from agent_app.dsl.validator import _reachable_steps
 from agent_app.runtime_core.dsl_engine import reachable_source_ids
 from agent_app.schemas.common import Contract, IdStr, VerificationLevel
-from agent_app.schemas.plan import BasisCard, Filters, PerItemFilter
+from agent_app.schemas.plan import BasisCard, Filter, Filters, PerItemFilter, PlanOut, PythonIntent
 from agent_app.schemas.result import AnswerBlock, CompletedAnswer, EvidenceRef, Published, ResultManifest
 from agent_app.storage.db import RunStore
 from agent_app.synthesize.templates import _render_filter
 from agent_app.verify.verifier import VerificationError, VerifiedBundle
 
-from .schemas import DynamicTurnContext, PublishedArtifactPointer, RowFollowupRequest, RowKey, SessionSummary
+from .schemas import DynamicTurnContext, PublishedArtifactPointer, RowFollowupRequest, RowKey, SessionSummary, TurnMemory
 
 _EVIDENCE_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 
@@ -52,8 +53,64 @@ def build_dynamic_turn_context(
     summary: SessionSummary,
     *,
     rag_excerpts: Sequence[dict[str, str]] = (),
+    prior_plan: PlanOut | None = None,
+    recent_turns: Sequence[TurnMemory | dict] = (),
 ) -> DynamicTurnContext:
-    return DynamicTurnContext.model_validate(summary.model_dump(mode="json") | {"rag_excerpts": list(rag_excerpts)})
+    return DynamicTurnContext.model_validate(summary.model_dump(mode="json") | {
+        "rag_excerpts": list(rag_excerpts), "prior_plan": prior_plan, "recent_turns": list(recent_turns),
+    })
+
+
+def summarize_turn_plan(plan: PlanOut | PythonIntent, labels: Mapping[str, Mapping[str, str]]) -> str:
+    steps = {step.id: step for step in _reachable_steps(plan)} if isinstance(plan, PlanOut) else {}
+
+    def label(source: str, column_id: str) -> str:
+        step = steps.get(source)
+        if step is None:
+            return labels.get(source, {}).get(column_id, column_id)
+        if step.op == "align" and column_id.startswith("right__"):
+            return label(step.inputs[1], column_id.removeprefix("right__"))
+        return label(step.inputs[0], column_id)
+
+    def condition(source: str, predicate: Filter) -> str:
+        column_id = predicate.column_id
+        return label(source, column_id) + _render_filter(predicate).removeprefix(column_id)
+
+    result = plan.result
+    source = result.source
+    if isinstance(plan, PythonIntent) and len(labels) == 1:
+        source = next(iter(labels))
+    if result.chart is not None:
+        chart = result.chart
+        axes = f"x={label(source, chart.x)}"
+        if chart.y is not None:
+            axes += f", y={label(source, chart.y)}"
+        parts = [f"chart({chart.kind} {axes})"]
+    else:
+        fields = []
+        for field in result.fields:
+            name = label(source, field.source_field)
+            fields.append(field.field if name == field.source_field else name)
+        names = ", ".join(fields)
+        parts = [f"table(cols={names})" if result.kind == "table" else f"{result.kind}({names})"]
+
+    groups, filters, aggregates = [], [], []
+    for step in steps.values():
+        step_source = step.inputs[0]
+        groups.extend(label(step_source, column_id) for column_id in step.options.group_by or ())
+        filters.extend(condition(step_source, predicate) for predicate in step.options.filters or ())
+        for item in step.options.aggregations or ():
+            column = label(step_source, item.column) if item.column is not None else "rows"
+            aggregates.append(f"{item.output}={item.reducer}({column})")
+            filters.extend(f"{item.output}: {condition(step_source, predicate)}" for predicate in item.filters)
+    if isinstance(plan, PythonIntent):
+        filters.extend(condition(source, predicate) for predicate in plan.basis_card.filters)
+        for item in plan.basis_card.per_item_filters or ():
+            filters.extend(f"{item.output}: {condition(source, predicate)}" for predicate in item.filters)
+    for name, items in (("group_by", groups), ("filters", filters), ("aggregations", aggregates)):
+        if items:
+            parts.append(f"{name}=" + ", ".join(dict.fromkeys(items)))
+    return "; ".join(parts)
 
 
 def build_published_artifact_pointer(bundle: VerifiedBundle) -> PublishedArtifactPointer:

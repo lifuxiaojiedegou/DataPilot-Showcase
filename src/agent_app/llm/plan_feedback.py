@@ -8,6 +8,7 @@ from agent_app.dsl.validator import PlanFeedbackDetail, PlanValidationError
 from agent_app.interactive.schemas import ClarificationOption
 from agent_app.planner.service import safe_plan_feedback
 from agent_app.schemas import PlanOut, PythonIntent, TerminalDecision
+from agent_app.schemas.plan import TableOverview
 
 
 def schema_error(reason: str, location: str, hint: str) -> PlanValidationError:
@@ -19,7 +20,9 @@ def schema_error(reason: str, location: str, hint: str) -> PlanValidationError:
 def _schema(route: str) -> dict:
     if route == "clarification_options":
         return TypeAdapter(list[ClarificationOption]).json_schema()
-    return {"dsl": PlanOut, "python": PythonIntent, "decision": TerminalDecision}[route].model_json_schema()
+    return {
+        "dsl": PlanOut, "python": PythonIntent, "decision": TerminalDecision, "table_overview": TableOverview,
+    }[route].model_json_schema()
 
 
 def _branches(node: dict, definitions: dict):

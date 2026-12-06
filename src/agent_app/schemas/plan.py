@@ -330,6 +330,12 @@ class TerminalDecision(Contract):
     detail_ids: Ids
 
 
+class TableOverview(Contract):
+    route: Literal["table_overview"]
+    dataset_id: IdStr
+    column_ids: Annotated[Ids, Field(min_length=1, max_length=8)]
+
+
 class PythonIntent(Contract):
     route: Literal["python"]
     goal: Text
@@ -340,7 +346,7 @@ class PythonIntent(Contract):
     invariants: Annotated[Ids, Field(min_length=1, max_length=12)]
 
 
-PlanDecision = PlanOut | PythonIntent | TerminalDecision
+PlanDecision = PlanOut | PythonIntent | TerminalDecision | TableOverview
 
 
 class DslRunIn(Contract):

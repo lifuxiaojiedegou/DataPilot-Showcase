@@ -667,11 +667,27 @@ _COMPARISON_INTENT = re.compile(
     r"\b(?:best|better|worst|recommend|top pick|outperform)\b",
     re.IGNORECASE | re.ASCII,
 )
+_CHART_OR_ANALYSIS_INTENT = re.compile(
+    r"数据图|趋势图|图表|画.*图|绘.*图|分析|各[^，。！？]*情况|"
+    r"\b(?:chart|plot|graph|analy[sz]e|analysis)\b",
+    re.IGNORECASE | re.ASCII,
+)
 _CONCRETE_METRIC = re.compile(
     r"总行数|行数|计数|总额|总和|求和|均值|平均|中位数|分位数|收益率|年化|夏普|波动率|回撤|"
-    r"相关系数|净利率|资产负债率|流动比率|同比|环比|净利润|营收|"
+    r"相关系数|净利率|资产负债率|流动比率|同比|环比|净利润|营收|销售额|"
     r"\b(?:pearson|roe|row count|count|sum|mean|average|median|sharpe|volatility|drawdown|correlation|"
     r"return|revenue|net income)\b",
+    re.IGNORECASE | re.ASCII,
+)
+_TIME_CLARIFICATION_FIELDS = frozenset({"time_range", "date_range", "period", "start_date", "end_date"})
+_VAGUE_TIME_INTENT = re.compile(
+    r"最近|近期|近来|前阵子|这阵子|这段时间|之前|过去一段时间|"
+    r"\b(?:recent|recently|lately|past period)\b",
+    re.IGNORECASE | re.ASCII,
+)
+_EXPLICIT_TIME_RANGE = re.compile(
+    r"(?:最近|过去|近)\s*(?:\d+|[一二两三四五六七八九十百]+)\s*(?:个\s*)?(?:[天日周月年]|星期|季度)|"
+    r"\d{4}\s*[-/年]|\b(?:last|past)\s+\d+\s+(?:days?|weeks?|months?|years?|quarters?)\b",
     re.IGNORECASE | re.ASCII,
 )
 
@@ -720,12 +736,42 @@ def validate_decision(
     else:
         if not decision.detail_ids:
             raise PlanValidationError("SCHEMA_INVALID", "ambiguous_metric decision requires clarification fields")
-        if not _COMPARISON_INTENT.search(question) or _CONCRETE_METRIC.search(question) or any(
-            _mentions_field(question, column.label.strip())
+        has_time_column = any(
+            column.kind in ("date", "timestamp")
             for profile in profiles.values()
             for column in profile.columns
-        ):
-            raise PlanValidationError("POLICY_DENIED", "The question must request a comparison without specifying a metric")
+        )
+        time_clarification_eligible = (
+            has_time_column
+            and bool(_VAGUE_TIME_INTENT.search(question))
+            and not bool(_EXPLICIT_TIME_RANGE.search(question))
+        )
+        if set(decision.detail_ids).issubset(_TIME_CLARIFICATION_FIELDS):
+            if not time_clarification_eligible:
+                raise PlanValidationError(
+                    "POLICY_DENIED", "Time clarification requires a vague time range and a date or timestamp column",
+                )
+        else:
+            has_concrete_metric = bool(_CONCRETE_METRIC.search(question)) or any(
+                _mentions_field(question, column.label.strip())
+                for profile in profiles.values()
+                for column in profile.columns
+            )
+            has_underspecified_intent = _COMPARISON_INTENT.search(question) or _CHART_OR_ANALYSIS_INTENT.search(question)
+            if has_concrete_metric or not has_underspecified_intent:
+                feedback = (
+                    PlanFeedbackDetail(
+                        reason="clarify_time_only",
+                        location="detail_ids",
+                        fix_hint='Metric is clear; use detail_ids ["time_range"] only.',
+                    )
+                    if has_concrete_metric and time_clarification_eligible else None
+                )
+                raise PlanValidationError(
+                    "POLICY_DENIED",
+                    "Metric clarification requires an underspecified comparison, chart, or analysis request",
+                    feedback=feedback,
+                )
         details = BoundaryDetails(clarification_fields=list(decision.detail_ids))
     return BoundaryAnswer(outcome=decision.decision, details=details, published=None)
 

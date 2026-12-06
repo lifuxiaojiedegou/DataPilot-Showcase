@@ -119,6 +119,17 @@ class Column(Contract):
     null_count: Count
     parse_errors: Count
     dataset_id: IdStr
+    min_date: Annotated[str, StringConstraints(pattern=r"^\d{4}-\d{2}-\d{2}$")] | None = None
+    max_date: Annotated[str, StringConstraints(pattern=r"^\d{4}-\d{2}-\d{2}$")] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_date_bounds(self, serialize):
+        data = serialize(self)
+        if self.min_date is None:
+            data.pop("min_date", None)
+        if self.max_date is None:
+            data.pop("max_date", None)
+        return data
 
 
 class Failure(Contract):

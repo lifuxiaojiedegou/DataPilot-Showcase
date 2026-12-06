@@ -12,7 +12,7 @@ _SYSTEM_PROMPT = (
     "Generate sandbox Python implementing PythonIntent. Return only JSON {python:<source>}.\n"
     "Define sync def run(in_dir, out_dir, context) with Path args. Each ds in context['datasets'] has keys id, sha256, sheet, parser_profile_id and may include header_row and text_columns. "
     "file path is in_dir / (ds['id'] + ('.xlsx' if ds['parser_profile_id']=='xlsx_ooxml_v1' else '.csv')). "
-    "Write only under out_dir; no network/subprocess; use stdlib, numpy, pandas, or matplotlib. "
+    "Write only under out_dir; no network/subprocess; use stdlib, numpy, or pandas (NEVER import matplotlib or write chart.png; the verifier renders chart.png). "
     "Raw headers use human labels (e.g. 'city','status'), NEVER c01/c08: ALWAYS read via "
     "from runtime_core.tabular import iter_tabular_rows, source_column, source_value "
     "(iter_tabular_rows(path, parser_profile_id=ds['parser_profile_id'], sheet=ds['sheet'], header_row=ds.get('header_row', 1)) yields header then TabularCell rows; "
@@ -20,17 +20,18 @@ _SYSTEM_PROMPT = (
     "Use context['profiles'] for column kinds and preserve ds.get('text_columns', []) values as strings. "
     "Use ds['published_at_column'] as the disclosure date column ID when present. "
     "context holds run_id, attempt, datasets, profiles, intent, basis_card.\n"
-    "Implement goal, basis_card, result, invariants; use result field names as JSON keys; decimals as fixed-point strings. "
+    "Implement goal, basis_card, result, invariants; use result field names as JSON keys; match each field's declared type EXACTLY: type='decimal' => fixed-point string (e.g. '45.05', NOT float), type='number' => JSON float/int (NOT string), type='integer' => int, type='string' => str. "
+    "If invariants includes sum_equals_one or bounded_0_1, output proportions in [0,1] summing to 1.0 (not 0..100). "
     "Write UTF-8 result.json={output:summary} (+disclosure_audit for published_at_alignment or disclosure_dates_verified).\n"
     "scalar: summary={kind:'scalar',status:'ok',fields:{f:{value,unit,row_count}}} (unit=null if unspecified).\n"
     "table: summary={kind:'table',status:'ok',total_rows,truncated}; write table.json={columns:{f:{type,unit?}},key_columns,units,rows,total_rows,truncated} (<=1000 rows, set truncated if >1000, omit null units).\n"
-    "chart: summary={kind:'chart',status:'ok',type:'bar',x,y,point_count}; write plot-data.json={type:'bar',x,y,series_column:null,unit,points}(1..1000 points; verifier renders chart.png). No other files.\n"
+    "chart: summary={kind:'chart',status:'ok',type:'bar',x:x_field,y:y_field,point_count}; write ONLY result.json and plot-data.json={type:'bar',x:x_field,y:y_field,series_column:null,unit,points} where EACH point dict uses the ACTUAL output field names {x_field: val, y_field: val} (e.g. {'category':'A','pct':'45.05'} — NEVER literal keys 'x'/'y'; if y_field.type=='decimal' value MUST be fixed-point string, NOT float; NEVER write chart.png or table.json).\n"
     "If previous_python & error_code are given, repair without changing intent."
 )
 
 _REPAIR_DIAGNOSTICS = {
     "SYNTAX_ERROR": "Check Python syntax and unresolved names in the candidate.",
-    "SCHEMA_INVALID": "Check the run signature and the required JSON output schema.",
+    "SCHEMA_INVALID": "Check run signature, exact declared field types (type='decimal' MUST be fixed-point string like '45.05', NOT float; type='number' must be float/int), exact point keys using actual output field names (e.g. {'category':...,'pct':...}, NEVER literal 'x'/'y'), and write ONLY required files (never chart.png).",
     "COLUMN_MISMATCH": "Check mapping keys against the declared fields and the sandbox column metadata.",
     "TYPE_ERROR": "Check operand types, numeric conversions, and handling of missing values.",
     "MISSING_OUTPUT": "Write every required artifact under out_dir.",

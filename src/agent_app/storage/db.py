@@ -157,7 +157,7 @@ _DATASET_METADATA = {
 _RUN_METADATA_COLUMNS = (
     "published_dir", "thread_id", "question", "parent_run_id", "route",
     "verification_level", "outcome_kind", "answer_json", "trace_path", "rag_sources_json",
-    "narration_json",
+    "narration_json", "input_refs_json", "failure_stage",
 )
 
 
@@ -206,6 +206,8 @@ class RunMetadata(TypedDict, total=False):
     trace_path: str | Path | None
     rag_sources_json: str | None
     narration_json: str | None
+    input_refs_json: str | None
+    failure_stage: str | None
 
 
 class RunStore:
@@ -957,6 +959,34 @@ class RunStore:
                     (now, session_id, thread_id),
                 )
 
+    def create_guidance_run(
+        self, run_id: str, *, session_id: str, thread_id: str, question: str, guidance: str,
+    ) -> None:
+        now = _utc_now()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO runs (
+                    run_id, session_id, thread_id, question, status, outcome_kind, answer_json,
+                    attempt, created_at_utc, updated_at_utc, finished_at_utc
+                ) VALUES (?, ?, ?, ?, 'SUCCEEDED', 'guidance', ?, 1, ?, ?, ?)
+                """,
+                (run_id, session_id, thread_id, question, json.dumps(guidance, ensure_ascii=False), now, now, now),
+            )
+            connection.execute(
+                """
+                INSERT INTO run_events (run_id, event_seq, event_type, status, payload_json, created_at_utc)
+                VALUES (?, 1, 'terminal', 'SUCCEEDED', ?, ?)
+                """,
+                (run_id, json.dumps({
+                    "outcome_kind": "guidance", "model_call_count": 0, "container_triggered": False,
+                }), now),
+            )
+            connection.execute(
+                "UPDATE sessions SET updated_at_utc = ? WHERE session_id = ? AND thread_id = ?",
+                (now, session_id, thread_id),
+            )
+
     @staticmethod
     def _register_run_dataset_refs(
         connection: sqlite3.Connection, run_id: str, dataset_ids: Iterable[str],
@@ -1201,18 +1231,22 @@ class RunStore:
         trace_path: str | Path | None = None,
         rag_sources_json: str | None = None,
         narration_json: str | None = None,
+        input_refs_json: str | None = None,
+        failure_stage: str | None = None,
     ) -> None:
         update = connection.execute(
             """
             UPDATE runs SET route = COALESCE(?, route), verification_level = COALESCE(?, verification_level),
                 outcome_kind = COALESCE(?, outcome_kind), answer_json = COALESCE(?, answer_json),
                 trace_path = COALESCE(?, trace_path), rag_sources_json = COALESCE(?, rag_sources_json),
-                narration_json = COALESCE(?, narration_json),
+                narration_json = COALESCE(?, narration_json), input_refs_json = COALESCE(?, input_refs_json),
+                failure_stage = COALESCE(?, failure_stage),
                 updated_at_utc = ?
             WHERE run_id = ?
             """,
             (route, verification_level, outcome_kind, answer_json,
-             str(trace_path) if trace_path is not None else None, rag_sources_json, narration_json, _utc_now(), run_id),
+             str(trace_path) if trace_path is not None else None, rag_sources_json, narration_json,
+             input_refs_json, failure_stage, _utc_now(), run_id),
         )
         if update.rowcount != 1:
             raise LookupError(f"Unknown run {run_id}")

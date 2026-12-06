@@ -130,8 +130,8 @@ class BudgetConfig:
     max_run_calls_dsl: int = MAX_RUN_CALLS_DSL
     max_run_calls_python: int = MAX_RUN_CALLS_PYTHON
     max_run_cost_usd: Decimal = DEFAULT_MAX_RUN_COST_USD
-    daily_max_calls: int = DEFAULT_DAILY_MAX_CALLS
-    daily_max_cost_usd: Decimal = DEFAULT_DAILY_MAX_COST_USD
+    daily_max_calls: int | None = DEFAULT_DAILY_MAX_CALLS
+    daily_max_cost_usd: Decimal | None = DEFAULT_DAILY_MAX_COST_USD
     model_http_timeout_sec: float = MODEL_HTTP_TIMEOUT_SEC
     pricing: Mapping[tuple[str, str], ModelPrice] = field(default_factory=DEFAULT_PRICING.copy)
     enforce_daily_for_unbilled: bool = False
@@ -231,9 +231,9 @@ class BudgetGuard:
                 raise BudgetExhaustedError("Per-run cost budget is exhausted")
             if price.billed or config.enforce_daily_for_unbilled:
                 daily_calls, daily_cost = daily_usage
-                if daily_calls + 1 > config.daily_max_calls:
+                if config.daily_max_calls is not None and daily_calls + 1 > config.daily_max_calls:
                     raise BudgetExhaustedError("UTC daily model call budget is exhausted")
-                if daily_cost + upper_cost > config.daily_max_cost_usd:
+                if config.daily_max_cost_usd is not None and daily_cost + upper_cost > config.daily_max_cost_usd:
                     raise BudgetExhaustedError("UTC daily cost budget is exhausted")
 
         usage_id, utc_day = self.store.reserve_model_usage(
@@ -305,7 +305,7 @@ class BudgetGuard:
             raise BudgetExhaustedError("Per-run output token budget is exhausted")
         if run_usage["cost_usd"] > config.max_run_cost_usd:
             raise BudgetExhaustedError("Per-run cost budget is exhausted")
-        if usage.billed or config.enforce_daily_for_unbilled:
+        if (usage.billed or config.enforce_daily_for_unbilled) and config.daily_max_cost_usd is not None:
             _, daily_cost = self.store.get_daily_model_usage(
                 usage.utc_day, billed_only=not config.enforce_daily_for_unbilled,
             )

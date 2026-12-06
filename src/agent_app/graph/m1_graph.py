@@ -27,9 +27,10 @@ from agent_app.budget import (
     estimate_tokens_upper_bound, get_model_metadata,
 )
 from agent_app.dsl.validator import (
-    PlanErrorCode, PlanValidationError, ValidatedPlan, ValidatedPythonIntent,
+    PlanErrorCode, PlanFeedbackDetail, PlanValidationError, ValidatedPlan, ValidatedPythonIntent,
     validate_decision, validate_plan, validate_python_intent,
 )
+from agent_app.interactive.guidance import table_overview_reply
 from agent_app.planner.base import CodegenProvider, PlannerProvider
 from agent_app.planner.service import safe_plan_feedback
 from agent_app.sandbox.dsl_runner import DslRunOutcome, DslRunnerError, run_dsl_plan
@@ -46,6 +47,7 @@ from agent_app.schemas import (
     Answer, BoundaryAnswer, Candidate, CodegenIn, Context, Failure, FailureCode, HealIn, PlanDecision, PlanIn, PlanOut,
     ProfileOut, PythonIntent, TerminalDecision,
 )
+from agent_app.schemas.plan import TableOverview
 from agent_app.storage.db import RunMetadata, RunStore
 from agent_app.storage.intake import DatasetRecord, IntakeError
 from agent_app.synthesize.templates import synthesize_answer
@@ -78,6 +80,8 @@ class GraphRunOutcome:
     model_call_count: int = 0
     usage_source: str | None = "offline_fixture"
     rag_sources: tuple[str, ...] = ()
+    guidance: str | None = None
+    failure_stage: StateName | None = None
 
 
 class _State(TypedDict, total=False):
@@ -104,6 +108,7 @@ class _State(TypedDict, total=False):
     seen_fingerprints: frozenset[tuple[str, StateName, str]]
     bundle: VerifiedBundle | None
     answer: Answer
+    guidance: str
     failure: Failure
 
 
@@ -566,6 +571,28 @@ def run_m1_graph(
                         **updates, "validated_intent": validated_intent,
                         "retry_feedback": None, "retry_code": None,
                     }
+                if isinstance(proposal, TableOverview):
+                    if _interactive_drive is None:
+                        raise PlanValidationError("POLICY_DENIED", "Table overview requires an interactive turn")
+                    profile = state["profiles"].get(proposal.dataset_id)
+                    columns = {
+                        column.id: column for column in plan_in.available_columns if column.dataset_id == proposal.dataset_id
+                    }
+                    if profile is None or any(column_id not in columns for column_id in proposal.column_ids):
+                        raise PlanValidationError("COLUMN_MISMATCH", "Overview columns must belong to a selected dataset")
+                    reply = table_overview_reply(profile, [columns[column_id] for column_id in proposal.column_ids])
+                    if remaining_ms() == 0:
+                        return {**updates, "failure": _budget_failure("PLAN")}
+                    if _seal is not None and _seal():
+                        return {**updates, "failure": _failure("PLAN", "CANCELLED", "Run cancelled")}
+                    overview_dataset = next(record for record in records if record.dataset_id == proposal.dataset_id)
+                    store.record_completed_decision_run(
+                        run_id, session_id=session_id, dataset_id=overview_dataset.dataset_id,
+                        dataset_version=overview_dataset.version, outcome_kind="guidance",
+                        answer_json=json.dumps(reply, ensure_ascii=False), trace_path=trace.path,
+                    )
+                    decision_recorded = True
+                    return {**updates, "route": "decision", "guidance": reply, "retry_feedback": None, "retry_code": None}
                 is_decision = isinstance(proposal, TerminalDecision) or (
                     isinstance(proposal, dict) and proposal.get("route") == "decision"
                 )
@@ -581,6 +608,23 @@ def run_m1_graph(
                     if _interactive_drive is not None and _needs_clarification({"answer": boundary_answer}):
                         if len(decision.detail_ids) > 16:
                             raise PlanValidationError("SCHEMA_INVALID", "Clarification has too many fields")
+                        confirmed: dict[str, str] = {}
+                        if _planner_context:
+                            for ctx_val in _planner_context.values():
+                                raw_confirmed = getattr(ctx_val, "confirmed_clarifications", None)
+                                if isinstance(raw_confirmed, dict):
+                                    confirmed = raw_confirmed
+                                    break
+                        if any(field_id in confirmed for field_id in decision.detail_ids):
+                            raise PlanValidationError(
+                                "POLICY_DENIED",
+                                "Clarification field is already confirmed; produce an executable plan",
+                                feedback=PlanFeedbackDetail(
+                                    reason="already_confirmed",
+                                    location="detail_ids",
+                                    fix_hint="Use confirmed_clarifications to return an executable DSL plan instead of re-clarifying.",
+                                ),
+                            )
                         return {**updates, "route": "decision", "answer": boundary_answer}
                     first = records[0] if records else None
                     metadata = success_metadata(boundary_answer, "decision")
@@ -1216,7 +1260,9 @@ def run_m1_graph(
         container_triggered=result["container_triggered"], python_run_count=result["python_run_count"],
         elapsed_ms=elapsed, trace_path=trace.path, bundle=result.get("bundle"), answer=result.get("answer"),
         failure=result.get("failure"), attempts=result["attempts"],
+        failure_stage=result["last_node"] if result.get("failure") is not None else None,
         input_tokens=usage["observed_input_tokens"], output_tokens=usage["observed_output_tokens"],
         cost_usd=finite_cost(usage["cost_usd"]), model_call_count=usage["call_count"],
         usage_source=usage_source(usage["usage_sources"]), rag_sources=delivered_rag_sources,
+        guidance=result.get("guidance") if status == "completed" else None,
     )

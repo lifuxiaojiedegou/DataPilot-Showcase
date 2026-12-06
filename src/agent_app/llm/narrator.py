@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -35,13 +36,39 @@ from .config import LlmSettings, build_budget_config
 _LOG = logging.getLogger(__name__)
 
 _SYSTEM_PROMPT = (
-    "你是专业、克制的经营与财务数据分析助手。"
-    "请仅根据下方已经验核发布的事实数据，用 2 到 4 句自然流畅的中文总结核心结论与关键口径。"
+    "你是专业、自然的经营与财务数据分析助手。"
+    "请根据下方已经验核发布的事实数据，用 2 到 3 句流畅、像真人分析师汇报一样的中文直接给出核心结论（如最高项、最低项、主要分布或整体走势）。"
     "严格红线：\n"
-    "1) 只能引用下方已验核数据中真实出现的数字，绝对禁止自行加总、做差、估算、调换对象归属或编造任何未给出的新数字；\n"
-    "2) 保持原数值精度、对象归属与单位（仅比率/百分比类指标可转为对应百分比），不要虚构排名或因果；\n"
-    "3) 只返回 JSON：{\"summary\": \"...\"}，不要输出多余键或 Markdown。"
+    "1) 只引用下方已验核数据中真实出现的数字，绝对禁止自行加总、做差、估算、调换对象归属或编造未给出的新数字；\n"
+    "2) 保持原数值精度、对象归属与单位（比率/百分比类指标可按对应精度写为百分比）；\n"
+    "3) 引用图表或数据中的日期时请写完整 YYYY-MM-DD 格式（不要缩写为“3月10日”或“1月到3月”）；\n"
+    "4) 使用可读业务列名，不要输出 c01/c05 等内部列编号，也不要复述“验证级别 verified_dsl”“筛选条件为无”等系统日志句；\n"
+    "5) 只返回 JSON：{\"summary\": \"...\"}，不要输出多余键或 Markdown。"
 )
+
+_COL_ID_RE = re.compile(r"(?<![A-Za-z0-9_])(c\d{2,})(?![A-Za-z0-9_])")
+
+
+def _humanize_column_ids(text: str, column_labels: Mapping[str, str] | None) -> str:
+    if not column_labels or not text:
+        return text
+    return _COL_ID_RE.sub(lambda match: column_labels.get(match.group(1), match.group(1)), text)
+
+
+def _humanize_basis_card(basis: dict[str, Any], column_labels: Mapping[str, str] | None) -> dict[str, Any]:
+    if not column_labels:
+        return basis
+    cloned = dict(basis)
+    if isinstance(cloned.get("filters"), list):
+        cloned["filters"] = [
+            {
+                **item,
+                "column_id": column_labels.get(item.get("column_id", ""), item.get("column_id")),
+            }
+            if isinstance(item, dict) else item
+            for item in cloned["filters"]
+        ]
+    return cloned
 
 _CITATION_RE = re.compile(r"\[\d+\]")
 _IDENT_TOKEN_RE = re.compile(
@@ -102,7 +129,7 @@ _FIELD_TOKEN_ALIASES: dict[str, tuple[str, ...]] = {
     "total": ("总计", "合计", "总和", "sum", "total"),
     "revenue": ("净营收", "营收", "收入", "销售额", "revenue"),
     "sales": ("销售额", "sales"),
-    "amount": ("金额", "amount"),
+    "amount": ("金额", "销售额", "amount"),
     "cost": ("成本", "cost"),
     "profit": ("净利润", "毛利润", "毛利", "利润", "profit"),
     "margin": ("利润率", "margin"),
@@ -753,11 +780,19 @@ def _parse_numeric_tokens(segment: str) -> list[_ParsedToken] | None:
     return tokens
 
 
+_DESCRIPTIVE_EXTREMA_ALIASES = frozenset({"最高", "最低", "最大", "最小"})
+
+
 def _metric_candidates(
     text: str, aliases: list[str], bank: _FactBank,
 ) -> set[str] | None:
     # “未退款” describes the included records.
     mentions = _find_entity_mentions(_NON_REFUND_FILTER_RE.sub(" ", text), aliases)
+    # Treat descriptive superlatives (最高/最低/最大/最小) as ordinary prose unless the table actually exposes a min/max field.
+    mentions = [
+        item for item in mentions
+        if item[2] not in _DESCRIPTIVE_EXTREMA_ALIASES or bool(bank.field_aliases.get(item[2]))
+    ]
     if not mentions:
         return None
     return set.intersection(*(bank.field_aliases.get(alias, set()) for _, _, alias in mentions))
@@ -969,6 +1004,7 @@ class PostPublicationNarrator:
         budget_config: BudgetConfig | None = None,
         deadline_monotonic: float | None = None,
         cancel: Event | None = None,
+        column_labels: Mapping[str, str] | None = None,
     ) -> NarrationResult | None:
         if not self.settings.enabled or not self.settings.narrate:
             return None
@@ -994,7 +1030,7 @@ class PostPublicationNarrator:
 
         base_facts: dict[str, Any] = {
             "verification_level": manifest.verification_level,
-            "verified_blocks": [block.text for block in answer.blocks],
+            "verified_blocks": [_humanize_column_ids(block.text, column_labels) for block in answer.blocks],
             "metrics": [
                 {
                     "metric_id": m.metric_id,
@@ -1006,8 +1042,10 @@ class PostPublicationNarrator:
                 }
                 for m in manifest.metrics
             ],
-            "basis_card": manifest.basis_card.model_dump(mode="json"),
+            "basis_card": _humanize_basis_card(manifest.basis_card.model_dump(mode="json"), column_labels),
         }
+        if column_labels:
+            base_facts["column_labels"] = dict(column_labels)
 
         effective_budget = budget_config if budget_config is not None else build_budget_config(self.settings)
         guard = BudgetGuard(store, run_id=run_id, config=effective_budget)

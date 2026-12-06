@@ -8,7 +8,7 @@ from agent_app.schemas.common import (
     Contract, Count, FiniteNumber, FourIds, Ids, IdStr, PublishedAtColumnId, Sha256Str, ShortStr, Text, TextColumnIds,
     VerificationLevel,
 )
-from agent_app.schemas.plan import BasisCard
+from agent_app.schemas.plan import BasisCard, PlanOut
 
 
 def _nonblank(value: str) -> str:
@@ -134,7 +134,55 @@ class RagExcerpt(Contract):
     text: Annotated[str, StringConstraints(min_length=1, max_length=512), AfterValidator(_nonblank)]
 
 
+class TurnMemory(Contract):
+    question: Annotated[str, StringConstraints(min_length=1, max_length=256)]
+    status: BoundedText
+    output_kind: BoundedText | None = None
+    summary: Annotated[str, StringConstraints(min_length=1, max_length=320)] | None = None
+
+
+class InvestigationStepResult(Contract):
+    step_index: Annotated[int, Field(ge=1, le=8)]
+    title: Annotated[str, StringConstraints(min_length=1, max_length=160), AfterValidator(_nonblank)]
+    rationale: Annotated[str, StringConstraints(min_length=1, max_length=320), AfterValidator(_nonblank)]
+    status: Literal["completed", "empty", "failed"]
+    basis_text: str = ""
+    plan_sha256: Sha256Str | None = None
+    output_kind: Literal["scalar", "table", "chart", "empty"] | None = None
+    metrics: list[dict[str, object]] = Field(default_factory=list)
+    table_columns: list[str] = Field(default_factory=list)
+    table_rows: list[dict[str, object]] = Field(default_factory=list)
+    table_units: dict[str, str] = Field(default_factory=dict)
+    row_count: Count = 0
+    elapsed_ms: Count = 0
+    error_code: str | None = None
+
+
+class InvestigationFinding(Contract):
+    claim: Annotated[str, StringConstraints(min_length=1, max_length=500), AfterValidator(_nonblank)]
+    evidence_steps: Annotated[list[Annotated[int, Field(ge=1, le=8)]], Field(max_length=8)] = Field(default_factory=list)
+
+
+class InvestigationReport(Contract):
+    goal: Annotated[str, StringConstraints(min_length=1, max_length=256), AfterValidator(_nonblank)]
+    headline: Annotated[str, StringConstraints(min_length=1, max_length=256), AfterValidator(_nonblank)]
+    summary: Annotated[str, StringConstraints(min_length=1, max_length=1600), AfterValidator(_nonblank)]
+    grounded: bool = True
+    findings: Annotated[list[InvestigationFinding], Field(max_length=8)] = Field(default_factory=list)
+    caveats: Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=300)]], Field(max_length=6)] = Field(
+        default_factory=list,
+    )
+    steps: Annotated[list[InvestigationStepResult], Field(min_length=1, max_length=8)]
+    next_questions: Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=160)]], Field(max_length=4)] = (
+        Field(default_factory=list)
+    )
+    total_elapsed_ms: Count = 0
+    model: str | None = None
+
+
 class DynamicTurnContext(SessionSummary):
     """Planner input kept separate from the static prompt and tool schema."""
 
     rag_excerpts: Annotated[list[RagExcerpt], Field(max_length=8)] = Field(default_factory=list)
+    prior_plan: PlanOut | None = None
+    recent_turns: Annotated[list[TurnMemory], Field(max_length=6)] = Field(default_factory=list)
