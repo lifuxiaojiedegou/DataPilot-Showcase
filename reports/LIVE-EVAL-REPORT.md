@@ -192,3 +192,49 @@ Both arms passed **27/72 (37.5%)** on the same 24 tasks repeated three times wit
 **What changed for one task.** On L3-01 in field round 1, the first proposal omitted `steps[0].options`. After feedback, the retry produced a schema-valid scalar, but the grader found an incorrect `cumulative_return` value. Both arms scored 0/18 on L3. The experiment varied retry feedback only, so the separate contributions of model capability and DSL design remain open. Repeated-error rates describe different subsets of failed proposals in each arm. The P95 values are end-to-end observations across whole runs.
 
 **Execution record.** The first generic round exposed a runner issue when the next round opened the shared ledger against a fresh temporary staging directory. Subsequent rounds used a persistent runtime directory; the planner, evaluation prompts apart from the tested feedback, image and grader stayed fixed. A host interruption in field round 2 left 12 completed submissions and one in-flight request. The completed submissions were retained, and evaluation resumed at L3-01. The ledger carried $0.0037305 of estimated cost for the uncertain request, bringing the whole experiment to **$0.2483640 across 346 ledger entries**, within the $0.30 estimate cap. The daily call ceiling was 200 in round 1 and 450 thereafter. Neither ceiling stopped an arm. Costs use the repository price schedule; the provider invoice was not collected.
+
+---
+
+## 10. Post-Upgrade Live Evaluations: Native Tool Calling A/B & Interactive Agent Flywheel (2026-12-06)
+
+Following the 4-stage architecture upgrade (OpenAI Tool Calling orchestration, Phase 2 hybrid investigation, pure-stdlib DSL `date_trunc`, lightweight Semantic Layer, extended Agent MCP `/mcp/agent` + `stdio`, cross-session preferences, audited brief export, and end-to-end Prompt Cache telemetry), we ran two complementary live evaluations against `api.deepseek.com` and the locked Docker sandbox (`agent-sandbox:m1` @ `sha256:526572f8...0d928`).
+
+### 10.1 24-Task Benchmark (`eval-m3`): Native Tool Calling 5-Way A/B Matrix
+
+Re-running the frozen 24-task financial/retail benchmark immediately exposed **3 real production bugs** in the initial Tool Calling rollout that 1,286 offline unit tests had not caught:
+1. `"boundary": {"type": ["object", "null"]}` (JSON Schema union array) caused `deepseek-flash`'s tool-call decoder to truncate right after emitting `"boundary"` (`invalid_json`). Fixed to standard optional `"type": "object"`.
+2. `ask_clarification` declared `basis_card` (required) and `options` / `decision.hint`, violating `TerminalDecision(extra="forbid")` and failing L4 boundary refusals (`unknown_field`). Fixed schema and added defensive adapter sanitization.
+3. `planner.py` evaluated `allow_python = approval_id is not None` (always `True` because the placeholder `"python_approval_required"` is non-None), leaking `propose_python_analysis` into unauthorized non-interactive runs. Aligned strictly with `allow_python_proposal`.
+
+All 5 single-round (`N = 24`) live runs below were scored verbatim by the frozen `benchmark/evaluate.py` under identical Docker sandbox conditions (fixes landed in commit `eca3ad7`):
+
+| Configuration (`api.deepseek.com`) | Pass@1 | Completed | L1 / L2 / L3 / L4 | Prompt Cache Hit Rate | Model Calls | Mean Cost / Task |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `deepseek-flash` (pre-fix Tool Calling, thinking off) | `6 / 24 (25.0%)` | `10 / 24` | `2/6 · 3/6 · 0/6 · 1/6` | `79.3%` | `55` | `$0.00261` |
+| `deepseek-flash` (A/B control: JSON Mode, thinking off) | `7 / 24 (29.2%)` | `11 / 24` | `4/6 · 1/6 · 0/6 · 2/6` | `70.8%` | `51` | `$0.00170` |
+| `deepseek-v4-pro` (post-fix Tool Calling, thinking off) | `8 / 24 (33.3%)` | `15 / 24` | `5/6 · 1/6 · 0/6 · 2/6` | `78.2%` | `49` | `$0.00431` |
+| **`deepseek-flash` (post-fix Tool Calling, thinking off)** | **`10 / 24 (41.7%)`** | `14 / 24` | **`5/6 · 2/6 · 0/6 · 3/6`** | `77.1%` | **`46`** | **`$0.00217`** |
+| **`deepseek-flash` (post-fix Tool Calling + deep thinking, `8192` out)** | **`11 / 24 (45.8%)`** | **`16 / 24`** | **`6/6 · 2/6 · 1/6 · 2/6`** | **`78.5%`** | `47` | `$0.00851` |
+
+**Key A/B Findings**:
+- **Tool Calling beats JSON Mode on the exact same model**: Post-fix `deepseek-flash` Tool Calling outperformed JSON Mode by **+12.5 percentage points** (`10/24` vs `7/24`), increased Prompt Cache hit rate by **+6.3 points** (`77.1%` vs `70.8%`), and reduced total LLM calls (`46` vs `51`).
+- **Flash + Deep Thinking achieved the new live high (`11/24`, `L1: 6/6`, first `L3-05` pass)**: With `disable_thinking=False` and `max_output_tokens=8192`, `deepseek-flash` cleared all 6 L1 tasks (`100%`) and solved `L3-05` with 0 retries, while remaining failures on `L2-01` / `L3-01` / `L3-02` were cleanly diagnosed as `output_truncated` at the 8,192-token envelope.
+- **Model selection takeaway**: Non-thinking `deepseek-v4-pro` eliminated JSON truncation (`15/24` completed) but scored lower (`8/24`) at ~2× cost; enabling thinking on `deepseek-v4-pro` burned 4,000–7,259 tokens/call and hit 180s timeouts. `deepseek-flash` (thinking off by default, thinking on via `AGENT_LLM_DISABLE_THINKING=false` for hard tasks) delivers the best latency/cost/accuracy frontier.
+
+### 10.2 Live Interactive Agent Eval Flywheel (`scripts/eval_interactive_agent.py`)
+
+Separate from the frozen `benchmark/` suite, the self-contained 6-case live interactive evaluation (`uv run python scripts/eval_interactive_agent.py`) exercises real end-to-end workbench & MCP capabilities on a synthetic 240-row omnichannel dataset with `deepseek-flash` + locked Docker sandbox:
+
+- **Pass Rate**: **`6 / 6 (100.0%)`** (wall total `37.0s`, `21` model calls, `$0.029863`)
+- **Prompt Cache Hit Rate**: **`58.1%`** (`39,168 / 67,444` input tokens)
+- **Latency (P50 / P95)**: **`0.64s / 10.98s`**
+
+| Case ID | Capability Verified | Status | Duration |
+| --- | --- | :---: | :---: |
+| `date_trunc_monthly_trend` | Native DSL `date_trunc("month")` + `semantic:biz.net_sales` citation + exact 6 monthly buckets | **PASS** | `2.90s` |
+| `semantic_layer_refund_rate` | Semantic Layer `recommended_route="python"` -> authorized Route B Docker Python (`sandbox_audited`) | **PASS** | `7.18s` |
+| `preference_memory_injection` | Cross-session workspace preferences persisted + SHA-256 `verified_dsl` manifest | **PASS** | `2.12s` |
+| `phase2_hybrid_investigation` | Multi-step autonomous root-cause investigation + HITL gate blocking unauthorized Python | **PASS** | `17.13s` |
+| `brief_export_audit` | Deterministic Markdown + self-contained XSS-safe printable HTML brief with SHA-256 provenance | **PASS** | `2.13s` |
+| `extended_mcp_agent_flow` | `/mcp/agent` tool chain (`list_session_metrics` -> `investigate_question` -> `export_run_brief`) | **PASS** | `2.11s` |
+

@@ -4,14 +4,15 @@
 
 **本地优先、可审计的商业与财务数据分析 Agent**
 
-确定性 DSL 执行 · SHA-256 锁定 Docker 沙箱 · 发布前独立核验
+OpenAI 原生 Tool Calling · 确定性 DSL 与语义层 · SHA-256 锁定 Docker 沙箱 · MCP 与全链路可观测
 
 [![CI](https://github.com/lifuxiaojiedegou/DataPilot-Showcase/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lifuxiaojiedegou/DataPilot-Showcase/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![React 19 + Vite](https://img.shields.io/badge/Frontend-React%2019%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
 [![Docker Sandbox](https://img.shields.io/badge/Sandbox-Docker%20Locked-2496ED?logo=docker&logoColor=white)](docker/sandbox/Dockerfile)
 [![固定规划器端到端回归（24/24）](https://img.shields.io/badge/Fixed%20planner%20E2E%20regression-24%2F24-2EA043)](benchmark/EVAL-SPEC.md)
-[![真实模型三轮配对评测报告](https://img.shields.io/badge/Live%20LLM%20evaluation-3%20paired%20rounds-526780)](reports/LIVE-EVAL-REPORT.md)
+[![Live 交互评测（6/6 通过）](https://img.shields.io/badge/Live%20interactive%20eval-6%2F6%20(100%25)-2EA043)](reports/LIVE-EVAL-REPORT.md#102-live-interactive-agent-eval-flywheel-scriptseval_interactive_agentpy)
+[![真实模型 Tool Calling A/B 报告](https://img.shields.io/badge/Live%20LLM%20report-Tool%20Calling%20A%2FB-526780)](reports/LIVE-EVAL-REPORT.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 [English](README.md) | **简体中文**
@@ -60,19 +61,34 @@
 
 ![沙箱导入预览弹窗](assets/showcase/import-preview-modal.png)
 
-### 2. 双轨执行（Route A / Route B）与独立核验发布
-- **Route A（`verified_dsl`）**：基于冻结数据画像校验结构化 DSL 分析计划（对 `COLUMN_MISMATCH` 提供脱敏的结构化定位重试反馈，长度 `<= 256` 字符且零原始列名/单元格泄露），由纯 Python 标准库引擎在 Docker 内确定性执行，支持**确定性计划重放**。
+### 2. 双轨执行（Route A / Route B）、原生 Tool Calling 与独立核验
+- **OpenAI 原生 Tool Calling 编排**：单轮规划（`run_dsl_query`、`ask_clarification`、`propose_python_analysis`、`refine_filter`）与多步归因（`run_dsl_step`、`run_python_step`、`conclude_investigation`）全面采用标准 Tool Calling 协议，并在不支持 `tools` 参数的兼容端点上自动平滑降级为 `json_object` 模式。
+- **Route A（`verified_dsl`）**：基于冻结数据画像校验结构化 DSL 分析计划（对 `COLUMN_MISMATCH` 提供脱敏的结构化定位重试反馈，长度 `<= 256` 字符且零原始列名/单元格泄露），由纯 Python 标准库引擎在 Docker 内确定性执行——原生支持 **`date_trunc`**（`week`/`month`/`quarter`/`year`）并与 `period_shift` / `relative_change` 无缝衔接，支持**确定性计划重放**。
 - **Route B（`sandbox_audited`）**：面对超出 DSL 表达范围的复杂自定义分析，生成受控 Python 脚本并触发 **一次性人工授权审批**，在断网容器内执行，并通过结构、不变量与（声明 `row_keys_in_source` 时的）源表行键一致性审计后才允许发布；Route B 重跑会基于冻结输入重新生成脚本以核验可复现性，结果仍维持 `sandbox_audited` 级别。
-- **可审计溯源**：每份报告自带中文 **计算依据卡片**（筛选条件、去重排序键、边界说明）；当存在已发布结果行时，可点击打开 **证据抽屉（Evidence Drawer）** 查看行值、指标口径、执行路径与来源步骤，行证据 API 另提供工件 `artifact_sha256`；仅当任务声明 `row_keys_in_source` 时由核验器校验输出行键是否存在于源表（纯标量示例不含表格行与行键）。
+- **可审计溯源**：每份报告自带中文 **计算依据卡片**（筛选条件、去重排序键、业务语义口径引用、边界说明）；当存在已发布结果行时，可点击打开 **证据抽屉（Evidence Drawer）** 查看行值、指标口径、执行路径与来源步骤，行证据 API 另提供工件 `artifact_sha256`；仅当任务声明 `row_keys_in_source` 时由核验器校验输出行键是否存在于源表（纯标量示例不含表格行与行键）。
 
 ![离线模式 Route B 沙箱授权执行与运行环境状态](assets/showcase/offline-route-b-approval.png)
 
-### 3. 交互式图表与财务精度体验
-- **交互式 SVG 柱状图**：直接在前端切换 `原顺序 / 降序 / 升序`（基于规范十进制精确比较排序）、悬停查看精确数值，并支持一键切换或下载沙箱审计 PNG。
+### 3. 交互式多图表与财务精度体验
+- **多形态交互式 SVG 图表与 2× PNG 导出**：支持柱状图、折线图、饼图切换与 `原顺序 / 降序 / 升序` 排序（基于规范十进制精确比较），悬停查看精确数值，并支持一键导出 2× 高清图或下载沙箱审计 PNG。
 - **精确原值 / 万元视图切换**：金额列支持在精确原值与 `万元` 视图间切换（`BigInt` `HALF_UP` 精确四舍五入），点击已换算的金额单元格即可复制精确原值。
 - **离线零 Key + 可插拔实时 LLM**：在进程环境显式设置 `AGENT_LLM_ENABLED=false` 即可零 Key 启动且确保零 `.env` 读取；开启后可接入 DeepSeek、通义千问（DashScope）、OpenAI 或本地 Ollama，其中远程计费 API 内置单次/单日费用与调用次数预算熔断（本地回环端点默认按非计费运行；未内置价格的远程计费模型必须在 [`.env.example`](.env.example) 对应的 `.env` 中同时设置输入和输出单价）。
 
 ![交互式图表与证据抽屉](assets/showcase/interactive-chart-evidence.png)
+
+### 4. 多步自主归因、轻量业务语义层与跨会话偏好记忆
+- **Phase 2 混合多步归因**：面向开放式“为什么/异常波动诊断”问题，自动编排多步已核验 DSL 查询（在获得人工授权时可混合调用沙箱 Python），输出每条结论均绑定精确核验步骤编号的归因报告。
+- **轻量本地语义层（Semantic Layer）**：支持按会话管理可复用的业务指标公式、默认筛选提示与推荐执行路径（`session_metrics`），并内置 `ecommerce_retail` 与 `saas_operations` 预设指标包；由零 LLM 确定性匹配器自动注入规划器、多步归因与代码生成，并在 `BasisCard.rag_sources` 中留痕 `semantic:<metric_id>`。
+- **透明可控的跨会话偏好记忆**：通过 `/api/preferences` 与工作台抽屉持久化默认金额尺度（精确/万元）、默认时间汇总粒度、是否优先排除退款单及自定义分析习惯，且在默认空配置下保持 0 额外 Token 开销。
+
+### 5. 扩展 Agent MCP 服务与可审计简报导出
+- **双轨 MCP 接入（Streamable HTTP + `stdio`）**：严格保留 RFC §7 默认 `/mcp` 只读三工具接口（`profile_dataset`、`run_dsl_metric`、`list_financial_metrics`），同时提供可选扩展的 7 工具 `/mcp/agent` 端点与独立 `stdio` 入口（`uv run python -m agent_app.api.mcp_stdio`），可直接接入 Claude Desktop / Cursor / Windsurf（新增 `list_session_metrics`、`run_verified_dsl`、带 HITL 安全锁的 `investigate_question` 与 `export_run_brief`）。
+- **零 LLM 可审计分析简报导出**：任意单轮核验报告或多步归因结果均可一键导出确定性 **Markdown** 或离线可打印、防 XSS 转义的 **HTML** 简报（`GET /api/runs/{run_id}/brief?format=markdown|html`），自带 SHA-256 校验指纹且零外部 CDN 依赖。
+
+### 6. Prompt Cache 全链路可观测与 Live-LLM 评测飞轮
+- **标准化遥测聚合**：端到端贯通提供商上报的 `cached_input_tokens` 至 SQLite `model_usage` 与 JSONL Trace，通过 `GET /api/observability/summary` 和增强版 `GET /api/runs/{run_id}/trace`（`metrics_summary`）输出完整运行指标。
+- **工作台「运行观测」面板**：直接在右侧抽屉查看当前会话或全局工作区的成功率、**Prompt Cache 命中率**、整体/单轮/归因 **P50 & P95 耗时**、Token 费用、路由与失败原因分布及最近运行明细。
+- **独立 Live-LLM 交互评测飞轮**：通过 `scripts/eval_interactive_agent.py` 对接真实大模型与锁定 Docker 沙箱，一键跑通 6 项核心交互与 MCP 能力用例并输出 JSON + Markdown Scorecard。
 
 ---
 
@@ -80,18 +96,22 @@
 
 ```mermaid
 flowchart LR
-    UI["React 19 + Vite 工作台<br/>(导入预览 · 交互式 SVG · 证据抽屉)"]
-    API["FastAPI + SSE 服务<br/>(会话运行时 · 预算熔断 · Thin MCP Server)"]
-    GRAPH["LangGraph 状态机编排<br/>(PROFILE → PLAN → CLARIFY / ROUTE → VERIFY → SYNTHESIZE)"]
-    LLM["可选 OpenAI 兼容模型<br/>(Route A 规划 · Route B 代码生成 · 发布后 AI 解读)"]
+    UI["React 19 + Vite 工作台<br/>(导入预览 · 多图表 SVG · 语义/偏好 · 运行观测 · 简报导出)"]
+    MCP["外部 AI 客户端<br/>(Claude Desktop / Cursor 经 /mcp、/mcp/agent 或 stdio)"]
+    API["FastAPI + SSE 服务<br/>(会话运行时 · 预算熔断 · 观测聚合 · 简报导出)"]
+    ORCH["Tool Calling 编排器<br/>(单轮 LangGraph 状态机 + Phase 2 混合多步归因)"]
+    SEM["业务语义层与偏好记忆<br/>(会话指标口径 · 预设包 · 跨会话偏好)"]
+    LLM["OpenAI 兼容大模型<br/>(Tool Calling 规划 · 归因 · 沙箱代码生成 · 发布后解读)"]
     DOCKER["SHA-256 锁定 Docker 沙箱 (agent-sandbox:m1)<br/>(network=none · 只读 rootfs · cap_drop=ALL · UID 10001)"]
     VERIFIER["独立核验与两阶段发布器<br/>(Schema · 不变量 · 源表行键审计 · 不可变产物包)"]
-    STORE["SQLite + 内容寻址快照<br/>(不可变版本 · 运行 Trace · 审计血缘)"]
+    STORE["SQLite + 内容寻址快照<br/>(不可变版本 · Cache 遥测账本 · 运行 Trace · 审计血缘)"]
 
     UI <-->|"HTTP / SSE"| API
-    API --> GRAPH
-    GRAPH -.->|"可选（受预算保护）"| LLM
-    GRAPH -->|"DSL / 已授权 Python / 导入预览"| DOCKER
+    MCP <-->|"FastMCP HTTP / stdio"| API
+    API --> ORCH
+    SEM --> ORCH
+    ORCH -.->|"受预算保护的 Tool Calls"| LLM
+    ORCH -->|"DSL（含 date_trunc）/ 已授权 Python / 导入预览"| DOCKER
     DOCKER --> VERIFIER
     VERIFIER -->|"仅发布通过核验的结果"| STORE
     STORE --> API
@@ -107,24 +127,24 @@ flowchart LR
 
 | 验证维度 | 覆盖范围 | 实测结果 |
 | :--- | :--- | :--- |
-| **离线单元测试** | `tests/unit/`（32 个测试模块：DSL、表格解析、时点防前视披露日绑定、核验器、沙箱策略、API、RAG、MCP、LLM 预算与隔离） | **1,177 项全部通过** |
+| **离线单元测试** | `tests/unit/`（DSL 与 `date_trunc`、表格解析、时点防前视披露日绑定、业务语义层、偏好记忆、简报导出、观测遥测、核验器、沙箱策略、API、RAG、MCP、Tool Calling 与预算隔离） | **1,286 项全部通过** |
 | **24 题基准评测 (`eval-m3` 离线)** | 固定确定性规划器（`M3FixturePlanner`）的离线回归基准（20,120 行零售订单、企业财务、日度净值，L1–L4，含 `21 题 verified_dsl` + `3 题规划期边界判断`） | **24 / 24 通过（100%）** |
 | **幻觉率指标（离线）** | 离线固定规划器 `eval-m3` 的任务级与声明级数值幻觉率 | **0.0% / 0.0%** |
-| **Docker 沙箱安全冒烟** | 真实容器验证：非 root `10001:10001`、断网、只读根文件系统、`cap_drop=ALL`、资源限额与崩溃回收 | **全部闸门通过** |
+| **Docker 沙箱安全与 Route B 集成** | 真实容器验证（`test_docker_profile.py`、`test_docker_sandbox_smoke.py`、`test_m3_route_b_docker.py`）：非 root `10001:10001`、断网、只读 rootfs、`cap_drop=ALL`、限额与崩溃回收 | **19 / 19 全部通过** |
 | **离线密钥零读取隔离** | 进程环境显式设 `AGENT_LLM_ENABLED=false` 时监控仓库 `.env` 打开尝试（含 Chroma 与 FastMCP 启动） | **0 次 `.env` 打开** |
-| **前端单测与构建** | `npm test`（3 项单测）+ `tsc -b && vite build`（严格 TypeScript 类型检查与生产打包） | **通过（0 错误）** |
+| **前端单测与构建** | `npm test`（13 项单测）+ `tsc -b && vite build`（严格 TypeScript 类型检查与生产打包） | **13 / 13 通过（0 错误）** |
 
 ### 真实模型评测（在 CI 之外运行）
 
-后续在同一套 24 题上做了三轮配对实验，对比通用报错与字段级重试反馈。两组均通过 **27/72（37.5%）**。[三轮配对评测](reports/LIVE-EVAL-REPORT.md#9-paired-live-evaluation-of-field-level-feedback-2026-12-05)
-
-为将“真实大模型规划能力”与上述离线固定规划器回归区分评估，我们在本地使用 **`deepseek-flash`**（`thinking=off`、严格守住 RFC `6,000B / 1,800` 上界、真实锁定 Docker 沙箱）独立跑完 24 题单轮实测，并交由冻结 `benchmark/evaluate.py` 原样评分（[完整报告](reports/LIVE-EVAL-REPORT.md)）：
-
-- **单轮 Pass@1**：由基线 **`4 / 24（16.7%）`** 提升至 **`9 / 24（37.5%）`**（修复 DeepSeek `json_object` 包装键与 RFC `6,000B` 多表预算溢出后；`v1` 含解读估算总费用 **$0.043**，约 ¥0.31）。
-- **证据与数值拆解（`v1`）**：**缺证 `0 / 1,071`**（`evidence:*`）、**可匹配数值错值 `0 / 62`**（`wrong_claims`）、另有 **`1,009`** 个已验核数值落在非预期行坐标或输出形态中（涉及 5 题，按冻结 `evaluate.py` 定义题级 `5/24`、声明级 `1,009/1,071`）；执行前校验拒绝了 `33 / 48` 个规划提案，`12` 份生成解读中 `11` 份未通过严格锚定规则。
+1. **Live-LLM 交互评测飞轮（`scripts/eval_interactive_agent.py`，`deepseek-flash` + 锁定 Docker 沙箱）**：
+   - **通过率**：**`6 / 6（100.0%）`**，端到端实测覆盖原生 `date_trunc` 月度趋势、业务语义层联动授权沙箱 Python（`sandbox_audited`）、跨会话偏好记忆、多步自主归因（HITL 拦截未授权 Python）、可审计 MD/HTML 简报导出与 `/mcp/agent` 工具链。
+   - **实测遥测**：**Prompt Cache 命中率 58.1%**（`39,168 / 67,444` 输入 Token），**P50 0.64s / P95 10.98s**，共 21 次调用，总计 **`$0.0299`**（[详细 Scorecard](reports/LIVE-EVAL-REPORT.md#102-live-interactive-agent-eval-flywheel-scriptseval_interactive_agentpy)）。
+2. **24 题商业/财务基准评测（`eval-m3`，`api.deepseek.com` 控制变量 A/B 实测）**：
+   - 重跑 24 题直接定位并修复了 Tool Calling 初期的 **3 个真实线上级 Bug**（提交 `eca3ad7`），使 `deepseek-flash` 单轮 Pass@1 从 **`6 / 24（25.0%）`** 提升至 **`10 / 24（41.7%）`**——显著高于同模型 JSON Mode 对照组 **`7 / 24（29.2%）`**（**+12.5 个百分点**，Prompt Cache 命中率 **77.1%**，调用更少）。
+   - 开启 `deepseek-flash` 深度思考（`AGENT_LLM_DISABLE_THINKING=false`、`max_output_tokens=8192`）进一步达到 **`11 / 24（45.8%）`**（**L1 6/6 全清**、首次零重试过 `L3-05`，Prompt Cache 命中率 **78.5%**）。完整 5 组对比（含 `deepseek-v4-pro` 对比与早期三轮配对实验）见 [reports/LIVE-EVAL-REPORT.md](reports/LIVE-EVAL-REPORT.md#10-post-upgrade-live-evaluations-native-tool-calling-ab--interactive-agent-flywheel-2026-12-06)。
 
 仓库内的架构与评测报告文档：
-- [真实 Live LLM 24 题评测报告](reports/LIVE-EVAL-REPORT.md) — 独立单轮 `deepseek-flash` 实测通过率、`v0 → v1` 实测驱动修复、思考链截断消融、延迟/成本、规则拒绝统计与失败归因
+- [真实 Live LLM 评测报告](reports/LIVE-EVAL-REPORT.md) — Tool Calling 5 组 A/B 对照（`flash` vs `v4-pro`、深度思考消融、Prompt Cache 遥测）、6 题 Live 交互评测 Scorecard 及历史配对实验
 - [开源架构调研对比](01-oss-architecture-benchmark.md) — 工程立项前的架构对标分析
 - [DataPilot 设计 RFC](02-my-agent-rfc.md) — 威胁模型、执行边界、核验协议与 MCP 规范
 - [基准评测规范](benchmark/EVAL-SPEC.md) — 24 题评分标准与幻觉定义
@@ -213,16 +233,22 @@ uv run python -m agent_app.cli serve --host 127.0.0.1 --port 8000
 ```
 > `.env` 已被 `.gitignore` 忽略。在**进程环境**显式设置 `AGENT_LLM_ENABLED=false` 时程序会直接跳过 `.env`（0 次文件打开）；若仅在 `.env` 文件内写入 `AGENT_LLM_ENABLED=false`，程序仍会先读取 `.env` 以检查该开关，随后保持离线模式运行。
 
-### 5. 运行测试与基准评测
+### 5. 运行测试、MCP stdio 与基准评测
 ```bash
-# 离线单元测试（1,177 项，无需启动 Docker）
-uv run pytest tests/unit/ -q
+# 离线单元测试（1,286 项，无需启动 Docker）
+AGENT_LLM_ENABLED=false uv run pytest tests/unit/ -q
 
-# 真实 Docker 沙箱安全与恢复冒烟测试
-uv run pytest tests/integration/test_docker_sandbox_smoke.py -q
+# 真实 Docker 沙箱安全与 Route B 集成测试（19 项）
+uv run pytest tests/integration/test_docker_profile.py tests/integration/test_docker_sandbox_smoke.py tests/integration/test_m3_route_b_docker.py -q
 
-# 运行 24 题 M3 Docker 基准评测
+# 运行 24 题 M3 Docker 基准评测（离线固定规划器回归）
 uv run python -m agent_app.cli eval-m3 --output-dir tmp/eval-m3-run
+
+# 运行 Live-LLM 交互评测飞轮（需配置 .env 且 AGENT_LLM_ENABLED=true）
+uv run python scripts/eval_interactive_agent.py
+
+# 启动独立 MCP stdio 服务（可接入 Claude Desktop / Cursor / Windsurf）
+uv run python -m agent_app.api.mcp_stdio
 ```
 
 ---
@@ -235,21 +261,26 @@ uv run python -m agent_app.cli eval-m3 --output-dir tmp/eval-m3-run
 ├── assets/showcase/                # 工作台高清截图与端到端演示动图
 ├── benchmark/                      # 24 题商业/财务基准数据与评测器（只读红线）
 ├── docker/sandbox/                 # 锁定版 Python 3.13 沙箱镜像、入口脚本与 SHA-256 镜像锁
-├── frontend/                       # React 19 + TypeScript + Vite 工作台
-├── reports/                        # 真实 Live LLM 24 题基准评测报告（LIVE-EVAL-REPORT.md）
+├── frontend/                       # React 19 + TypeScript + Vite 工作台（导入预览、多图表、语义/偏好、运行观测）
+├── reports/                        # 真实 Live LLM 评测报告（LIVE-EVAL-REPORT.md）
+├── scripts/                        # Live 评测脚本（eval_interactive_agent.py、live_eval_m3.py、analyze_live_eval.py）
 ├── src/agent_app/
-│   ├── api/                        # FastAPI 路由、SSE 推送、产物发布、上传校验、FastMCP 服务
-│   ├── dsl/                        # 确定性规划器与基于冻结画像的校验器
-│   ├── graph/                      # LangGraph 状态机（PROFILE → PLAN → EXEC → VERIFY → SYNTHESIZE）
-│   ├── interactive/                # 会话运行时、数据集选项并发锁、澄清/审批中断机制
-│   ├── llm/                        # 可选 OpenAI 兼容模型、Route B 代码生成与发布后解读
+│   ├── api/                        # FastAPI 路由、SSE 推送、产物发布、上传校验、FastMCP（/mcp、/mcp/agent、mcp_stdio）
+│   ├── dsl/                        # 确定性规划器与基于冻结画像的校验器（含 date_trunc）
+│   ├── evals/                      # 独立 Live-LLM 交互评测套件与 Scorecard 渲染器
+│   ├── graph/                      # LangGraph 状态机（PROFILE → PLAN → EXEC → VERIFY → SYNTHESIZE）与 Trace
+│   ├── interactive/                # 会话运行时、Phase 2 混合多步归因、并发锁、澄清/审批中断机制
+│   ├── llm/                        # OpenAI 兼容客户端、Tool Calling 适配、规划器、Route B 代码生成与发布后解读
+│   ├── observability.py            # Prompt Cache 命中率、P50/P95 延迟、Token/费用与失败分类聚合器
 │   ├── rag/                        # 本地 Chroma 指标口径检索与溯源
-│   ├── runtime_core/               # 纯标准库表格解析、画像（v2）与 DSL 执行引擎
+│   ├── runtime_core/               # 纯标准库表格解析、画像（v2）与 DSL 执行引擎（含 date_trunc）
 │   ├── sandbox/                    # Docker 安全策略检查、容器执行器、产物收集与冒烟闸门
+│   ├── semantic/                   # 轻量业务语义层（会话指标口径、预设包）与跨会话偏好记忆
 │   ├── storage/                    # SQLite 状态库、不可变版本摄取与内容寻址快照
+│   ├── synthesize/                 # 零 LLM 结果汇总器与可审计 Markdown/HTML 简报导出器
 │   └── verify/                     # 独立核验器、源表行键审计与原子两阶段发布器
 └── tests/
-    ├── unit/                       # 1,177 项快速离线单元测试
+    ├── unit/                       # 1,286 项快速离线单元测试
     └── integration/                # 真实 Docker 安全、Route B 与 M1–M3 基准门禁测试
 ```
 
