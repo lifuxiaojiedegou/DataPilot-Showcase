@@ -140,6 +140,7 @@ class LlmSettings:
     daily_max_cost_usd: Decimal | None = None
     daily_max_calls: int | None = None
     fallback_demo: bool = False
+    use_tool_calling: bool = True
 
     @property
     def effective_codegen_model(self) -> str:
@@ -211,6 +212,7 @@ class LlmSettings:
             "narrate": self.narrate if self.enabled else False,
             "base_url_host": self.base_url_host if self.enabled else None,
             "has_api_key": bool(self.api_key.strip()),
+            "tool_calling": self.use_tool_calling if self.enabled else False,
         }
 
 
@@ -280,6 +282,7 @@ def load_llm_settings(
         daily_max_cost_usd=daily_max_cost_usd,
         daily_max_calls=daily_max_calls,
         fallback_demo=_parse_bool(merged.get("AGENT_LLM_FALLBACK_DEMO"), False),
+        use_tool_calling=_parse_bool(merged.get("AGENT_LLM_TOOL_CALLING"), True),
     )
     settings.validate()
     return settings

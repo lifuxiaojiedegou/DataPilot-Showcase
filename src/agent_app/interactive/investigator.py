@@ -18,20 +18,54 @@ from agent_app.budget import (
     BudgetGuard,
     ModelCallMetadata,
     bind_call_deadline,
+    consume_model_usage,
     estimate_tokens_upper_bound,
+    get_model_metadata,
 )
-from agent_app.dsl.validator import PlanValidationError, _FORECAST_INTENT, validate_plan
-from agent_app.llm.client import LlmClientError, LlmOutputTruncatedError, LlmResponseFormatError, OpenAICompatibleClient
+from agent_app.dsl.validator import (
+    REGISTERED_PYTHON_INVARIANTS,
+    PlanValidationError,
+    ValidatedPythonIntent,
+    _FORECAST_INTENT,
+    validate_plan,
+    validate_python_intent,
+)
+from agent_app.llm.client import (
+    LlmClientError,
+    LlmCompatRetryError,
+    LlmOutputTruncatedError,
+    LlmResponseFormatError,
+    OpenAICompatibleClient,
+)
 from agent_app.llm.config import LlmSettings, build_budget_config
+from agent_app.llm.planner import _SYSTEM_PROMPT_DSL, _SYSTEM_PROMPT_PYTHON_SUFFIX, parse_plan_proposal
+from agent_app.llm.tools import (
+    build_investigator_tools,
+    format_assistant_tool_call_message,
+    format_tool_result_message,
+    tool_call_to_investigator_action,
+)
+from agent_app.planner.base import CodegenProvider
 from agent_app.planner.service import safe_plan_feedback
-from agent_app.llm.planner import _SYSTEM_PROMPT_DSL, parse_plan_proposal
 from agent_app.sandbox.dsl_runner import DslRunnerError, run_dsl_plan
 from agent_app.sandbox.executor import SandboxExecutor
 from agent_app.sandbox.profile_runner import ProfileExecutionError, project_columns_for_plan, run_profile_dataset
-from agent_app.schemas import Context, Failure, PlanOut, ProfileOut
+from agent_app.sandbox.python_check import PythonShapeError, check_python_candidate
+from agent_app.sandbox.python_runner import PythonRunnerError, make_failure, run_python_candidate
+from agent_app.schemas import (
+    Candidate,
+    CodegenIn,
+    Context,
+    Failure,
+    HealIn,
+    PlanOut,
+    ProfileOut,
+    PythonIntent,
+)
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import DatasetRecord
 from agent_app.synthesize.templates import _render_filter
+from agent_app.verify.verifier import VerificationError, verify_and_publish_python
 
 from .guidance import is_guidance_question
 from .refinement import filter_followup_values
@@ -66,8 +100,17 @@ _INVESTIGATOR_SYSTEM_PROMPT = (
 
 _SYNTHESIS_ONLY_NOTE = (
     "You have reached the maximum number of verified query steps. "
-    'You MUST now return {"action":"conclude",...} in crisp, natural Chinese business prose synthesizing ONLY the verified step outputs and host-computed verified_comparisons above. '
+    'You MUST now conclude (call conclude_investigation or return {"action":"conclude",...}) in crisp, natural Chinese business prose synthesizing ONLY the verified step outputs and host-computed verified_comparisons above. '
     "Never dump raw column aliases or filter expressions, and never invent any unverified number."
+)
+
+_INVESTIGATOR_PYTHON_GUIDE = (
+    "\n\nSandbox Python step rules (run_python_step):\n"
+    "- Prefer run_dsl_step whenever standard sum/avg/count/min/max/filter/group_by suffices.\n"
+    "- Call run_python_step ONLY when a step genuinely needs outside-DSL math such as gross margin %, refund rate %, "
+    "category share %, derived ratios, or multi-metric formulas. Result kind must be 'scalar' or 'table' (not chart), "
+    "source=<dataset_id>, and invariants chosen from python_invariants (NEVER use bounded_0_1 on 0..100% fields).\n"
+    + _SYSTEM_PROMPT_PYTHON_SUFFIX
 )
 
 
@@ -91,6 +134,7 @@ class InvestigationOutcome:
     container_triggered: bool = False
     model_call_count: int = 0
     dsl_run_count: int = 0
+    python_run_count: int = 0
     plan_retry_count: int = 0
     published_path: Path | None = None
 
@@ -225,16 +269,31 @@ def _humanize_basis(plan: PlanOut, col_labels: Mapping[str, str]) -> str:
     return f"筛选：{filter_text}；分组：{group_text}"
 
 
+def _humanize_python_basis(intent: PythonIntent, col_labels: Mapping[str, str]) -> str:
+    parts: list[str] = ["沙箱 Python 审计"]
+    filters = [_render_filter(f, col_labels) for f in intent.basis_card.filters]
+    if filters:
+        parts.append(f"筛选：{'，'.join(filters)}")
+    if intent.basis_card.denominator:
+        parts.append(f"分母：{intent.basis_card.denominator}")
+    if intent.invariants:
+        parts.append(f"核验不变量：{'、'.join(intent.invariants)}")
+    return " · ".join(parts)
+
+
 def _extract_step_outputs(
-    plan: PlanOut,
+    plan: PlanOut | PythonIntent,
     outputs: Mapping[str, Any],
     col_labels: Mapping[str, str],
 ) -> tuple[str, list[dict[str, object]], list[str], list[dict[str, object]], dict[str, str], int]:
     result_raw = outputs.get("result.json")
     result_doc = json.loads(result_raw.data.decode("utf-8")) if result_raw is not None else {}
-    out_summary = result_doc.get("output") if isinstance(result_doc, dict) else {}
-    if not isinstance(out_summary, dict):
-        out_summary = {}
+    if isinstance(result_doc, dict) and isinstance(result_doc.get("output"), dict):
+        out_summary = result_doc["output"]
+    elif isinstance(result_doc, dict) and isinstance(result_doc.get("summary"), dict):
+        out_summary = result_doc["summary"]
+    else:
+        out_summary = result_doc if isinstance(result_doc, dict) else {}
 
     if out_summary.get("status") == "empty" or result_doc.get("status") == "empty":
         return "empty", [], [], [], {}, 0
@@ -778,11 +837,15 @@ def _ground_conclusion(
     ][:6]
     next_questions = _filter_schema_grounded_questions(draft.get("next_questions") or [], profiles)
 
+    verification_level = (
+        "sandbox_audited" if any(step.route == "python" for step in steps) else "verified_dsl"
+    )
     return InvestigationReport(
         goal=question[:256],
         headline=headline,
         summary=summary,
         grounded=True,
+        verification_level=verification_level,
         findings=grounded_findings,
         caveats=caveats,
         steps=list(steps),
@@ -813,6 +876,204 @@ def _format_step_observation(step: InvestigationStepResult) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
+def _execute_python_investigation_step(
+    *,
+    executor: SandboxExecutor,
+    store: RunStore,
+    image_id: str,
+    session_id: str,
+    step_run_id: str,
+    step_index: int,
+    step_title: str,
+    step_rationale: str,
+    validated_intent: ValidatedPythonIntent,
+    profiles: Mapping[str, ProfileOut],
+    dataset_records: Sequence[DatasetRecord],
+    inputs_root: Path | None,
+    step_published_root: Path,
+    codegen_provider: CodegenProvider,
+    authorized_python_approvals: frozenset[str],
+    col_labels: Mapping[str, str],
+    guard: BudgetGuard | None,
+    deadline_monotonic: float | None,
+    remaining_ms: Callable[[], int],
+    max_heals: int = 1,
+) -> tuple[InvestigationStepResult, bool, int, int]:
+    """Run one validated Route B Python step with up to `max_heals` self-heal retries."""
+    step_started = monotonic()
+    container_triggered = False
+    model_calls = 0
+    python_runs = 0
+    attempts: list[dict[str, object]] = []
+    previous_candidate: Candidate | None = None
+    last_failure: Failure | None = None
+
+    for heal_idx in range(max_heals + 1):
+        attempt_num = heal_idx + 1
+        stage = "SELF_HEAL" if heal_idx > 0 else "CODEGEN"
+        ctx = Context(
+            run_id=step_run_id,
+            datasets=[record.dataset for record in dataset_records],
+            policy_id="m1",
+            remaining_ms=max(1000, remaining_ms()),
+            plan_retry_count=0,
+            heal_count=heal_idx,
+        )
+        if heal_idx == 0:
+            request: CodegenIn | HealIn = CodegenIn(
+                ctx=ctx, plan=validated_intent.intent, sdk_version="sandbox_py_v1",
+            )
+        else:
+            assert last_failure is not None
+            request = HealIn(
+                ctx=ctx,
+                plan=validated_intent.intent,
+                previous_candidate=previous_candidate,
+                failure=last_failure,
+            )
+
+        meta = get_model_metadata(codegen_provider, stage)
+        reservation = None
+        if guard is not None:
+            reservation = guard.reserve_call(
+                stage=stage,
+                route="python",
+                metadata=meta,
+                estimated_input_tokens=estimate_tokens_upper_bound(request.model_dump_json()),
+            )
+        call_status = "failed"
+        call_meta = meta
+        try:
+            with bind_call_deadline(deadline_monotonic):
+                proposal = (
+                    codegen_provider.generate_code(request)
+                    if isinstance(request, CodegenIn)
+                    else codegen_provider.heal_code(request)
+                )
+            model_calls += 1
+            call_meta = consume_model_usage(codegen_provider, meta)
+            call_status = "succeeded"
+        except BudgetExhaustedError as exc:
+            last_failure = make_failure(exc.code, stage, exc.hint)
+            break
+        except Exception as exc:
+            last_failure = make_failure("PROVIDER_ERROR", stage, f"Codegen failed: {type(exc).__name__}")
+            attempts.append({"attempt": attempt_num, "stage": stage, "error_code": last_failure.code})
+            continue
+        finally:
+            if guard is not None and reservation is not None:
+                guard.finalize_call(reservation, metadata=call_meta, status=call_status)
+
+        try:
+            candidate = Candidate.model_validate(
+                proposal.model_dump() if isinstance(proposal, Candidate) else proposal
+            )
+            previous_candidate = candidate
+            checked = check_python_candidate(candidate)
+        except PythonShapeError as exc:
+            last_failure = make_failure(exc.code, "CODEGEN", exc.hint)
+            attempts.append({"attempt": attempt_num, "stage": "CODEGEN", "error_code": exc.code})
+            continue
+        except Exception:
+            last_failure = make_failure("SCHEMA_INVALID", "CODEGEN", "Invalid Python candidate")
+            attempts.append({"attempt": attempt_num, "stage": "CODEGEN", "error_code": "SCHEMA_INVALID"})
+            continue
+
+        try:
+            py_outcome = run_python_candidate(
+                executor,
+                store,
+                image_id,
+                session_id=session_id,
+                ctx=ctx,
+                validated=validated_intent,
+                profiles=profiles,
+                candidate=candidate,
+                checked=checked,
+                attempt=attempt_num,
+                dataset_records=dataset_records,
+                inputs_root=inputs_root,
+                authorized_python_approvals=authorized_python_approvals,
+                deadline_monotonic=deadline_monotonic,
+            )
+            container_triggered = True
+            python_runs += 1
+        except PythonRunnerError as exc:
+            container_triggered = container_triggered or exc.container_triggered
+            if exc.container_triggered:
+                python_runs += 1
+            last_failure = Failure(code=exc.code, hint=exc.hint, digest=exc.error_fingerprint)
+            attempts.append({"attempt": attempt_num, "stage": "SANDBOX_RUN", "error_code": exc.code})
+            if not exc.retriable:
+                break
+            continue
+
+        try:
+            bundle = verify_and_publish_python(
+                py_outcome,
+                validated=validated_intent,
+                dataset_records=dataset_records,
+                inputs_root=inputs_root,
+                published_root=step_published_root,
+                store=store,
+                attempt_logs=attempts,
+                executor=executor,
+                image_id=image_id,
+                deadline_monotonic=deadline_monotonic,
+                profiles=profiles,
+                commit_publication=False,
+            )
+            if store.get_run(step_run_id) is not None:
+                store.finish_run(step_run_id, "SUCCEEDED")
+            out_kind, metrics, t_cols, t_rows, t_units, row_cnt = _extract_step_outputs(
+                validated_intent.intent, py_outcome.outputs, col_labels,
+            )
+            step_status = "empty" if out_kind == "empty" else "completed"
+            return (
+                InvestigationStepResult(
+                    step_index=step_index,
+                    title=step_title,
+                    rationale=step_rationale,
+                    status=step_status,
+                    route="python",
+                    verification_level="sandbox_audited",
+                    basis_text=_humanize_python_basis(validated_intent.intent, col_labels),
+                    plan_sha256=bundle.manifest.plan_sha256,
+                    output_kind=out_kind,
+                    metrics=metrics,
+                    table_columns=t_cols,
+                    table_rows=t_rows,
+                    table_units=t_units,
+                    row_count=row_cnt,
+                    elapsed_ms=max(1, int((monotonic() - step_started) * 1000)),
+                ),
+                container_triggered,
+                model_calls,
+                python_runs,
+            )
+        except VerificationError as exc:
+            last_failure = make_failure(exc.code, "VERIFY", exc.hint)
+            attempts.append({"attempt": attempt_num, "stage": "VERIFY", "error_code": exc.code})
+            continue
+
+    return (
+        InvestigationStepResult(
+            step_index=step_index,
+            title=step_title,
+            rationale=step_rationale,
+            status="failed",
+            route="python",
+            verification_level="sandbox_audited",
+            basis_text=_humanize_python_basis(validated_intent.intent, col_labels),
+            elapsed_ms=max(1, int((monotonic() - step_started) * 1000)),
+            error_code=last_failure.code if last_failure is not None else "EXEC_ERROR",
+        ),
+        container_triggered,
+        model_calls,
+        python_runs,
+    )
+
+
 def run_investigation(
     *,
     executor: SandboxExecutor,
@@ -832,15 +1093,24 @@ def run_investigation(
     cancel: Event | None = None,
     deadline_monotonic: float | None = None,
     max_steps: int = _MAX_STEPS,
-    step_proposer: Callable[[list[dict[str, str]], int], dict[str, Any]] | None = None,
+    step_proposer: Callable[[list[dict[str, Any]], int], dict[str, Any]] | None = None,
+    codegen_provider: CodegenProvider | None = None,
+    authorized_python_approvals: frozenset[str] = frozenset(),
 ) -> InvestigationOutcome:
-    """Execute a bounded multi-step verified-DSL investigation loop."""
+    """Execute a bounded multi-step investigation loop over verified DSL and authorized Python steps."""
     started = monotonic()
     emit = stage_event or (lambda *_args: None)
     container_triggered = False
     model_call_count = 0
     dsl_run_count = 0
+    python_run_count = 0
     plan_retry_count = 0
+    python_capable = codegen_provider is not None or bool(authorized_python_approvals)
+    use_tools = (
+        step_proposer is None
+        and llm_settings is not None
+        and llm_settings.use_tool_calling
+    )
 
     def _cancelled() -> bool:
         return cancel is not None and cancel.is_set()
@@ -856,7 +1126,11 @@ def run_investigation(
     try:
         for record in dataset_records:
             if _cancelled():
-                return InvestigationOutcome(run_id=run_id, failure=Failure(code="CANCELLED", hint="Run cancelled"), failure_stage="PROFILE")
+                return InvestigationOutcome(
+                    run_id=run_id,
+                    failure=make_failure("CANCELLED", "PROFILE", "Run cancelled"),
+                    failure_stage="PROFILE",
+                )
             prof_res = run_profile_dataset(
                 executor, store, image_id, session_id=session_id,
                 dataset_id=record.dataset_id, dataset_version=record.version,
@@ -868,7 +1142,7 @@ def run_investigation(
         emit("PROFILE", "exit", "failed", {"reason_code": exc.code})
         return InvestigationOutcome(
             run_id=run_id,
-            failure=Failure(code=exc.code, hint=str(exc)),
+            failure=make_failure(exc.code, "PROFILE", str(exc)),
             failure_stage="PROFILE",
             container_triggered=container_triggered,
         )
@@ -929,7 +1203,12 @@ def run_investigation(
     guard = BudgetGuard(store, run_id=run_id, config=effective_budget) if effective_budget is not None else None
     model_alias = llm_settings.model if llm_settings is not None else "offline-investigator"
 
-    def _call_model(messages: list[dict[str, str]], call_index: int) -> dict[str, Any]:
+    def _call_model(
+        messages: list[dict[str, Any]],
+        call_index: int,
+        *,
+        force_conclude: bool = False,
+    ) -> dict[str, Any]:
         nonlocal model_call_count
         if _cancelled():
             raise RuntimeError("CANCELLED")
@@ -938,51 +1217,80 @@ def run_investigation(
             return step_proposer(messages, call_index)
         if llm_client is None or llm_settings is None:
             raise RuntimeError("Live LLM client is not configured for investigation")
+        tools = build_investigator_tools(allow_python=python_capable) if use_tools else None
+        tool_choice: str | dict[str, Any] | None = None
+        if tools is not None:
+            tool_choice = (
+                {"type": "function", "function": {"name": "conclude_investigation"}}
+                if force_conclude
+                else "required"
+            )
         serialized = json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
         metadata = ModelCallMetadata(
             provider=llm_settings.provider_name,
             model_alias=llm_settings.model,
-            prompt_version="llm_investigate_v1",
+            prompt_version="llm_investigate_v2" if use_tools else "llm_investigate_v1",
             schema_version="rfc_0_2",
             max_output_tokens=llm_settings.max_output_tokens,
             usage_source="estimated",
         )
-        reservation = None
-        if guard is not None:
-            reservation = guard.reserve_call(
-                stage="PLAN",
-                route="dsl",
-                metadata=metadata,
-                estimated_input_tokens=estimate_tokens_upper_bound(serialized),
-            )
-        call_status = "failed"
-        call_meta = metadata
-        try:
-            with bind_call_deadline(deadline_monotonic):
-                response = llm_client.chat(
-                    messages,
-                    model=llm_settings.model,
-                    max_tokens=llm_settings.max_output_tokens,
-                    json_mode=True,
+        for _compat_attempt in range(2):
+            reservation = None
+            if guard is not None:
+                reservation = guard.reserve_call(
+                    stage="PLAN",
+                    route="dsl",
+                    metadata=metadata,
+                    estimated_input_tokens=estimate_tokens_upper_bound(serialized),
                 )
-            model_call_count += 1
-            if response.usage is not None and response.usage.is_observed:
-                call_meta = ModelCallMetadata(
-                    provider=metadata.provider,
-                    model_alias=metadata.model_alias,
-                    prompt_version=metadata.prompt_version,
-                    schema_version=metadata.schema_version,
-                    max_output_tokens=metadata.max_output_tokens,
-                    input_tokens=response.usage.prompt_tokens,
-                    output_tokens=response.usage.completion_tokens,
-                    usage_source="provider",
-                )
-            payload = response.json_object()
-            call_status = "succeeded"
-            return payload
-        finally:
-            if guard is not None and reservation is not None:
-                guard.finalize_call(reservation, metadata=call_meta, status=call_status)
+            call_status = "failed"
+            call_meta = metadata
+            try:
+                with bind_call_deadline(deadline_monotonic):
+                    response = llm_client.chat(
+                        messages,
+                        model=llm_settings.model,
+                        max_tokens=llm_settings.max_output_tokens,
+                        json_mode=True,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        parallel_tool_calls=False if tools is not None else None,
+                    )
+                model_call_count += 1
+                if response.usage is not None and response.usage.is_observed:
+                    call_meta = ModelCallMetadata(
+                        provider=metadata.provider,
+                        model_alias=metadata.model_alias,
+                        prompt_version=metadata.prompt_version,
+                        schema_version=metadata.schema_version,
+                        max_output_tokens=metadata.max_output_tokens,
+                        input_tokens=response.usage.prompt_tokens,
+                        output_tokens=response.usage.completion_tokens,
+                        usage_source="provider",
+                    )
+                if response.tool_calls:
+                    payload = tool_call_to_investigator_action(
+                        response.tool_calls[0], finish_reason=response.finish_reason,
+                    )
+                else:
+                    payload = response.json_object()
+                call_status = "succeeded"
+                return payload
+            except LlmCompatRetryError:
+                if _compat_attempt == 0:
+                    continue
+                raise
+            finally:
+                if guard is not None and reservation is not None:
+                    guard.finalize_call(reservation, metadata=call_meta, status=call_status)
+        raise LlmClientError("Exhausted compatibility retries for investigation model call")
+
+    system_prompt = (
+        _INVESTIGATOR_SYSTEM_PROMPT + _INVESTIGATOR_PYTHON_GUIDE
+        if python_capable
+        else _INVESTIGATOR_SYSTEM_PROMPT
+    )
+    step_tool_calls: list[tuple[str, str, dict[str, Any]]] = []
 
     def _build_messages(
         *,
@@ -990,16 +1298,71 @@ def run_investigation(
         executed_steps: Sequence[InvestigationStepResult],
         retry_feedback: str | None = None,
         force_conclude: bool = False,
-    ) -> list[dict[str, str]]:
-        messages: list[dict[str, str]] = [{"role": "system", "content": _INVESTIGATOR_SYSTEM_PROMPT}]
+    ) -> list[dict[str, Any]]:
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for turn in recent_turns[-3:]:
             messages.append({"role": "user", "content": turn.question})
             messages.append({"role": "assistant", "content": turn.summary or turn.status})
+
+        comparisons = _compute_verified_comparisons(executed_steps)
+
+        if use_tools:
+            initial_state: dict[str, Any] = {
+                "question": question,
+                "datasets": datasets_meta,
+                "max_steps": max_steps,
+                "python_authorized": bool(authorized_python_approvals),
+            }
+            if columns_meta is not None:
+                initial_state["available_columns"] = columns_meta
+            if python_capable:
+                initial_state["python_invariants"] = list(REGISTERED_PYTHON_INVARIANTS)
+                if authorized_python_approvals:
+                    initial_state["python_approval_id"] = sorted(authorized_python_approvals)[0]
+                else:
+                    initial_state["python_approval_id"] = "python_approval_required"
+            messages.append({"role": "user", "content": json.dumps(initial_state, ensure_ascii=False, separators=(",", ":"))})
+            for idx, prev in enumerate(executed_steps):
+                call_id, tool_name, call_args = (
+                    step_tool_calls[idx]
+                    if idx < len(step_tool_calls)
+                    else (
+                        f"call_step_{prev.step_index}",
+                        "run_python_step" if prev.route == "python" else "run_dsl_step",
+                        {"title": prev.title, "rationale": prev.rationale},
+                    )
+                )
+                messages.append(format_assistant_tool_call_message(call_id, tool_name, call_args))
+                obs = _format_step_observation(prev)
+                if idx == len(executed_steps) - 1 and comparisons.notes:
+                    obs_doc = json.loads(obs)
+                    obs_doc["verified_comparisons"] = list(comparisons.notes)
+                    obs = json.dumps(obs_doc, ensure_ascii=False, separators=(",", ":"))
+                messages.append(format_tool_result_message(call_id, obs))
+            if force_conclude or retry_feedback:
+                follow: dict[str, Any] = {
+                    "step_index": step_index,
+                    "completed_steps": len([s for s in executed_steps if s.status != "failed"]),
+                }
+                if comparisons.notes:
+                    follow["verified_comparisons"] = list(comparisons.notes)
+                if force_conclude:
+                    follow["instruction"] = _SYNTHESIS_ONLY_NOTE
+                if retry_feedback:
+                    follow["retry_feedback"] = retry_feedback
+                messages.append({"role": "user", "content": json.dumps(follow, ensure_ascii=False, separators=(",", ":"))})
+            return messages
+
         for prev in executed_steps:
             messages.append({
                 "role": "assistant",
                 "content": json.dumps(
-                    {"action": "query", "step_index": prev.step_index, "title": prev.title, "rationale": prev.rationale},
+                    {
+                        "action": "python" if prev.route == "python" else "query",
+                        "step_index": prev.step_index,
+                        "title": prev.title,
+                        "rationale": prev.rationale,
+                    },
                     ensure_ascii=False, separators=(",", ":"),
                 ),
             })
@@ -1013,7 +1376,14 @@ def run_investigation(
         }
         if columns_meta is not None:
             state_payload["available_columns"] = columns_meta
-        comparisons = _compute_verified_comparisons(executed_steps)
+        if python_capable:
+            state_payload["python_invariants"] = list(REGISTERED_PYTHON_INVARIANTS)
+            state_payload["python_authorized"] = bool(authorized_python_approvals)
+            state_payload["python_approval_id"] = (
+                sorted(authorized_python_approvals)[0]
+                if authorized_python_approvals
+                else "python_approval_required"
+            )
         if comparisons.notes:
             state_payload["verified_comparisons"] = list(comparisons.notes)
         if force_conclude:
@@ -1030,17 +1400,21 @@ def run_investigation(
     for step_index in range(1, max_steps + 1):
         if _cancelled():
             return InvestigationOutcome(
-                run_id=run_id, failure=Failure(code="CANCELLED", hint="Run cancelled"),
+                run_id=run_id, failure=make_failure("CANCELLED", "INVESTIGATE", "Run cancelled"),
                 failure_stage="INVESTIGATE", container_triggered=container_triggered,
-                model_call_count=model_call_count, dsl_run_count=dsl_run_count, plan_retry_count=plan_retry_count,
+                model_call_count=model_call_count, dsl_run_count=dsl_run_count,
+                python_run_count=python_run_count, plan_retry_count=plan_retry_count,
             )
         if _remaining_ms() <= 0:
             break
 
         retry_feedback: str | None = None
         step_plan: PlanOut | None = None
+        step_python_intent: ValidatedPythonIntent | None = None
         step_title = f"分析步骤 {step_index}"
         step_rationale = "验证关键驱动因素"
+        step_call_id = f"call_step_{step_index}"
+        step_tool_name = "run_dsl_step"
         validated_plan = None
 
         step_run_id = f"inv_{run_id[-12:]}_{step_index}"
@@ -1055,36 +1429,107 @@ def run_investigation(
                     break
                 emit("INVESTIGATE", "exit", "failed", {"reason_code": "BUDGET_EXHAUSTED"})
                 return InvestigationOutcome(
-                    run_id=run_id, failure=Failure(code="BUDGET_EXHAUSTED", hint=str(exc)),
+                    run_id=run_id, failure=make_failure("BUDGET_EXHAUSTED", "INVESTIGATE", str(exc)),
                     failure_stage="INVESTIGATE", container_triggered=container_triggered,
-                    model_call_count=model_call_count, dsl_run_count=dsl_run_count, plan_retry_count=plan_retry_count,
+                    model_call_count=model_call_count, dsl_run_count=dsl_run_count,
+                    python_run_count=python_run_count, plan_retry_count=plan_retry_count,
                 )
             except (LlmClientError, LlmOutputTruncatedError, LlmResponseFormatError) as exc:
-                retry_feedback = f"Invalid JSON response: {exc}. Return one compact valid JSON object."
+                retry_feedback = f"Invalid tool/JSON response: {exc}. Call one valid tool with compact JSON arguments."
                 plan_retry_count += 1
                 continue
             except RuntimeError as exc:
                 if str(exc) == "CANCELLED":
                     return InvestigationOutcome(
-                        run_id=run_id, failure=Failure(code="CANCELLED", hint="Run cancelled"),
+                        run_id=run_id, failure=make_failure("CANCELLED", "INVESTIGATE", "Run cancelled"),
                         failure_stage="INVESTIGATE", container_triggered=container_triggered,
-                        model_call_count=model_call_count, dsl_run_count=dsl_run_count, plan_retry_count=plan_retry_count,
+                        model_call_count=model_call_count, dsl_run_count=dsl_run_count,
+                        python_run_count=python_run_count, plan_retry_count=plan_retry_count,
                     )
                 emit("INVESTIGATE", "exit", "failed", {"reason_code": "INFRA_ERROR"})
                 return InvestigationOutcome(
-                    run_id=run_id, failure=Failure(code="INFRA_ERROR", hint=str(exc)),
+                    run_id=run_id, failure=make_failure("INFRA_ERROR", "INVESTIGATE", str(exc)),
                     failure_stage="INVESTIGATE", container_triggered=container_triggered,
-                    model_call_count=model_call_count, dsl_run_count=dsl_run_count, plan_retry_count=plan_retry_count,
+                    model_call_count=model_call_count, dsl_run_count=dsl_run_count,
+                    python_run_count=python_run_count, plan_retry_count=plan_retry_count,
                 )
 
             action = proposal.get("action")
+            if isinstance(proposal.get("_tool_call_id"), str) and proposal["_tool_call_id"]:
+                step_call_id = proposal["_tool_call_id"]
+            if isinstance(proposal.get("_tool_name"), str) and proposal["_tool_name"]:
+                step_tool_name = proposal["_tool_name"]
+
             if action == "conclude":
                 if any(s.status != "failed" for s in executed_steps):
                     conclusion_draft = proposal
                     break
-                retry_feedback = 'You must run at least 1 verified {"action":"query",...} step before concluding.'
+                retry_feedback = "You must run at least 1 verified query step before concluding."
                 plan_retry_count += 1
                 continue
+
+            if action == "python":
+                if not python_capable or codegen_provider is None:
+                    retry_feedback = "Sandbox Python is unavailable in this mode; use run_dsl_step instead."
+                    plan_retry_count += 1
+                    continue
+                if not authorized_python_approvals:
+                    emit("INVESTIGATE", "exit", "failed", {"reason_code": "POLICY_DENIED"})
+                    return InvestigationOutcome(
+                        run_id=run_id,
+                        failure=make_failure(
+                            "POLICY_DENIED",
+                            "INVESTIGATE",
+                            "Python route requires explicit run-bound approval",
+                        ),
+                        failure_stage="INVESTIGATE",
+                        container_triggered=container_triggered,
+                        model_call_count=model_call_count,
+                        dsl_run_count=dsl_run_count,
+                        python_run_count=python_run_count,
+                        plan_retry_count=plan_retry_count,
+                    )
+                raw_intent = proposal.get("intent")
+                if not isinstance(raw_intent, dict):
+                    retry_feedback = "run_python_step requires an 'intent' object with route='python', goal, outside_dsl_reason, approval_id, result, basis_card, invariants."
+                    plan_retry_count += 1
+                    continue
+                step_title = str(proposal.get("title") or step_title).strip()[:160] or f"分析步骤 {step_index}"
+                step_rationale = str(proposal.get("rationale") or step_rationale).strip()[:320] or "在沙箱 Python 中计算衍生指标"
+                step_tool_name = "run_python_step"
+                approval_id = sorted(authorized_python_approvals)[0]
+                intent_copy = {**raw_intent, "route": "python", "approval_id": approval_id}
+                try:
+                    parsed_py, _ = parse_plan_proposal(
+                        intent_copy, approval_id=approval_id, allow_table_overview=True,
+                    )
+                    if not isinstance(parsed_py, PythonIntent):
+                        raise PlanValidationError("SCHEMA_INVALID", "run_python_step requires a valid route='python' intent")
+                    if parsed_py.result.kind not in {"scalar", "table"}:
+                        raise PlanValidationError("SCHEMA_INVALID", "Investigation Python steps must return kind='scalar' or 'table'")
+                    ctx = Context(
+                        run_id=step_run_id,
+                        datasets=[record.dataset for record in dataset_records],
+                        policy_id="m1",
+                        remaining_ms=max(1000, _remaining_ms()),
+                        plan_retry_count=attempt,
+                        heal_count=0,
+                    )
+                    step_python_intent = validate_python_intent(
+                        parsed_py,
+                        ctx=ctx,
+                        profiles=profiles,
+                        authorized_python_approvals=authorized_python_approvals,
+                    )
+                    break
+                except PlanValidationError as exc:
+                    retry_feedback = (
+                        safe_plan_feedback(exc.code, detail=exc.feedback)
+                        if exc.feedback is not None
+                        else f"{exc.code}: {exc.hint}"
+                    )
+                    plan_retry_count += 1
+                    continue
 
             if action != "query" or not isinstance(proposal.get("plan"), dict):
                 retry_feedback = 'Return {"action":"query","title":"...","rationale":"...","plan":{...}} or {"action":"conclude",...}.'
@@ -1093,6 +1538,7 @@ def run_investigation(
 
             step_title = str(proposal.get("title") or step_title).strip()[:160] or f"分析步骤 {step_index}"
             step_rationale = str(proposal.get("rationale") or step_rationale).strip()[:320] or "验证关键维度贡献"
+            step_tool_name = "run_dsl_step"
             raw_plan = dict(proposal["plan"])
             try:
                 parsed, _ = parse_plan_proposal(raw_plan, allow_table_overview=True)
@@ -1122,6 +1568,48 @@ def run_investigation(
         if conclusion_draft is not None:
             break
 
+        if step_python_intent is not None and codegen_provider is not None:
+            emit("INVESTIGATE", "step_start", "running", {
+                "step_index": step_index,
+                "max_steps": max_steps,
+                "title": step_title,
+                "rationale": step_rationale,
+                "route": "python",
+            })
+            step_result, step_container, step_model_calls, step_py_runs = _execute_python_investigation_step(
+                executor=executor,
+                store=store,
+                image_id=image_id,
+                session_id=session_id,
+                step_run_id=step_run_id,
+                step_index=step_index,
+                step_title=step_title,
+                step_rationale=step_rationale,
+                validated_intent=step_python_intent,
+                profiles=profiles,
+                dataset_records=dataset_records,
+                inputs_root=inputs_root,
+                step_published_root=published_root / "_inv_steps",
+                codegen_provider=codegen_provider,
+                authorized_python_approvals=authorized_python_approvals,
+                col_labels=col_labels,
+                guard=guard,
+                deadline_monotonic=deadline_monotonic,
+                remaining_ms=_remaining_ms,
+            )
+            container_triggered = container_triggered or step_container
+            model_call_count += step_model_calls
+            python_run_count += step_py_runs
+            executed_steps.append(step_result)
+            step_tool_calls.append((step_call_id, step_tool_name, {"title": step_title, "rationale": step_rationale}))
+            emit(
+                "INVESTIGATE",
+                "step_done",
+                "completed" if step_result.status != "failed" else "failed",
+                step_result.model_dump(mode="json"),
+            )
+            continue
+
         if step_plan is None or validated_plan is None:
             failed_step = InvestigationStepResult(
                 step_index=step_index,
@@ -1132,12 +1620,17 @@ def run_investigation(
                 error_code="SCHEMA_INVALID",
             )
             executed_steps.append(failed_step)
+            step_tool_calls.append((step_call_id, step_tool_name, {"title": step_title, "rationale": step_rationale}))
             emit("INVESTIGATE", "step_done", "failed", failed_step.model_dump(mode="json"))
             continue
 
         # Execute verified DSL step in locked Docker sandbox!
         emit("INVESTIGATE", "step_start", "running", {
-            "step_index": step_index, "max_steps": max_steps, "title": step_title, "rationale": step_rationale,
+            "step_index": step_index,
+            "max_steps": max_steps,
+            "title": step_title,
+            "rationale": step_rationale,
+            "route": "dsl",
         })
         step_started = monotonic()
         try:
@@ -1167,6 +1660,8 @@ def run_investigation(
                 title=step_title,
                 rationale=step_rationale,
                 status=step_status,
+                route="dsl",
+                verification_level="verified_dsl",
                 basis_text=_humanize_basis(step_plan, col_labels),
                 plan_sha256=dsl_res.plan_sha256,
                 output_kind=out_kind,
@@ -1184,11 +1679,14 @@ def run_investigation(
                 title=step_title,
                 rationale=step_rationale,
                 status="failed",
+                route="dsl",
+                verification_level="verified_dsl",
                 basis_text=_humanize_basis(step_plan, col_labels),
                 elapsed_ms=max(1, int((monotonic() - step_started) * 1000)),
                 error_code=exc.code,
             )
         executed_steps.append(step_result)
+        step_tool_calls.append((step_call_id, step_tool_name, {"title": step_title, "rationale": step_rationale}))
         emit("INVESTIGATE", "step_done", "completed" if step_result.status != "failed" else "failed", step_result.model_dump(mode="json"))
 
     succeeded_steps = [s for s in executed_steps if s.status != "failed"]
@@ -1196,11 +1694,12 @@ def run_investigation(
         emit("INVESTIGATE", "exit", "failed", {"reason_code": "EXEC_ERROR"})
         return InvestigationOutcome(
             run_id=run_id,
-            failure=Failure(code="EXEC_ERROR", hint="多步归因分析未能产出已验核步骤，请尝试更具体的指标或时间范围"),
+            failure=make_failure("EXEC_ERROR", "INVESTIGATE", "多步归因分析未能产出已验核步骤，请尝试更具体的指标或时间范围"),
             failure_stage="INVESTIGATE",
             container_triggered=container_triggered,
             model_call_count=model_call_count,
             dsl_run_count=dsl_run_count,
+            python_run_count=python_run_count,
             plan_retry_count=plan_retry_count,
         )
 
@@ -1211,7 +1710,7 @@ def run_investigation(
             synth_msgs = _build_messages(
                 step_index=len(executed_steps) + 1, executed_steps=executed_steps, force_conclude=True,
             )
-            candidate = _call_model(synth_msgs, 99)
+            candidate = _call_model(synth_msgs, 99, force_conclude=True)
             if isinstance(candidate, dict) and (candidate.get("action") == "conclude" or "summary" in candidate):
                 conclusion_draft = candidate
         except Exception:
@@ -1256,6 +1755,7 @@ def run_investigation(
         container_triggered=container_triggered,
         model_call_count=model_call_count,
         dsl_run_count=dsl_run_count,
+        python_run_count=python_run_count,
         plan_retry_count=plan_retry_count,
         published_path=pub_file,
     )

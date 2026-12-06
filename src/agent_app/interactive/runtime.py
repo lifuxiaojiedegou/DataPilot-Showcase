@@ -753,7 +753,6 @@ class InteractiveRuntime:
                     can_investigate = (
                         replay_plan is None
                         and parent_run_id is None
-                        and not authorize_python
                         and is_investigation_question(question)
                         and (
                             self._graph_options.get("investigation_proposer") is not None
@@ -1304,6 +1303,8 @@ class InteractiveRuntime:
             cancel=job.cancel,
             deadline_monotonic=monotonic() + 180.0,
             step_proposer=self._graph_options.get("investigation_proposer"),
+            codegen_provider=self._graph_options.get("codegen"),
+            authorized_python_approvals=options.authorized_python_approvals,
         )
         if outcome.failure is not None or outcome.report is None:
             status = "CANCELLED" if job.cancel.is_set() else "FAILED"
@@ -1339,7 +1340,7 @@ class InteractiveRuntime:
         self.store.update_run_metadata(
             job.run_id,
             route="investigation",
-            verification_level="verified_dsl",
+            verification_level=outcome.report.verification_level,
             outcome_kind="investigation",
             answer_json=outcome.report.model_dump_json(),
         )
@@ -1347,7 +1348,7 @@ class InteractiveRuntime:
         self._emit(job.run_id, "terminal", "INVESTIGATE", "SUCCEEDED", {
             "outcome_kind": "investigation",
             "route": "investigation",
-            "verification_level": "verified_dsl",
+            "verification_level": outcome.report.verification_level,
             "container_triggered": outcome.container_triggered,
             "model_call_count": outcome.model_call_count,
             "plan_retry_count": outcome.plan_retry_count,

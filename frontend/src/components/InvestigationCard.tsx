@@ -25,6 +25,7 @@ interface LiveStepItem {
   title: string;
   rationale: string;
   state: 'running' | 'completed' | 'empty' | 'failed';
+  route?: 'dsl' | 'python';
   basis_text?: string;
   row_count?: number;
   elapsed_ms?: number;
@@ -51,6 +52,7 @@ function deriveLiveProgress(events: RunEventRecord[]): {
         title: String(payload.title ?? `步骤 ${payload.step_index}`),
         rationale: String(payload.rationale ?? ''),
         state: 'running',
+        route: payload.route === 'python' ? 'python' : 'dsl',
       });
     } else if (ev.event_type === 'step_done' && typeof payload.step_index === 'number') {
       const status = String(payload.status ?? 'completed');
@@ -59,6 +61,7 @@ function deriveLiveProgress(events: RunEventRecord[]): {
         title: String(payload.title ?? `步骤 ${payload.step_index}`),
         rationale: String(payload.rationale ?? ''),
         state: status === 'failed' ? 'failed' : status === 'empty' ? 'empty' : 'completed',
+        route: payload.route === 'python' ? 'python' : 'dsl',
         basis_text: typeof payload.basis_text === 'string' ? payload.basis_text : undefined,
         row_count: typeof payload.row_count === 'number' ? payload.row_count : undefined,
         elapsed_ms: typeof payload.elapsed_ms === 'number' ? payload.elapsed_ms : undefined,
@@ -134,6 +137,11 @@ export default function InvestigationCard({
                 <div className="dp-inv-step-row-text">
                   <div className="dp-inv-step-title">
                     <span className="dp-inv-step-num">步骤 {step.step_index}</span>
+                    {step.route === 'python' && (
+                      <span className="dp-chip is-amber" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+                        沙箱 Python
+                      </span>
+                    )}
                     <span>{step.title}</span>
                   </div>
                   {step.rationale && <div className="dp-inv-step-rationale">{step.rationale}</div>}
@@ -154,15 +162,26 @@ export default function InvestigationCard({
 
   if (!investigation) return null;
 
-  const verifiedCount = investigation.steps.filter((s) => s.status !== 'failed').length;
+  const verifiedSteps = investigation.steps.filter((s) => s.status !== 'failed');
+  const verifiedCount = verifiedSteps.length;
+  const pythonStepCount = verifiedSteps.filter((s) => s.route === 'python').length;
+  const dslStepCount = verifiedCount - pythonStepCount;
+  const isAuditedMix =
+    pythonStepCount > 0 || investigation.verification_level === 'sandbox_audited';
+  const trustLabel =
+    pythonStepCount > 0
+      ? dslStepCount > 0
+        ? `多步自主归因 · ${dslStepCount} 步 DSL + ${pythonStepCount} 步沙箱 Python`
+        : `多步自主归因 · ${pythonStepCount} 步沙箱 Python 审计`
+      : `多步自主归因 · ${verifiedCount} 步已验核 DSL`;
 
   return (
     <div className="dp-inv-card" aria-label="多步自主归因报告">
       {/* Trust Header */}
       <div className="dp-inv-header">
-        <span className="dp-verified-pill">
+        <span className={`dp-verified-pill ${isAuditedMix ? 'is-audit' : ''}`}>
           <Layers size={13} />
-          <span>多步自主归因 · {verifiedCount} 步已验核 DSL</span>
+          <span>{trustLabel}</span>
         </span>
         <span className="dp-inv-header-meta">
           {investigation.model ? `${investigation.model} · ` : ''}
@@ -251,6 +270,11 @@ export default function InvestigationCard({
                       <CheckCircle2 size={14} color="var(--dp-green)" />
                     )}
                     <span className="dp-inv-step-num">步骤 {step.step_index}</span>
+                    {step.route === 'python' && (
+                      <span className="dp-chip is-amber" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+                        沙箱 Python
+                      </span>
+                    )}
                     <span className="dp-inv-step-title-text">{step.title}</span>
                   </span>
                   <span className="dp-inv-step-toggle-meta">

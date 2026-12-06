@@ -232,6 +232,8 @@ export interface InvestigationStepResult {
   title: string;
   rationale: string;
   status: 'completed' | 'empty' | 'failed';
+  route?: 'dsl' | 'python';
+  verification_level?: 'verified_dsl' | 'sandbox_audited';
   basis_text: string;
   plan_sha256?: string | null;
   output_kind?: 'scalar' | 'table' | 'chart' | 'empty' | null;
@@ -254,6 +256,7 @@ export interface InvestigationReport {
   headline: string;
   summary: string;
   grounded: boolean;
+  verification_level?: 'verified_dsl' | 'sandbox_audited';
   findings: InvestigationFinding[];
   caveats: string[];
   steps: InvestigationStepResult[];

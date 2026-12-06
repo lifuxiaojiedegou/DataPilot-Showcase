@@ -146,6 +146,8 @@ class InvestigationStepResult(Contract):
     title: Annotated[str, StringConstraints(min_length=1, max_length=160), AfterValidator(_nonblank)]
     rationale: Annotated[str, StringConstraints(min_length=1, max_length=320), AfterValidator(_nonblank)]
     status: Literal["completed", "empty", "failed"]
+    route: Literal["dsl", "python"] = "dsl"
+    verification_level: VerificationLevel = "verified_dsl"
     basis_text: str = ""
     plan_sha256: Sha256Str | None = None
     output_kind: Literal["scalar", "table", "chart", "empty"] | None = None
@@ -168,6 +170,7 @@ class InvestigationReport(Contract):
     headline: Annotated[str, StringConstraints(min_length=1, max_length=256), AfterValidator(_nonblank)]
     summary: Annotated[str, StringConstraints(min_length=1, max_length=1600), AfterValidator(_nonblank)]
     grounded: bool = True
+    verification_level: VerificationLevel = "verified_dsl"
     findings: Annotated[list[InvestigationFinding], Field(max_length=8)] = Field(default_factory=list)
     caveats: Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=300)]], Field(max_length=6)] = Field(
         default_factory=list,

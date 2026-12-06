@@ -131,11 +131,25 @@ class LlmUsage:
 
 
 @dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments_raw: str
+
+    def arguments_object(self) -> dict[str, Any]:
+        return extract_json_object(self.arguments_raw)
+
+
+@dataclass(frozen=True)
 class LlmResponse:
     content: str
     model: str
     finish_reason: str | None
     usage: LlmUsage
+    tool_calls: tuple[ToolCall, ...] = ()
+
+    def first_tool_call(self) -> ToolCall | None:
+        return self.tool_calls[0] if self.tool_calls else None
 
     def json_object(self) -> dict[str, Any]:
         try:
@@ -214,6 +228,33 @@ def _extract_text_content(message: dict[str, Any]) -> str:
     return ""
 
 
+def _extract_tool_calls(message: dict[str, Any]) -> tuple[ToolCall, ...]:
+    raw_calls = message.get("tool_calls")
+    if not isinstance(raw_calls, list) or not raw_calls:
+        return ()
+    parsed: list[ToolCall] = []
+    for idx, item in enumerate(raw_calls):
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function")
+        if not isinstance(fn, dict):
+            continue
+        name = fn.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        call_id = item.get("id")
+        safe_id = call_id if isinstance(call_id, str) and call_id.strip() else f"call_{idx}"
+        raw_args = fn.get("arguments")
+        if isinstance(raw_args, str):
+            args_str = raw_args
+        elif isinstance(raw_args, dict):
+            args_str = json.dumps(raw_args, ensure_ascii=False, separators=(",", ":"))
+        else:
+            args_str = "{}"
+        parsed.append(ToolCall(id=safe_id, name=name.strip(), arguments_raw=args_str))
+    return tuple(parsed)
+
+
 def _parse_usage(payload: dict[str, Any]) -> LlmUsage:
     raw = payload.get("usage")
     if not isinstance(raw, dict):
@@ -222,11 +263,14 @@ def _parse_usage(payload: dict[str, Any]) -> LlmUsage:
     def _nonneg_int(val: Any) -> int | None:
         return val if type(val) is int and val >= 0 else None
 
+    cache_hit = _nonneg_int(raw.get("prompt_cache_hit_tokens"))
+    if cache_hit is None and isinstance(raw.get("prompt_tokens_details"), dict):
+        cache_hit = _nonneg_int(raw["prompt_tokens_details"].get("cached_tokens"))
     return LlmUsage(
         prompt_tokens=_nonneg_int(raw.get("prompt_tokens")),
         completion_tokens=_nonneg_int(raw.get("completion_tokens")),
         total_tokens=_nonneg_int(raw.get("total_tokens")),
-        prompt_cache_hit_tokens=_nonneg_int(raw.get("prompt_cache_hit_tokens")),
+        prompt_cache_hit_tokens=cache_hit,
         prompt_cache_miss_tokens=_nonneg_int(raw.get("prompt_cache_miss_tokens")),
     )
 
@@ -356,12 +400,15 @@ class OpenAICompatibleClient:
 
     def chat(
         self,
-        messages: Sequence[dict[str, str]],
+        messages: Sequence[dict[str, Any]],
         *,
         model: str | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
         json_mode: bool = False,
+        tools: Sequence[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+        parallel_tool_calls: bool | None = None,
         deadline_monotonic: float | None = None,
     ) -> LlmResponse:
         target_model = model or self.settings.model
@@ -375,19 +422,40 @@ class OpenAICompatibleClient:
             "temperature": self.settings.temperature if temperature is None else temperature,
             "max_tokens": self.settings.max_output_tokens if max_tokens is None else max_tokens,
         }
-        if json_mode and "response_format" not in unsupported:
+        using_tools = bool(tools) and "tools" not in unsupported
+        if using_tools:
+            payload["tools"] = list(tools)
+            if tool_choice is not None and "tool_choice" not in unsupported:
+                payload["tool_choice"] = tool_choice
+            if parallel_tool_calls is not None and "parallel_tool_calls" not in unsupported:
+                payload["parallel_tool_calls"] = parallel_tool_calls
+        elif json_mode and "response_format" not in unsupported:
             payload["response_format"] = {"type": "json_object"}
         if self.settings.should_disable_thinking and "thinking" not in unsupported:
             payload["thinking"] = {"type": "disabled"}
 
         response = self._post_payload(payload, deadline_monotonic=deadline_monotonic)
-        if response.status_code == 400 and ("response_format" in payload or "thinking" in payload):
+        if response.status_code == 400 and (
+            "response_format" in payload
+            or "thinking" in payload
+            or "tools" in payload
+            or "tool_choice" in payload
+            or "parallel_tool_calls" in payload
+        ):
             detail_lower = _safe_error_detail(response, secret=self.settings.api_key).lower()
             newly_unsupported: set[str] = set()
             if "response_format" in payload and ("response_format" in detail_lower or "json_object" in detail_lower):
                 newly_unsupported.add("response_format")
             if "thinking" in payload and "thinking" in detail_lower:
                 newly_unsupported.add("thinking")
+            if "parallel_tool_calls" in payload and "parallel_tool_calls" in detail_lower:
+                newly_unsupported.add("parallel_tool_calls")
+            if "tool_choice" in payload and "tool_choice" in detail_lower:
+                newly_unsupported.add("tool_choice")
+            if "tools" in payload and (
+                "tools" in detail_lower or "function calling" in detail_lower or "tool_calls" in detail_lower
+            ) and "parallel_tool_calls" not in newly_unsupported and "tool_choice" not in newly_unsupported:
+                newly_unsupported.add("tools")
             if newly_unsupported:
                 with self._compat_lock:
                     self._unsupported_params.setdefault(compat_key, set()).update(newly_unsupported)
@@ -419,6 +487,7 @@ class OpenAICompatibleClient:
             raise LlmResponseFormatError("LLM provider response choice is missing message")
 
         content = _extract_text_content(message)
+        tool_calls = _extract_tool_calls(message)
         raw_model = body.get("model")
         safe_model = (
             raw_model
@@ -432,6 +501,7 @@ class OpenAICompatibleClient:
             model=safe_model,
             finish_reason=first.get("finish_reason") if isinstance(first.get("finish_reason"), str) else None,
             usage=_parse_usage(body),
+            tool_calls=tool_calls,
         )
 
     def chat_json(
