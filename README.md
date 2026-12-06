@@ -249,6 +249,9 @@ uv run python scripts/eval_interactive_agent.py
 
 # Standalone MCP stdio server (for Claude Desktop / Cursor / Windsurf)
 uv run python -m agent_app.api.mcp_stdio
+
+# Optional: mount extended 7-tool /mcp/agent alongside default /mcp when serving
+uv run python -m agent_app.cli serve --host 127.0.0.1 --port 8000 --enable-extended-mcp
 ```
 
 ---

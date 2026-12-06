@@ -178,6 +178,11 @@ jobs:
           printf '{"image": "agent-sandbox:m1", "image_id": "%s"}' "$IMAGE_ID" > docker/sandbox/image-lock.json
           echo "Built locked sandbox image: $IMAGE_ID"
 
+      - name: Run live Docker dataset profile integration tests
+        env:
+          AGENT_LLM_ENABLED: "false"
+        run: uv run pytest tests/integration/test_docker_profile.py -q
+
       - name: Run live Docker sandbox security smoke gates
         env:
           AGENT_LLM_ENABLED: "false"
@@ -209,7 +214,6 @@ jobs:
           {
             echo "### Docker Sandbox Security & Benchmark Gate"
             echo "- Built locked \`agent-sandbox:m1\` container (non-root \`10001:10001\`, read-only rootfs, \`network=none\`, dropped capabilities)"
-            echo "- Passed live container security & crash-recovery smoke gates"
-            echo "- Passed live Route B sandbox audit integration tests"
+            echo "- Passed live Docker profile, security smoke, and Route B sandbox audit integration tests (19 tests)"
             echo "- Passed **24/24** \`eval-m3\` benchmark gate with **0%** task and claim hallucination"
           } >> "$GITHUB_STEP_SUMMARY"

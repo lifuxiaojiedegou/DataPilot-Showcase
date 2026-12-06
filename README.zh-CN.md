@@ -249,6 +249,9 @@ uv run python scripts/eval_interactive_agent.py
 
 # 启动独立 MCP stdio 服务（可接入 Claude Desktop / Cursor / Windsurf）
 uv run python -m agent_app.api.mcp_stdio
+
+# 可选：启动服务时同时挂载 7 工具扩展端点 /mcp/agent（默认 /mcp 保留 RFC 3 工具）
+uv run python -m agent_app.cli serve --host 127.0.0.1 --port 8000 --enable-extended-mcp
 ```
 
 ---

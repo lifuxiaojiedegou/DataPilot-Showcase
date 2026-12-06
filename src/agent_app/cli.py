@@ -392,6 +392,11 @@ def main() -> int:
     serve_parser = commands.add_parser("serve")
     serve_parser.add_argument("--host", choices=("127.0.0.1", "localhost", "::1"), default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=8000)
+    serve_parser.add_argument(
+        "--enable-extended-mcp",
+        action="store_true",
+        help="Also mount the extended 7-tool Agent MCP server at /mcp/agent (default /mcp keeps RFC 3 tools).",
+    )
     profile_parser = commands.add_parser("profile")
     run_parser = commands.add_parser("run")
     for dataset_parser in (profile_parser, run_parser):
@@ -424,7 +429,11 @@ def main() -> int:
 
         from agent_app.api.app import create_app
 
-        uvicorn.run(create_app(), host=args.host, port=args.port)
+        uvicorn.run(
+            create_app(enable_extended_mcp=args.enable_extended_mcp),
+            host=args.host,
+            port=args.port,
+        )
         return 0
     if args.command == "profile":
         return profile(args.csv_path, args.session_id, sheet=args.sheet, parser_profile_id=args.parser_profile)
