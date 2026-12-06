@@ -383,6 +383,145 @@ function formatFilterRule(rule: FilterRule, columnLabels?: Record<string, string
   }
 }
 
+export function humanizeBlockText(
+  text: string,
+  columnLabels?: Record<string, string>,
+): string {
+  if (!text) return text;
+  let result = text;
+  if (columnLabels && Object.keys(columnLabels).length > 0) {
+    result = result.replace(/(?<![A-Za-z0-9_])(c\d{2,})(?![A-Za-z0-9_])/g, (match, id: string) => {
+      return columnLabels[id] ?? match;
+    });
+  }
+  result = result.replace(/=\s*false(?![A-Za-z0-9_])/gi, '= 否');
+  result = result.replace(/=\s*true(?![A-Za-z0-9_])/gi, '= 是');
+  return result;
+}
+
+export function extractGuidanceSuggestions(guidance: string): string[] {
+  if (!guidance) return [];
+  const results: string[] = [];
+  for (const line of guidance.split(/\r?\n/)) {
+    const match = line.trim().match(/^\d+\.\s+(.+)$/);
+    if (match && match[1].trim()) {
+      results.push(match[1].trim());
+    }
+  }
+  return results.slice(0, 4);
+}
+
+export function buildFollowupSuggestions(params: {
+  datasets: DatasetView[];
+  hasChart: boolean;
+  basisCard: BasisCard | null;
+  columnLabels?: Record<string, string>;
+  currentQuestion?: string;
+  askedQuestions?: string[];
+  usedColumns?: string[];
+}): string[] {
+  const {
+    datasets,
+    hasChart,
+    basisCard,
+    columnLabels,
+    currentQuestion = '',
+    askedQuestions = [],
+    usedColumns = [],
+  } = params;
+  const pickDataset = () => {
+    const withCols = datasets.filter((ds) => (ds.cached_profile?.columns?.length ?? 0) > 0);
+    if (withCols.length <= 1) return withCols[0];
+    const usedSet = new Set(usedColumns.map((c) => c.trim().toLowerCase()).filter(Boolean));
+    const qLow = currentQuestion.toLowerCase();
+    let best = withCols[withCols.length - 1];
+    let bestScore = -1;
+    for (const ds of withCols) {
+      let score = 0;
+      for (const col of ds.cached_profile?.columns ?? []) {
+        const lbl = col.label.trim().toLowerCase();
+        if (lbl && (usedSet.has(lbl) || qLow.includes(lbl))) score += 2;
+      }
+      if (score > bestScore || (score === bestScore && ds === withCols[withCols.length - 1])) {
+        bestScore = score;
+        best = ds;
+      }
+    }
+    return best;
+  };
+  const activeDs = pickDataset();
+  const columns = activeDs?.cached_profile?.columns ?? [];
+  if (columns.length === 0) return [];
+  const norm = (s: string) => s.replace(/[\s「」"'，,。？！?!]/g, '').toLowerCase();
+  const historyNorms = [currentQuestion, ...askedQuestions]
+    .map((q) => norm(q))
+    .filter(Boolean);
+  const usedNorm = new Set(usedColumns.map((col) => col.trim().toLowerCase()).filter(Boolean));
+  const resolveColLabel = (col: { id: string; label: string }) =>
+    col.label.trim() || columnLabels?.[col.id]?.trim() || col.id;
+  const isAlreadyUsed = (col: { id: string; label: string }) => {
+    const idLow = col.id.trim().toLowerCase();
+    const label = resolveColLabel(col);
+    const labelLow = label.toLowerCase();
+    return (
+      usedNorm.has(idLow) ||
+      usedNorm.has(labelLow) ||
+      (labelLow.length > 0 && historyNorms.some((q) => q.includes(labelLow)))
+    );
+  };
+
+  const suggestions: string[] = [];
+  const pushUnique = (item: string) => {
+    if (!item || suggestions.length >= 3) return;
+    const itemNorm = norm(item);
+    if (historyNorms.some((q) => q === itemNorm || q.includes(itemNorm))) return;
+    if (!suggestions.some((existing) => norm(existing) === itemNorm)) {
+      suggestions.push(item);
+    }
+  };
+
+  const filteredIds = new Set((basisCard?.filters ?? []).map((f) => f.column_id));
+  const dateCol = columns.find((c) => c.kind === 'date' || c.kind === 'timestamp');
+  const numericCandidates = columns.filter(
+    (c) =>
+      (c.kind === 'integer' || c.kind === 'decimal') &&
+      !/(?:_id|_seq|_code|编号|序号|编码)$/i.test(c.label.trim()),
+  );
+  const numericCol =
+    numericCandidates.find((c) =>
+      /(?:revenue|sales|amount|gmv|profit|income|price|销售额|营收|金额|毛利)/i.test(c.label),
+    ) ?? numericCandidates[0];
+  const textCols = columns.filter(
+    (c) =>
+      c.kind === 'text' &&
+      !/(?:_id|编号|序号)$/i.test(c.label.trim()),
+  );
+  const refundCol = columns.find(
+    (c) => c.kind === 'boolean' && /(?:refund|退款|退货)/i.test(c.label),
+  );
+
+  if (dateCol && filteredIds.has(dateCol.id)) {
+    pushUnique('看整张表的全量数据');
+  }
+  if (!hasChart && dateCol && numericCol) {
+    const dLabel = resolveColLabel(dateCol);
+    const nLabel = resolveColLabel(numericCol);
+    pushUnique(`按「${dLabel}」画「${nLabel}」的趋势图`);
+  }
+  for (const dim of textCols) {
+    if (!filteredIds.has(dim.id) && !isAlreadyUsed(dim) && numericCol) {
+      const dimLabel = resolveColLabel(dim);
+      const nLabel = resolveColLabel(numericCol);
+      pushUnique(`按「${dimLabel}」汇总「${nLabel}」`);
+      break;
+    }
+  }
+  if (refundCol && !filteredIds.has(refundCol.id) && !isAlreadyUsed(refundCol)) {
+    pushUnique('排除退款订单重算');
+  }
+  return suggestions;
+}
+
 export function renderBasisLines(
   basis: BasisCard,
   columnLabels?: Record<string, string>,
@@ -477,37 +616,93 @@ export function boundaryLabel(status: string): string {
       return '需要确认口径';
     case 'unavailable':
       return '暂不可用';
+    case 'CANCELLED':
+      return '已取消';
+    case 'INTERRUPTED':
+      return '运行中断';
     default:
-      return status;
+      return '分析未完成';
   }
 }
 
-export function friendlyReasonHint(reasonCode: string | null | undefined, errorHint?: string | null): string {
-  if (reasonCode === 'unsupported_forecast') {
-    return '当前系统专注于基于已有数据的可验证分析，不支持对未来数据做主观预测（零幻觉策略已拦截）。';
+const GUIDANCE_QUESTIONS = new Set(['你好', '您好', '在吗', 'hi', 'hello', '帮助', '怎么用', '你能做什么']);
+const GUIDANCE_EDGE = /^[\p{White_Space}\p{P}\u001C-\u001F\u{1F1E6}-\u{1F1FF}\u{1F300}-\u{1FAFF}\u2600-\u27BF\u200D\uFE0E\uFE0F\uFEFF]+|[\p{White_Space}\p{P}\u001C-\u001F\u{1F1E6}-\u{1F1FF}\u{1F300}-\u{1FAFF}\u2600-\u27BF\u200D\uFE0E\uFE0F\uFEFF]+$/gu;
+
+export function isGuidanceQuestion(question: string): boolean {
+  return GUIDANCE_QUESTIONS.has(question.replace(GUIDANCE_EDGE, '').toLowerCase());
+}
+
+export function planningFailureCodes(
+  events: readonly RunEventRecord[], trace: readonly Record<string, unknown>[] = [],
+): string[] {
+  const exitCodes = (records: { seq: unknown; state: unknown; event: unknown; status: unknown; code: unknown }[]) => {
+    const failures = new Map<number, string>();
+    for (const { seq, state, event, status, code } of records) {
+      if (state === 'PLAN' && event === 'exit' && (status === 'retrying' || status === 'failed') &&
+          typeof seq === 'number' && typeof code === 'string' && code) failures.set(seq, code);
+    }
+    return [...failures].sort(([a], [b]) => a - b).map(([, code]) => code);
+  };
+  const fromEvents = exitCodes(events.map((e) => ({
+    seq: e.event_seq, state: e.state, event: e.event_type, status: e.status, code: e.payload.reason_code,
+  })));
+  const fromTrace = exitCodes(trace.map((e) => ({
+    seq: e.event_seq, state: e.state, event: e.event, status: e.status, code: e.reason_code,
+  })));
+  return fromTrace.length > fromEvents.length ? fromTrace : fromEvents;
+}
+
+const GENERIC_FAILURE_HINT = '本次分析未能完成，可展开执行详情查看原因。';
+
+export function friendlyReasonHint(
+  reasonCode: string | null | undefined, errorHint?: string | null, failureStage?: string | null,
+): string {
+  if (reasonCode === 'PYTHON_APPROVAL_REQUIRED' ||
+      (reasonCode === 'POLICY_DENIED' && /python route requires explicit run-bound approval/i.test(errorHint ?? ''))) {
+    return '这个问题需要通过隔离沙箱运行 Python。请勾选输入框下方的“本次允许沙箱 Python（一次性）”，然后重新发送。';
   }
-  if (reasonCode === 'POLICY_DENIED' && errorHint && errorHint.toLowerCase().includes('approval')) {
-    return '该问题需要使用隔离沙箱 Python 计算，请先勾选输入框下方的“本次允许沙箱 Python（一次性）”后再发送。';
-  }
-  if (errorHint) return errorHint;
-  if (!reasonCode) return '本次请求未能生成可验核结论。';
   switch (reasonCode) {
-    case 'PYTHON_APPROVAL_REQUIRED':
-      return '该问题需要使用隔离沙箱 Python 计算，请勾选输入框下方的“本次允许沙箱 Python（一次性）”后重新发送。';
+    case 'SCHEMA_INVALID':
+    case 'TYPE_ERROR':
+    case 'UNSUPPORTED_QUESTION':
+    case 'PLAN_REJECTED':
+      if (failureStage === 'PLAN') {
+        return '这次没能生成可执行的分析方案。可以写清想看哪个指标、按什么分组，再发送一次。';
+      }
+      if (failureStage === 'PROFILE') {
+        return '这次没能识别数据表的结构。请检查导入设置，或展开执行详情查看原因。';
+      }
+      if (failureStage === 'CODEGEN' || failureStage === 'SELF_HEAL') {
+        return '生成沙箱代码时失败。可以重新发送，或展开执行详情查看原因。';
+      }
+      return GENERIC_FAILURE_HINT;
+    case 'POLICY_DENIED':
+      return failureStage === 'PLAN'
+        ? '这次请求超出了允许的分析范围。请确认使用当前会话的数据，并把问题限定在表里已有的信息。'
+        : '本次操作未通过安全校验，可展开执行详情查看原因。';
+    case 'BUDGET_EXHAUSTED':
+      return '本次运行已达到时间或模型调用预算。请检查预算设置后重试。';
+    case 'CANCELLED':
+      return '本次分析已取消。想继续时，可以重新发送问题。';
+    case 'INTERRUPTED':
+      return '本次分析运行中断。请确认服务已恢复，再重新发送问题。';
     case 'missing_field':
     case 'MISSING_FIELDS':
-      return '当前数据集缺少完成该计算所需的字段，请核对已挂载的数据表或查看字段探查结果。';
+      return '这次分析用到的字段与表结构对不上。请核对表和列名，再重新发送。';
+    case 'COLUMN_MISMATCH':
+      return failureStage === 'PLAN'
+        ? '这次分析用到的字段与表结构对不上。请核对表和列名，再重新发送。'
+        : GENERIC_FAILURE_HINT;
+    case 'unsupported_forecast':
+      return '当前支持分析已有数据。可以改问历史走势、各期对比或当前汇总。';
     case 'no_matching_rows':
       return '按当前筛选口径未匹配到任何有效数据行。';
     case 'zero_denominator':
       return '该指标计算中分母为零，按严谨财务口径判定为无定义。';
     case 'no_published_report':
       return '在指定截止日期前未找到已披露的财报记录。';
-    case 'UNSUPPORTED_QUESTION':
-    case 'PLAN_REJECTED':
-      return '当前处于离线确定性演示模式，仅内置支持常见零售/财务/基金分析场景；若为自定义上传表格，可先在右上角“数据集”中点击“探查结构”查看沙箱解析结果。';
     default:
-      return `系统返回边界码：${reasonCode}`;
+      return GENERIC_FAILURE_HINT;
   }
 }
 

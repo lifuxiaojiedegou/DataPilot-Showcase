@@ -204,7 +204,7 @@ export function submitRun(
     authorize_python?: boolean;
     rag_enabled?: boolean;
   },
-): Promise<{ run_id: string; session_id: string; thread_id: string; status: string }> {
+): Promise<{ run_id: string; session_id: string; thread_id: string; status: string; guidance?: string }> {
   return requestJson('/api/runs', { method: 'POST', sessionId, body });
 }
 

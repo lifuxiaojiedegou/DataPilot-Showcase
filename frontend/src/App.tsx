@@ -46,7 +46,7 @@ import type {
   SessionInfo,
   SessionStateResponse,
 } from './types';
-import { buildColumnLabelMap, nextSessionTitle, sessionDisplayTitle } from './utils';
+import { buildColumnLabelMap, isGuidanceQuestion, nextSessionTitle, sessionDisplayTitle } from './utils';
 
 type RightDrawer =
   | { kind: 'none' }
@@ -349,19 +349,29 @@ export default function App() {
           if (event.event_type === 'terminal') {
             const payloadOutcome =
               typeof event.payload?.outcome_kind === 'string' ? event.payload.outcome_kind : null;
+            const payloadGuidance = payloadOutcome === 'guidance' && typeof event.payload?.guidance === 'string'
+              ? event.payload.guidance : undefined;
             const payloadLevel =
               event.payload?.verification_level === 'verified_dsl' ||
               event.payload?.verification_level === 'sandbox_audited'
                 ? event.payload.verification_level
                 : null;
             const terminalStatus = event.status || 'SUCCEEDED';
+            const errorCode =
+              ['FAILED', 'CANCELLED', 'INTERRUPTED'].includes(terminalStatus) &&
+              typeof event.payload?.reason_code === 'string' ? event.payload.reason_code : null;
+            const failureStage =
+              typeof event.payload?.failure_stage === 'string' ? event.payload.failure_stage : null;
             setOptimisticRun((prev) =>
               prev && prev.run_id === runId
                 ? {
                     ...prev,
                     status: terminalStatus,
                     outcome_kind: payloadOutcome ?? prev.outcome_kind,
+                    guidance: payloadGuidance ?? prev.guidance,
                     verification_level: payloadLevel ?? prev.verification_level,
+                    error_code: errorCode ?? prev.error_code,
+                    failure_stage: failureStage ?? prev.failure_stage,
                     finished_at_utc: event.created_at_utc,
                   }
                 : prev,
@@ -377,7 +387,10 @@ export default function App() {
                         ...r,
                         status: terminalStatus,
                         outcome_kind: payloadOutcome ?? r.outcome_kind,
+                        guidance: payloadGuidance ?? r.guidance,
                         verification_level: payloadLevel ?? r.verification_level,
+                        error_code: errorCode ?? r.error_code,
+                        failure_stage: failureStage ?? r.failure_stage,
                         finished_at_utc: event.created_at_utc,
                       }
                     : r,
@@ -393,7 +406,10 @@ export default function App() {
                   ...cached,
                   status: terminalStatus,
                   outcome_kind: payloadOutcome ?? cached.outcome_kind,
+                  guidance: payloadGuidance ?? cached.guidance,
                   verification_level: payloadLevel ?? cached.verification_level,
+                  error_code: errorCode ?? cached.error_code,
+                  failure_stage: failureStage ?? cached.failure_stage,
                   finished_at_utc: event.created_at_utc,
                 },
               };
@@ -836,14 +852,18 @@ export default function App() {
     }
   };
 
-  const handleSubmitRun = async () => {
+  const handleSubmitRun = async (
+    overrideQuestion?: string,
+    options?: { authorizePython?: boolean },
+  ) => {
     const targetSid = sessionId;
     const epoch = sessionEpochRef.current;
     const targetThreadId =
       sessionState?.session.session_id === targetSid ? sessionState.session.thread_id : undefined;
-    if (!targetSid || !question.trim() || selectedDatasetIds.length === 0 || isBusy) return;
-    const submittedQuestion = question.trim();
-    const usePython = authorizePython;
+    const submittedQuestion = (overrideQuestion ?? question).trim();
+    if (!targetSid || !submittedQuestion || isBusy ||
+        (selectedDatasetIds.length === 0 && !isGuidanceQuestion(submittedQuestion))) return;
+    const usePython = options?.authorizePython ?? authorizePython;
     // H1: Immediately consume one-time Python approval upon submission
     setAuthorizePython(false);
     setSubmitting(true);
@@ -858,17 +878,24 @@ export default function App() {
         rag_enabled: ragEnabled,
       });
       if (activeSessionIdRef.current !== targetSid || sessionEpochRef.current !== epoch) return;
-      setQuestion('');
-      // M1: show live running turn & progress strip immediately without waiting for /state
-      setOptimisticRun(
-        makeOptimisticRun({
-          runId: res.run_id,
-          sessionId: targetSid,
-          threadId: res.thread_id,
-          question: submittedQuestion,
-        }),
-      );
-      attachRunStream(targetSid, res.run_id);
+      if (overrideQuestion === undefined) {
+        setQuestion('');
+      }
+      const turn = makeOptimisticRun({
+        runId: res.run_id,
+        sessionId: targetSid,
+        threadId: res.thread_id,
+        question: submittedQuestion,
+      });
+      if (res.guidance) {
+        setOptimisticRun({
+          ...turn, status: 'SUCCEEDED', outcome_kind: 'guidance', guidance: res.guidance,
+          finished_at_utc: turn.created_at_utc,
+        });
+      } else {
+        setOptimisticRun(turn);
+        attachRunStream(targetSid, res.run_id);
+      }
       safeRefreshSession(targetSid);
     } catch (err) {
       if (activeSessionIdRef.current === targetSid) {
@@ -1220,8 +1247,12 @@ export default function App() {
                   onOpenUpload={() => quickUploadRef.current?.click()}
                 />
               ) : (
-                orderedRuns.map((runSummary) => {
+                orderedRuns.map((runSummary, idx) => {
                   const isLive = isCurrentSessionRunning && activeRunId === runSummary.run_id;
+                  const isLatest = idx === orderedRuns.length - 1;
+                  const askedQuestions = isLatest
+                    ? orderedRuns.map((item) => item.question ?? '').filter(Boolean)
+                    : [];
                   return (
                     <ReportCard
                       key={runSummary.run_id}
@@ -1231,6 +1262,8 @@ export default function App() {
                       detail={runDetails[runSummary.run_id] ?? null}
                       liveEvents={isLive ? liveEvents : []}
                       isLiveRunning={isLive}
+                      isLatest={isLatest}
+                      askedQuestions={askedQuestions}
                       selectedEvidenceRunId={
                         rightDrawer.kind === 'evidence' ? evidenceCtx?.runId ?? null : null
                       }
@@ -1243,6 +1276,9 @@ export default function App() {
                       returnFocusTarget={returnFocusTarget}
                       onClearReturnFocus={() => setReturnFocusTarget(null)}
                       busy={isBusy}
+                      onViewStructure={() => setRightDrawer({ kind: 'data', tab: 'datasets' })}
+                      onQuickAsk={(q) => void handleSubmitRun(q)}
+                      onAuthorizePythonRun={(q) => void handleSubmitRun(q, { authorizePython: true })}
                       onReplay={(rid, actionLabel) => void handleReplay(rid, actionLabel)}
                       onInspectRow={(params) => void handleInspectRow(params)}
                       onFollowupRow={(params) => void handleFollowupRow(params)}

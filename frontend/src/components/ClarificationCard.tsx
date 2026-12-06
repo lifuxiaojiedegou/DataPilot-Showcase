@@ -3,11 +3,11 @@ import { AlertCircle } from 'lucide-react';
 import type { PendingInterruptView } from '../types';
 
 const CLARIFICATION_FIELD_META: Record<string, { label: string; example: string }> = {
-  date_range: { label: '统计期间', example: '例如：2025年1月1日至2025年3月31日' },
-  time_range: { label: '时间范围', example: '例如：2025年第一季度' },
-  period: { label: '统计周期', example: '例如：2025年全年 / 2025-Q1' },
-  start_date: { label: '起始日期', example: '例如：2025-01-01' },
-  end_date: { label: '截止日期', example: '例如：2025-12-31' },
+  date_range: { label: '统计期间', example: '例如：最近 30 天，或按表内日期填写起止时间' },
+  time_range: { label: '时间范围', example: '例如：最近 30 天，或按表内日期填写起止时间' },
+  period: { label: '统计周期', example: '例如：最近 30 天 / 表内某个季度或月份' },
+  start_date: { label: '起始日期', example: '例如：按表内日期填写 YYYY-MM-DD' },
+  end_date: { label: '截止日期', example: '例如：按表内日期填写 YYYY-MM-DD' },
   metric: { label: '统计指标', example: '例如：净销售额（剔除退单）' },
   compare_metric: { label: '比较指标', example: '例如：毛利率 / 订单总金额' },
   denominator: { label: '分母口径', example: '例如：期初期末平均所有者权益' },
@@ -24,7 +24,7 @@ const CLARIFICATION_FIELD_META: Record<string, { label: string; example: string 
   },
   region: { label: '区域范围', example: '例如：华东区' },
   aggregation: { label: '汇总方式', example: '例如：求和 / 平均值' },
-  clarification: { label: '补充口径说明', example: '例如：仅统计未退款订单的 2025 年销售额' },
+  clarification: { label: '补充口径说明', example: '例如：仅统计未退款订单的销售额' },
 };
 
 function getFieldMeta(field: string): { label: string; example: string } {

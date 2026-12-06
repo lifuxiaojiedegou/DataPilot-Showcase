@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { artifactUrl, getRunPlotData, getRunTable, getRunTrace, tableCsvUrl } from '../api';
 import InteractiveChart from './InteractiveChart';
+import InvestigationCard from './InvestigationCard';
 import type {
   DatasetView,
   PaginatedTableResponse,
@@ -27,7 +28,9 @@ import {
   STAGE_STEPS,
   boundaryLabel,
   buildColumnLabelMap,
+  buildFollowupSuggestions,
   computeStageState,
+  extractGuidanceSuggestions,
   extractRowKey,
   formatBytes,
   formatCellValue,
@@ -36,11 +39,13 @@ import {
   formatRowKeyLabel,
   formatWanNumber,
   friendlyReasonHint,
+  humanizeBlockText,
   isBoundaryAnswer,
   isCompletedAnswer,
   isMonetaryColumn,
   isNumericValue,
   parseNumericValue,
+  planningFailureCodes,
   renderBasisLines,
   resolveTableColumnScaling,
 } from '../utils';
@@ -61,12 +66,17 @@ interface ReportCardProps {
   detail: RunDetailResponse | null;
   liveEvents: RunEventRecord[];
   isLiveRunning: boolean;
+  isLatest?: boolean;
+  askedQuestions?: string[];
   selectedEvidenceRunId: string | null;
   selectedEvidenceRowIndex: number | null;
   selectedEvidencePage: number | null;
   returnFocusTarget: RowReturnTarget | null;
   onClearReturnFocus: () => void;
   busy: boolean;
+  onViewStructure: () => void;
+  onQuickAsk?: (question: string) => void;
+  onAuthorizePythonRun?: (question: string) => void;
   onReplay: (runId: string, actionLabel?: string) => void;
   onInspectRow: (params: {
     runId: string;
@@ -93,12 +103,17 @@ export default function ReportCard({
   detail,
   liveEvents,
   isLiveRunning,
+  isLatest = false,
+  askedQuestions = [],
   selectedEvidenceRunId,
   selectedEvidenceRowIndex,
   selectedEvidencePage,
   returnFocusTarget,
   onClearReturnFocus,
   busy,
+  onViewStructure,
+  onQuickAsk,
+  onAuthorizePythonRun,
   onReplay,
   onInspectRow,
   onFollowupRow,
@@ -113,7 +128,7 @@ export default function ReportCard({
   );
 
   const [execExpanded, setExecExpanded] = useState(isLiveRunning);
-  const [tab, setTab] = useState<CardTab>(hasTable ? 'table' : 'overview');
+  const [tab, setTab] = useState<CardTab>(hasChart ? 'chart' : hasTable ? 'table' : 'overview');
   const [userPickedTab, setUserPickedTab] = useState(false);
 
   const [tableData, setTableData] = useState<PaginatedTableResponse | null>(null);
@@ -139,12 +154,61 @@ export default function ReportCard({
     setExecExpanded(isLiveRunning);
   }, [isLiveRunning]);
 
-  // Default to Data Table tab when manifest arrives with a table, unless user already picked a tab
-  useEffect(() => {
-    if (!userPickedTab && hasTable) {
-      setTab('table');
+  const derivedTablePlot = useMemo<PlotDataArtifact | null>(() => {
+    if (hasChart || !tableData || tableData.rows.length < 2 || tableData.rows.length > 1000) {
+      return null;
     }
-  }, [hasTable, userPickedTab]);
+    const cols = tableData.columns;
+    const isNumCol = (c: string) =>
+      tableData.rows.every((r) => parseNumericValue(r[c]) !== null);
+    const keyDims = tableData.key_columns.filter((k) => cols.includes(k) && !isNumCol(k));
+    const effectiveDims =
+      keyDims.length > 0 ? keyDims : cols.filter((c) => !isNumCol(c)).slice(0, 1);
+    const dimSet = new Set(effectiveDims);
+    const numCols = cols.filter((c) => !dimSet.has(c) && isNumCol(c));
+    if (effectiveDims.length === 0 || numCols.length === 0) return null;
+    const q = summary.question ?? '';
+    const wantsPct = /占比|百分比|份额|率|饼图|percent|pct|share|ratio/i.test(q);
+    const yCol =
+      (wantsPct
+        ? numCols.find(
+            (c) => tableData.units[c] === '%' || /pct|percent|share|ratio|rate/i.test(c),
+          )
+        : undefined) ?? numCols[0];
+    const xKey = effectiveDims.length === 1 ? effectiveDims[0] : effectiveDims.join(' · ');
+    return {
+      type: 'bar',
+      x: xKey,
+      y: yCol,
+      series_column: null,
+      unit: tableData.units[yCol] ?? null,
+      points: tableData.rows.map((r) => ({
+        [xKey]:
+          effectiveDims.length === 1
+            ? r[effectiveDims[0]]
+            : effectiveDims
+                .map((d) => (r[d] === null || r[d] === undefined ? '（空）' : String(r[d])))
+                .join(' · '),
+        [yCol]: r[yCol],
+      })),
+    };
+  }, [hasChart, tableData, summary.question]);
+
+  const canShowChartTab = hasChart || derivedTablePlot !== null;
+  const wantsChartInQuestion = Boolean(
+    summary.question && /画.{0,4}图|柱状图|折线图|饼图|趋势图|走势图|\b(?:chart|plot|pie|line|bar)\b/i.test(summary.question),
+  );
+
+  // Default to Chart tab when a chart is published (or user asked for a chart on a plottable table), otherwise Data Table tab
+  useEffect(() => {
+    if (!userPickedTab) {
+      if (hasChart || (derivedTablePlot !== null && wantsChartInQuestion)) {
+        setTab('chart');
+      } else if (hasTable) {
+        setTab('table');
+      }
+    }
+  }, [hasChart, hasTable, derivedTablePlot, wantsChartInQuestion, userPickedTab]);
 
   // Reset per-run table/trace cache if runId changes
   useEffect(() => {
@@ -343,6 +407,47 @@ export default function ReportCard({
 
   const manifest = run?.manifest ?? null;
   const answer = run?.answer ?? null;
+  const guidance = summary.guidance ?? run?.guidance;
+  const investigation = run?.investigation ?? summary.investigation ?? null;
+  const isLiveInvestigation =
+    isLiveRunning && liveEvents.some((ev) => ev.state === 'INVESTIGATE');
+  const boundary = isBoundaryAnswer(answer) && effectiveOutcome !== 'clarification' ? answer : null;
+  const failed = !answer && !investigation && ['FAILED', 'CANCELLED', 'INTERRUPTED'].includes(effectiveStatus);
+  const errorHint = run?.error_hint ?? summary.error_hint;
+  const failureStage = run?.failure_stage ?? summary.failure_stage;
+  const errorCode = boundary?.outcome.reason_code ?? run?.error_code ?? summary.error_code;
+  const reasonCode = ['CANCELLED', 'INTERRUPTED'].includes(effectiveStatus) ? effectiveStatus : errorCode;
+  const planFailures = execExpanded ? planningFailureCodes(eventsToDisplay, traceData?.trace_records) : [];
+  const codeInPlanFailures = Boolean(errorCode && planFailures.includes(errorCode));
+  const errorPrefix = errorCode ? `${errorCode}: ` : '';
+  const hintIncludesCode = Boolean(errorPrefix && errorHint?.startsWith(errorPrefix));
+  const diagnosticHint = codeInPlanFailures && hintIncludesCode ? errorHint?.slice(errorPrefix.length) : errorHint;
+  const failureSuggestions = run?.failure_suggestions ?? [];
+  const missingFields = boundary?.details.missing_fields?.filter((name) => !/^c\d+$/i.test(name)) ?? [];
+  const offerStructure = reasonCode === 'missing_field' || reasonCode === 'MISSING_FIELDS' ||
+    (failureStage === 'PROFILE' && reasonCode === 'SCHEMA_INVALID') ||
+    (failureStage === 'PLAN' && ['SCHEMA_INVALID', 'TYPE_ERROR', 'COLUMN_MISMATCH',
+      'UNSUPPORTED_QUESTION', 'PLAN_REJECTED'].includes(reasonCode ?? ''));
+
+  const columnLabelMap = buildColumnLabelMap(datasets, run?.column_labels);
+  const guidanceSuggestions = guidance ? extractGuidanceSuggestions(guidance) : [];
+  const usedCols = [
+    ...(tableData?.columns ?? []),
+    ...(tableData?.key_columns ?? []),
+    ...(plotData ? [plotData.x, plotData.y] : []),
+  ];
+  const followupSuggestions =
+    isLatest && isCompletedAnswer(answer) && !isLiveRunning
+      ? buildFollowupSuggestions({
+          datasets,
+          hasChart,
+          basisCard,
+          columnLabels: columnLabelMap,
+          currentQuestion: questionText,
+          askedQuestions,
+          usedColumns: usedCols,
+        })
+      : [];
 
   return (
     <article className="dp-turn" aria-label={`分析回合 ${runId}`}>
@@ -353,26 +458,47 @@ export default function ReportCard({
         </div>
         <div className="dp-user-bubble">
           <p className="dp-user-text">{questionText}</p>
-          <div className="dp-meta-chips">
-            {summary.parent_run_id && <span className="dp-chip">↳ 续跑 / 追问</span>}
-            {summary.route && (
-              <span className="dp-chip">
-                {summary.route === 'dsl'
-                  ? 'DSL 路径'
-                  : summary.route === 'python'
-                    ? '沙箱 Python'
-                    : summary.route === 'row_followup'
-                      ? '行级追问'
-                      : summary.route}
-              </span>
-            )}
-            {ragSources.length > 0 && <span className="dp-chip">已启用词典 RAG</span>}
-          </div>
+          {summary.parent_run_id && (
+            <div className="dp-user-caption">
+              {summary.route === 'row_followup' ? '↳ 来自行级追问' : '↳ 来自口径确认续跑 / 重跑'}
+            </div>
+          )}
         </div>
       </div>
 
       {/* Agent Structured Report Card */}
       <div className="dp-report-card">
+        {investigation || isLiveInvestigation ? (
+          <InvestigationCard
+            investigation={investigation}
+            liveEvents={liveEvents}
+            isLiveRunning={isLiveRunning}
+            busy={busy}
+            onQuickAsk={onQuickAsk}
+          />
+        ) : guidance ? (
+          <div className="dp-guidance-block">
+            <p className="dp-section-text" style={{ whiteSpace: 'pre-line', color: 'var(--dp-ink)' }}>
+              {guidance}
+            </p>
+            {guidanceSuggestions.length > 0 && onQuickAsk && (
+              <div className="dp-suggest-row" aria-label="推荐分析方向">
+                {guidanceSuggestions.map((idea) => (
+                  <button
+                    key={idea}
+                    type="button"
+                    className="dp-suggest-chip"
+                    disabled={busy}
+                    onClick={() => onQuickAsk(idea)}
+                  >
+                    <Sparkles size={12} />
+                    <span>{idea}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : <>
         {/* Collapsible Execution Strip */}
         <button
           type="button"
@@ -409,6 +535,21 @@ export default function ReportCard({
                 );
               })}
             </div>
+            {planFailures.length > 0 && (
+              <ol className="dp-plan-failures" aria-label="规划失败记录">
+                {planFailures.map((code, index) => (
+                  <li key={index}>第 {index + 1} 次规划 <code>{code}</code></li>
+                ))}
+              </ol>
+            )}
+            {(failed || boundary) && (diagnosticHint || (errorCode && !codeInPlanFailures)) && (
+              <p className="dp-event-diagnostic">
+                {errorCode && !codeInPlanFailures && !hintIncludesCode && (
+                  <code>{errorCode}</code>
+                )}
+                {diagnosticHint && <span>{diagnosticHint}</span>}
+              </p>
+            )}
             {eventsToDisplay.length > 0 ? (
               <div className="dp-event-log">
                 {eventsToDisplay.map((ev) => (
@@ -432,7 +573,7 @@ export default function ReportCard({
         {/* Executive Summary & Trust Badges */}
         {isCompletedAnswer(answer) && (
           <>
-            {run?.narration?.text && (
+            {run?.narration?.text ? (
               <div className="dp-narration-box" aria-label="AI 业务解读">
                 <div className="dp-narration-head">
                   <Sparkles size={13} />
@@ -443,25 +584,25 @@ export default function ReportCard({
                 </div>
                 <p className="dp-narration-text">{run.narration.text}</p>
               </div>
+            ) : (
+              <div className="dp-summary-blocks">
+                {answer.blocks.map((block, idx) => (
+                  <p key={block.claim_id} className="dp-summary-line">
+                    {humanizeBlockText(block.text, columnLabelMap)}
+                    {block.evidence.length > 0 && (
+                      <span
+                        className="dp-cite"
+                        title={block.evidence
+                          .map((ev) => `${ev.artifact_id} · ${ev.entry_id}`)
+                          .join(' | ')}
+                      >
+                        [{idx + 1}]
+                      </span>
+                    )}
+                  </p>
+                ))}
+              </div>
             )}
-
-            <div className="dp-summary-blocks">
-              {answer.blocks.map((block, idx) => (
-                <p key={block.claim_id} className="dp-summary-line">
-                  {block.text}
-                  {block.evidence.length > 0 && (
-                    <span
-                      className="dp-cite"
-                      title={block.evidence
-                        .map((ev) => `${ev.artifact_id} · ${ev.entry_id}`)
-                        .join(' | ')}
-                    >
-                      [{idx + 1}]
-                    </span>
-                  )}
-                </p>
-              ))}
-            </div>
 
             <div className="dp-badge-row">
               <div className="dp-badge-group">
@@ -514,42 +655,66 @@ export default function ReportCard({
         )}
 
         {/* Boundary / Error Display */}
-        {isBoundaryAnswer(answer) && effectiveOutcome !== 'clarification' && (
-          <div
-            className={`dp-boundary-box ${
-              answer.outcome.status === 'refused' ? 'is-error' : 'is-warn'
-            }`}
-          >
+        {(boundary || failed) && (() => {
+          const needsPythonApproval =
+            reasonCode === 'PYTHON_APPROVAL_REQUIRED' ||
+            (reasonCode === 'POLICY_DENIED' && /python route requires explicit run-bound approval/i.test(errorHint ?? ''));
+          const isErrorTone = !needsPythonApproval && (failed || boundary?.outcome.status === 'refused');
+          const rerunQuestion = summary.question;
+          return (
+          <div className={`dp-boundary-box ${isErrorTone ? 'is-error' : 'is-warn'}`}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span
-                className={`dp-chip ${
-                  answer.outcome.status === 'refused' ? 'is-red' : 'is-amber'
-                }`}
-              >
-                {boundaryLabel(answer.outcome.status)}
-              </span>
-              <span style={{ fontSize: 12.5, fontFamily: 'var(--dp-mono)', color: 'var(--dp-secondary)' }}>
-                {answer.outcome.reason_code}
+              <span className={`dp-chip ${isErrorTone ? 'is-red' : 'is-amber'}`}>
+                {needsPythonApproval ? '需要沙箱 Python 授权' : boundaryLabel(boundary?.outcome.status ?? effectiveStatus)}
               </span>
             </div>
             <p className="dp-section-text" style={{ color: 'var(--dp-ink)' }}>
-              {friendlyReasonHint(answer.outcome.reason_code, run?.error_hint ?? summary.error_hint)}
+              {friendlyReasonHint(reasonCode, errorHint, failureStage)}
             </p>
-            {answer.details.missing_fields && answer.details.missing_fields.length > 0 && (
+            {needsPythonApproval && isLatest && onAuthorizePythonRun && rerunQuestion && (
+              <div style={{ marginTop: 4 }}>
+                <button
+                  type="button"
+                  className="dp-btn-primary"
+                  disabled={busy}
+                  onClick={() => onAuthorizePythonRun(rerunQuestion)}
+                >
+                  <Sparkles size={13} />
+                  <span>本次允许沙箱 Python 并重新运行</span>
+                </button>
+              </div>
+            )}
+            {missingFields.length > 0 && (
               <p className="dp-section-text">
-                缺失字段：{answer.details.missing_fields.join('、')}
+                缺失字段：{missingFields.join('、')}
               </p>
             )}
+            {offerStructure && !needsPythonApproval && (failureSuggestions.length > 0 ? (
+              <div className="dp-suggest-row" aria-label="建议尝试的问题">
+                <span className="dp-suggest-label">可以试试：</span>
+                {failureSuggestions.map((item) =>
+                  onQuickAsk ? (
+                    <button
+                      key={item}
+                      type="button"
+                      className="dp-suggest-chip"
+                      disabled={busy}
+                      onClick={() => onQuickAsk(item)}
+                    >
+                      <Sparkles size={12} />
+                      <span>{item}</span>
+                    </button>
+                  ) : (
+                    <span key={item} className="dp-chip">“{item}”</span>
+                  ),
+                )}
+              </div>
+            ) : (
+              <div><button type="button" className="dp-btn-secondary" onClick={onViewStructure}>查看表结构</button></div>
+            ))}
           </div>
-        )}
-
-        {!answer && (effectiveStatus === 'FAILED' || effectiveStatus === 'CANCELLED' || effectiveStatus === 'INTERRUPTED') && (
-          <div className="dp-boundary-box is-error">
-            <p className="dp-section-text" style={{ color: 'var(--dp-red)' }}>
-              {friendlyReasonHint(run?.error_code ?? summary.error_code, run?.error_hint ?? summary.error_hint)}
-            </p>
-          </div>
-        )}
+          );
+        })()}
 
         {/* Standalone Row-Followup Snapshot */}
         {run?.row_evidence && !hasTable && (
@@ -594,7 +759,7 @@ export default function ReportCard({
                     数据表
                   </button>
                 )}
-                {hasChart && (
+                {canShowChartTab && (
                   <button
                     type="button"
                     role="tab"
@@ -758,6 +923,27 @@ export default function ReportCard({
                     )}
                   </div>
                 )}
+
+                {isCompletedAnswer(answer) && run?.narration?.text && answer.blocks.length > 0 && (
+                  <div className="dp-summary-blocks" style={{ paddingTop: 4 }}>
+                    <div className="dp-section-label" style={{ marginBottom: 4 }}>审计核验摘要</div>
+                    {answer.blocks.map((block, idx) => (
+                      <p key={block.claim_id} className="dp-summary-line" style={{ fontSize: 13, color: 'var(--dp-muted)' }}>
+                        {humanizeBlockText(block.text, columnLabelMap)}
+                        {block.evidence.length > 0 && (
+                          <span
+                            className="dp-cite"
+                            title={block.evidence
+                              .map((ev) => `${ev.artifact_id} · ${ev.entry_id}`)
+                              .join(' | ')}
+                          >
+                            [{idx + 1}]
+                          </span>
+                        )}
+                      </p>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -785,7 +971,7 @@ export default function ReportCard({
                               const colMeta = tableColMeta[col];
                               return (
                                 <th key={col} className={colMeta?.hasNumeric ? 'is-num' : ''}>
-                                  {col}
+                                  {columnLabelMap[col] ?? col}
                                   {colMeta?.headerUnit ? ` (${colMeta.headerUnit})` : ''}
                                 </th>
                               );
@@ -933,13 +1119,15 @@ export default function ReportCard({
             )}
 
             {/* Tab 3: Chart */}
-            {tab === 'chart' && hasChart && (
+            {tab === 'chart' && canShowChartTab && (
               <InteractiveChart
-                plotData={plotData}
-                loading={plotLoading}
-                pngUrl={artifactUrl(sessionId, runId, 'chart.png')}
+                plotData={hasChart ? plotData : derivedTablePlot}
+                loading={hasChart ? plotLoading : tableLoading}
+                pngUrl={hasChart ? artifactUrl(sessionId, runId, 'chart.png') : undefined}
                 downloadName={`datapilot_${runId.slice(0, 10)}_chart.png`}
                 displayScale={displayScale}
+                question={summary.question ?? undefined}
+                columnLabelMap={columnLabelMap}
               />
             )}
 
@@ -985,8 +1173,26 @@ export default function ReportCard({
                 )}
               </div>
             )}
+            {followupSuggestions.length > 0 && onQuickAsk && (
+              <div className="dp-suggest-row dp-suggest-footer" aria-label="下一步追问建议">
+                <span className="dp-suggest-label">继续追问：</span>
+                {followupSuggestions.map((item) => (
+                  <button
+                    key={item}
+                    type="button"
+                    className="dp-suggest-chip"
+                    disabled={busy}
+                    onClick={() => onQuickAsk(item)}
+                  >
+                    <Sparkles size={12} />
+                    <span>{item}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </>
         )}
+        </>}
       </div>
     </article>
   );

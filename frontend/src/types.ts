@@ -227,6 +227,41 @@ export interface SessionSummary {
   confirmed_clarifications: Record<string, string>;
 }
 
+export interface InvestigationStepResult {
+  step_index: number;
+  title: string;
+  rationale: string;
+  status: 'completed' | 'empty' | 'failed';
+  basis_text: string;
+  plan_sha256?: string | null;
+  output_kind?: 'scalar' | 'table' | 'chart' | 'empty' | null;
+  metrics: { name?: string; value?: unknown; unit?: string | null; row_count?: number | null }[];
+  table_columns: string[];
+  table_rows: Record<string, unknown>[];
+  table_units: Record<string, string>;
+  row_count: number;
+  elapsed_ms: number;
+  error_code?: string | null;
+}
+
+export interface InvestigationFinding {
+  claim: string;
+  evidence_steps: number[];
+}
+
+export interface InvestigationReport {
+  goal: string;
+  headline: string;
+  summary: string;
+  grounded: boolean;
+  findings: InvestigationFinding[];
+  caveats: string[];
+  steps: InvestigationStepResult[];
+  next_questions: string[];
+  total_elapsed_ms: number;
+  model?: string | null;
+}
+
 export interface RunSummaryView {
   run_id: string;
   session_id: string;
@@ -239,6 +274,9 @@ export interface RunSummaryView {
   verification_level: 'verified_dsl' | 'sandbox_audited' | null;
   error_code: string | null;
   error_hint: string | null;
+  failure_stage?: string | null;
+  guidance?: string;
+  investigation?: InvestigationReport | null;
   created_at_utc: string;
   updated_at_utc: string;
   finished_at_utc: string | null;
@@ -312,11 +350,13 @@ export interface NarrationView {
 
 export interface RunDetailResponse extends RunSummaryView {
   answer: CompletedAnswer | BoundaryAnswer | null;
+  investigation?: InvestigationReport | null;
   row_evidence: RowEvidenceResult | null;
   pending_interrupt: PendingInterruptView | null;
   manifest: ResultManifest | null;
   basis_card: BasisCard | null;
   column_labels?: Record<string, string>;
+  failure_suggestions?: string[];
   narration?: NarrationView | null;
   replay_summary: Record<string, unknown> | null;
   artifacts: ArtifactMeta[];

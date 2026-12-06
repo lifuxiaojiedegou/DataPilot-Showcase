@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { BookOpen, Check, FileSpreadsheet, Plus, Square, X } from 'lucide-react';
 import type { DatasetView } from '../types';
+import { isGuidanceQuestion } from '../utils';
 
 interface ComposerProps {
   datasets: DatasetView[];
@@ -58,13 +59,14 @@ export default function Composer({
   const selectedDatasets = selectedDatasetIds
     .map((id) => datasetMap.get(id))
     .filter((d): d is DatasetView => Boolean(d));
+  const isGuidance = isGuidanceQuestion(question);
 
   const canSend =
     !running &&
     !submitting &&
     !hasPendingInterrupt &&
     question.trim().length > 0 &&
-    selectedDatasets.length > 0;
+    (selectedDatasets.length > 0 || isGuidance);
 
   return (
     <div className="dp-composer-wrap">
@@ -123,7 +125,7 @@ export default function Composer({
             hasPendingInterrupt
               ? '请先完成上方的口径确认或取消澄清，再继续提问…'
               : selectedDatasets.length === 0
-                ? '请先上传表格或选择一个示例场景，再输入分析问题…'
+                ? '可以先说“你好”或问“怎么用”。分析前请上传表格或选择示例…'
                 : '输入分析问题，或点击表格任意行发起追问…（Enter 发送，Shift+Enter 换行）'
           }
           onChange={(e) => onChangeQuestion(e.target.value)}
@@ -179,7 +181,7 @@ export default function Composer({
               disabled={!canSend}
               onClick={onSubmit}
             >
-              <span>{submitting ? '提交中…' : '发送分析'}</span>
+              <span>{submitting ? '提交中…' : isGuidance ? '发送' : '发送分析'}</span>
             </button>
           )}
         </div>
