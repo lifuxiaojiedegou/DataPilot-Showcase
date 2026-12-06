@@ -1079,19 +1079,23 @@ def run_m1_graph(
         model: dict[str, object] = {}
         if run_usage is not None:
             calls = [dict(row) for row in run_usage["rows"]]
+            cached = int(run_usage.get("cached_input_tokens") or 0)
             model.update(
                 model_ms=total_model_ms, model_call_count=run_usage["call_count"],
                 input_tokens=run_usage["input_tokens"], output_tokens=run_usage["output_tokens"],
                 cost_usd=run_usage["cost_usd"], usage_source=usage_source(run_usage["usage_sources"]),
+                **({"cached_input_tokens": cached} if cached > 0 else {}),
             )
         elif event == "exit" and stage_model_calls:
             calls = stage_model_calls
+            cached = sum(int(call.get("cached_input_tokens") or 0) for call in calls)
             model.update(
                 model_ms=stage_model_ms, model_call_count=len(calls),
                 input_tokens=sum(call["input_tokens"] for call in calls),
                 output_tokens=sum(call["output_tokens"] for call in calls),
                 cost_usd=sum((call["cost_usd"] for call in calls), Decimal(0)),
                 usage_source=usage_source([call["usage_source"] for call in calls]),
+                **({"cached_input_tokens": cached} if cached > 0 else {}),
             )
         else:
             calls = []

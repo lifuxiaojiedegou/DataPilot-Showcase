@@ -1432,6 +1432,7 @@ export default function App() {
 
         {rightDrawer.kind === 'metrics' && (
           <MetricsDrawer
+            sessionId={sessionId}
             metrics={sessionState?.metrics ?? []}
             presets={semanticPresets}
             preferences={workspacePrefs}

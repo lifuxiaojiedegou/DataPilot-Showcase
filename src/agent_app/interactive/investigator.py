@@ -1285,6 +1285,7 @@ def run_investigation(
                         input_tokens=response.usage.prompt_tokens,
                         output_tokens=response.usage.completion_tokens,
                         usage_source="provider",
+                        cached_input_tokens=max(0, response.usage.prompt_cache_hit_tokens or 0),
                     )
                 if response.tool_calls:
                     payload = tool_call_to_investigator_action(

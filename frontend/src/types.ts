@@ -428,10 +428,129 @@ export interface RunEventRecord {
   created_at_utc: string;
 }
 
+export interface RunTraceMetricsSummary {
+  run_id: string;
+  status: string | null;
+  route: string | null;
+  outcome_kind: string | null;
+  verification_level: string | null;
+  duration_ms: number | null;
+  model_ms: number | null;
+  model_call_count: number;
+  billed_calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  cache_hit_rate: number | null;
+  cost_usd: number;
+  transport_retries: number;
+  self_heal_calls: number;
+  usage_sources: string[];
+  stages: {
+    stage: string;
+    calls: number;
+    input_tokens: number;
+    output_tokens: number;
+    cached_input_tokens: number;
+    cache_hit_rate: number | null;
+    cost_usd: number;
+  }[];
+  error_code: string | null;
+  audit_failure_category: string | null;
+}
+
 export interface RunTraceResponse {
   run_id: string;
   events: RunEventRecord[];
   trace_records: Record<string, unknown>[];
+  metrics_summary?: RunTraceMetricsSummary;
+}
+
+export interface LatencyBucket {
+  count: number;
+  p50: number | null;
+  p95: number | null;
+  max: number | null;
+  avg: number | null;
+}
+
+export interface ObservabilitySummary {
+  scope: {
+    mode: 'session' | 'workspace';
+    session_id: string | null;
+    days: number;
+    generated_at_utc: string;
+  };
+  runs: {
+    total: number;
+    succeeded: number;
+    failed: number;
+    running: number;
+    cancelled: number;
+    interrupted: number;
+    success_rate: number | null;
+    by_route: Record<string, number>;
+    by_verification_level: Record<string, number>;
+    failures_by_code: Record<string, number>;
+    failures_by_category: Record<string, number>;
+  };
+  tokens_and_cost: {
+    total_model_calls: number;
+    billed_calls: number;
+    avg_calls_per_run: number;
+    total_input_tokens: number;
+    total_output_tokens: number;
+    total_cached_input_tokens: number;
+    prompt_cache_hit_rate: number | null;
+    total_cost_usd: number;
+    avg_cost_per_run_usd: number;
+    transport_retries: number;
+    self_heal_calls: number;
+    by_stage: Record<
+      string,
+      {
+        calls: number;
+        input_tokens: number;
+        output_tokens: number;
+        cached_input_tokens: number;
+        cache_hit_rate: number | null;
+        cost_usd: number;
+      }
+    >;
+    by_model: {
+      provider: string;
+      model_alias: string;
+      calls: number;
+      input_tokens: number;
+      output_tokens: number;
+      cached_input_tokens: number;
+      cache_hit_rate: number | null;
+      cost_usd: number;
+    }[];
+  };
+  latency_ms: {
+    overall: LatencyBucket;
+    single_turn: LatencyBucket;
+    investigation: LatencyBucket;
+  };
+  recent_runs: {
+    run_id: string;
+    session_id: string | null;
+    question: string;
+    status: string;
+    route: string;
+    outcome_kind: string | null;
+    verification_level: string | null;
+    duration_ms: number | null;
+    model_calls: number;
+    input_tokens: number;
+    output_tokens: number;
+    cached_input_tokens: number;
+    cache_hit_rate: number | null;
+    cost_usd: number;
+    error_code: string | null;
+    created_at_utc: string | null;
+  }[];
 }
 
 export interface ApiErrorPayload {

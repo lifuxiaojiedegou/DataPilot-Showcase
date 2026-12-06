@@ -23,12 +23,17 @@ class _Provider:
         self.settings = settings
         self._usage = local()
 
-    def consume_last_usage(self) -> tuple[int | None, int | None, UsageSource]:
+    def consume_last_usage_detail(self) -> tuple[int | None, int | None, UsageSource, int]:
         usage = getattr(self._usage, "last", None)
         self._usage.last = None
         if usage is not None and usage.is_observed:
-            return usage.prompt_tokens, usage.completion_tokens, "provider"
-        return None, None, "estimated"
+            cached = usage.prompt_cache_hit_tokens if isinstance(usage.prompt_cache_hit_tokens, int) else 0
+            return usage.prompt_tokens, usage.completion_tokens, "provider", max(0, cached)
+        return None, None, "estimated", 0
+
+    def consume_last_usage(self) -> tuple[int | None, int | None, UsageSource]:
+        prompt_tokens, completion_tokens, source, _ = self.consume_last_usage_detail()
+        return prompt_tokens, completion_tokens, source
 
     def _redact(self, text: str) -> str:
         secret = self.settings.api_key

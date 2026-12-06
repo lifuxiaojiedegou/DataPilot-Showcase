@@ -5,6 +5,7 @@ import type {
   HealthStatus,
   MetricDefinition,
   MetricDefinitionInput,
+  ObservabilitySummary,
   PaginatedTableResponse,
   PlotDataArtifact,
   ProfileOut,
@@ -458,4 +459,19 @@ export function subscribeRunEvents(
     closed = true;
     source.close();
   };
+}
+
+export function getObservabilitySummary(
+  sessionId: string | null,
+  options?: { scope?: 'session' | 'workspace'; days?: number; recentLimit?: number },
+): Promise<ObservabilitySummary> {
+  const scope = options?.scope ?? (sessionId ? 'session' : 'workspace');
+  const qs = new URLSearchParams({
+    scope,
+    days: String(options?.days ?? 7),
+    recent_limit: String(options?.recentLimit ?? 15),
+  });
+  return requestJson<ObservabilitySummary>(`/api/observability/summary?${qs.toString()}`, {
+    sessionId: scope === 'session' ? (sessionId ?? undefined) : undefined,
+  });
 }

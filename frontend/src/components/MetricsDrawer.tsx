@@ -1,14 +1,17 @@
-import { useState } from 'react';
-import { BookOpen, Check, Plus, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Activity, BookOpen, Check, Plus, RefreshCw, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react';
+import { getObservabilitySummary } from '../api';
 import type {
   MetricDefinition,
   MetricDefinitionInput,
+  ObservabilitySummary,
   SemanticPresetPack,
   WorkspacePreferences,
   WorkspacePreferencesInput,
 } from '../types';
 
 interface MetricsDrawerProps {
+  sessionId: string | null;
   metrics: MetricDefinition[];
   presets: SemanticPresetPack[];
   preferences: WorkspacePreferences;
@@ -38,7 +41,19 @@ function slugifyMetricId(name: string): string {
   return ascii || `biz.metric_${Date.now().toString(36).slice(-4)}`;
 }
 
+function fmtDurationMs(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms)) return '—';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(1)} s`;
+}
+
+function fmtPct(ratio: number | null): string {
+  if (ratio === null || !Number.isFinite(ratio)) return '—';
+  return `${(ratio * 100).toFixed(1)}%`;
+}
+
 export default function MetricsDrawer({
+  sessionId,
   metrics,
   presets,
   preferences,
@@ -51,9 +66,36 @@ export default function MetricsDrawer({
   onApplyPreset,
   onSavePreferences,
 }: MetricsDrawerProps) {
-  const [tab, setTab] = useState<'metrics' | 'presets' | 'preferences'>(
+  const [tab, setTab] = useState<'metrics' | 'presets' | 'preferences' | 'observability'>(
     metrics.length > 0 ? 'metrics' : 'presets',
   );
+  const [obsScope, setObsScope] = useState<'session' | 'workspace'>(sessionId ? 'session' : 'workspace');
+  const [obsDays, setObsDays] = useState<number>(7);
+  const [obsData, setObsData] = useState<ObservabilitySummary | null>(null);
+  const [obsLoading, setObsLoading] = useState(false);
+  const [obsError, setObsError] = useState<string | null>(null);
+  const [obsRefreshTick, setObsRefreshTick] = useState(0);
+
+  useEffect(() => {
+    if (tab !== 'observability') return;
+    let cancelled = false;
+    setObsLoading(true);
+    setObsError(null);
+    const effectiveScope = obsScope === 'session' && !sessionId ? 'workspace' : obsScope;
+    void getObservabilitySummary(sessionId, { scope: effectiveScope, days: obsDays, recentLimit: 15 })
+      .then((res) => {
+        if (!cancelled) setObsData(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setObsError(err instanceof Error ? err.message : '加载运行观测指标失败');
+      })
+      .finally(() => {
+        if (!cancelled) setObsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, obsScope, obsDays, sessionId, obsRefreshTick]);
   const [prefScale, setPrefScale] = useState<'raw' | 'wan'>(preferences.default_unit_scale);
   const [prefGrain, setPrefGrain] = useState<'auto' | 'day' | 'week' | 'month' | 'quarter'>(
     preferences.preferred_date_grain,
@@ -178,6 +220,14 @@ export default function MetricsDrawer({
               onClick={() => setTab('preferences')}
             >
               偏好记忆
+            </button>
+            <button
+              type="button"
+              className={`dp-seg-btn ${tab === 'observability' ? 'is-active' : ''}`}
+              style={{ flex: 1 }}
+              onClick={() => setTab('observability')}
+            >
+              运行观测
             </button>
           </div>
         </div>
@@ -468,7 +518,7 @@ export default function MetricsDrawer({
                 </div>
               ))}
             </div>
-          ) : (
+          ) : tab === 'preferences' ? (
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
@@ -567,6 +617,180 @@ export default function MetricsDrawer({
                 </button>
               </div>
             </form>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--dp-muted)' }}>
+                  <Activity size={13} />
+                  <span>LLM 遥测、缓存命中与延迟分布</span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <select
+                    className="dp-input"
+                    style={{ width: 'auto', padding: '4px 8px', fontSize: 12 }}
+                    value={obsScope}
+                    onChange={(e) => setObsScope(e.target.value as 'session' | 'workspace')}
+                  >
+                    {sessionId && <option value="session">当前会话</option>}
+                    <option value="workspace">全局工作区</option>
+                  </select>
+                  <select
+                    className="dp-input"
+                    style={{ width: 'auto', padding: '4px 8px', fontSize: 12 }}
+                    value={obsDays}
+                    onChange={(e) => setObsDays(Number(e.target.value))}
+                  >
+                    <option value={7}>近 7 天</option>
+                    <option value={30}>近 30 天</option>
+                    <option value={0}>全部</option>
+                  </select>
+                  <button
+                    type="button"
+                    className="dp-pill-btn"
+                    disabled={obsLoading}
+                    onClick={() => setObsRefreshTick((n) => n + 1)}
+                    title="刷新观测数据"
+                  >
+                    <RefreshCw size={12} />
+                  </button>
+                </div>
+              </div>
+
+              {obsError && <div className="dp-banner is-error">{obsError}</div>}
+
+              {obsLoading && !obsData ? (
+                <div style={{ fontSize: 12, color: 'var(--dp-muted)', padding: '16px 0', textAlign: 'center' }}>
+                  正在聚合遥测指标…
+                </div>
+              ) : obsData ? (
+                <>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                    <div style={{ border: '1px solid var(--dp-border)', borderRadius: 10, padding: 10, background: 'var(--dp-surface)' }}>
+                      <div style={{ fontSize: 11, color: 'var(--dp-muted)' }}>运行成功率</div>
+                      <div style={{ fontSize: 18, fontWeight: 600, marginTop: 2 }}>
+                        {fmtPct(obsData.runs.success_rate)}
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--dp-muted)', marginTop: 2 }}>
+                        成功 {obsData.runs.succeeded} / 总计 {obsData.runs.total}
+                        {obsData.runs.failed > 0 ? ` · 失败 ${obsData.runs.failed}` : ''}
+                      </div>
+                    </div>
+
+                    <div style={{ border: '1px solid var(--dp-border)', borderRadius: 10, padding: 10, background: 'var(--dp-surface)' }}>
+                      <div style={{ fontSize: 11, color: 'var(--dp-muted)' }}>Prompt Cache 命中率</div>
+                      <div style={{ fontSize: 18, fontWeight: 600, marginTop: 2 }}>
+                        {fmtPct(obsData.tokens_and_cost.prompt_cache_hit_rate)}
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--dp-muted)', marginTop: 2 }}>
+                        缓存 {obsData.tokens_and_cost.total_cached_input_tokens.toLocaleString()} / 输入{' '}
+                        {obsData.tokens_and_cost.total_input_tokens.toLocaleString()}
+                      </div>
+                    </div>
+
+                    <div style={{ border: '1px solid var(--dp-border)', borderRadius: 10, padding: 10, background: 'var(--dp-surface)' }}>
+                      <div style={{ fontSize: 11, color: 'var(--dp-muted)' }}>端到端耗时 (P50 / P95)</div>
+                      <div style={{ fontSize: 15, fontWeight: 600, marginTop: 4 }}>
+                        {fmtDurationMs(obsData.latency_ms.overall.p50)} / {fmtDurationMs(obsData.latency_ms.overall.p95)}
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--dp-muted)', marginTop: 2 }}>
+                        单轮 {fmtDurationMs(obsData.latency_ms.single_turn.p50)} · 归因{' '}
+                        {fmtDurationMs(obsData.latency_ms.investigation.p50)}
+                      </div>
+                    </div>
+
+                    <div style={{ border: '1px solid var(--dp-border)', borderRadius: 10, padding: 10, background: 'var(--dp-surface)' }}>
+                      <div style={{ fontSize: 11, color: 'var(--dp-muted)' }}>Token 费用与调用</div>
+                      <div style={{ fontSize: 16, fontWeight: 600, marginTop: 3 }}>
+                        ${obsData.tokens_and_cost.total_cost_usd.toFixed(4)}
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--dp-muted)', marginTop: 2 }}>
+                        {obsData.tokens_and_cost.total_model_calls} 次调用 · 均 {obsData.tokens_and_cost.avg_calls_per_run}/次
+                        {obsData.tokens_and_cost.self_heal_calls > 0
+                          ? ` · 自愈 ${obsData.tokens_and_cost.self_heal_calls}`
+                          : ''}
+                      </div>
+                    </div>
+                  </div>
+
+                  {Object.keys(obsData.runs.by_route).length > 0 && (
+                    <div style={{ border: '1px solid var(--dp-border)', borderRadius: 10, padding: 10 }}>
+                      <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 6 }}>执行路径分布</div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                        {Object.entries(obsData.runs.by_route).map(([route, count]) => (
+                          <span key={route} className="dp-badge">
+                            {route}: {count}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {Object.keys(obsData.runs.failures_by_code).length > 0 && (
+                    <div style={{ border: '1px solid var(--dp-border)', borderRadius: 10, padding: 10 }}>
+                      <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 6 }}>失败原因分布</div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                        {Object.entries(obsData.runs.failures_by_code).map(([code, count]) => (
+                          <span key={code} className="dp-badge is-warn">
+                            {code}: {count}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div style={{ border: '1px solid var(--dp-border)', borderRadius: 10, padding: 10 }}>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 6 }}>
+                      最近运行明细 ({obsData.recent_runs.length})
+                    </div>
+                    {obsData.recent_runs.length === 0 ? (
+                      <div style={{ fontSize: 12, color: 'var(--dp-muted)' }}>当前筛选范围内暂无运行记录。</div>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        {obsData.recent_runs.map((item) => (
+                          <div
+                            key={item.run_id}
+                            style={{
+                              border: '1px solid var(--dp-border)',
+                              borderRadius: 8,
+                              padding: '7px 9px',
+                              fontSize: 11.5,
+                              background: 'var(--dp-surface)',
+                            }}
+                          >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center' }}>
+                              <span
+                                style={{
+                                  fontWeight: 500,
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                }}
+                                title={item.question}
+                              >
+                                {item.question || item.run_id}
+                              </span>
+                              <span
+                                className={`dp-badge ${item.status === 'SUCCEEDED' ? '' : 'is-warn'}`}
+                                style={{ flexShrink: 0 }}
+                              >
+                                {item.route} · {item.status}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: 11, color: 'var(--dp-muted)', marginTop: 4, display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                              <span>耗时 {fmtDurationMs(item.duration_ms)}</span>
+                              <span>调用 {item.model_calls}</span>
+                              <span>缓存 {fmtPct(item.cache_hit_rate)}</span>
+                              <span>${item.cost_usd.toFixed(4)}</span>
+                              {item.error_code && <span>错误: {item.error_code}</span>}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </>
+              ) : null}
+            </div>
           )}
         </div>
       </aside>

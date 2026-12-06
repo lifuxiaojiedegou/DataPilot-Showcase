@@ -144,6 +144,7 @@ CREATE TABLE IF NOT EXISTS model_usage (
     usage_source TEXT NOT NULL CHECK (usage_source IN ('provider', 'estimated', 'offline_fixture')),
     input_tokens INTEGER NOT NULL CHECK (input_tokens >= 0),
     output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
+    cached_input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cached_input_tokens >= 0),
     input_tokens_observed INTEGER NOT NULL CHECK (input_tokens_observed IN (0, 1)),
     output_tokens_observed INTEGER NOT NULL CHECK (output_tokens_observed IN (0, 1)),
     cost_usd TEXT NOT NULL,
@@ -204,6 +205,7 @@ class ModelUsageSummary(TypedDict):
     call_count: int
     input_tokens: int
     output_tokens: int
+    cached_input_tokens: int
     observed_input_tokens: int | None
     observed_output_tokens: int | None
     cost_usd: Decimal
@@ -304,6 +306,12 @@ class RunStore:
                         """
                     )
                 connection.execute("DROP TABLE model_usage_legacy")
+            usage_columns = {row["name"] for row in connection.execute("PRAGMA table_info(model_usage)")}
+            if "cached_input_tokens" not in usage_columns:
+                connection.execute(
+                    "ALTER TABLE model_usage ADD COLUMN cached_input_tokens INTEGER NOT NULL DEFAULT 0 "
+                    "CHECK (cached_input_tokens >= 0)"
+                )
             for statement in _MODEL_USAGE_INDEXES:
                 connection.execute(statement)
 
@@ -1343,20 +1351,22 @@ class RunStore:
     def finalize_model_usage(
         self, usage_id: int, *, run_id: str, input_tokens: int, output_tokens: int,
         input_tokens_observed: bool, output_tokens_observed: bool, cost_usd: Decimal,
-        billed: bool, usage_source: str, status: str,
+        billed: bool, usage_source: str, status: str, cached_input_tokens: int = 0,
     ) -> None:
         if status not in {"succeeded", "failed", "uncertain"}:
             raise ValueError("Invalid final model usage status")
+        safe_cached = max(0, int(cached_input_tokens))
         with self._connect() as connection:
             updated = connection.execute(
                 """
                 UPDATE model_usage
-                SET input_tokens = ?, output_tokens = ?, input_tokens_observed = ?, output_tokens_observed = ?,
+                SET input_tokens = ?, output_tokens = ?, cached_input_tokens = ?,
+                    input_tokens_observed = ?, output_tokens_observed = ?,
                     cost_usd = ?, billed = ?, usage_source = ?, status = ?
                 WHERE usage_id = ? AND run_id = ? AND status = 'reserved'
                 """,
                 (
-                    input_tokens, output_tokens, input_tokens_observed, output_tokens_observed,
+                    input_tokens, output_tokens, safe_cached, input_tokens_observed, output_tokens_observed,
                     _encode_model_cost(cost_usd), billed, usage_source, status, usage_id, run_id,
                 ),
             ).rowcount
@@ -1433,10 +1443,12 @@ class RunStore:
         ).fetchall()
         input_tokens = sum(row["input_tokens"] for row in rows)
         output_tokens = sum(row["output_tokens"] for row in rows)
+        cached_input_tokens = sum(int(row["cached_input_tokens"] or 0) for row in rows)
         return {
             "call_count": len(rows),
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
+            "cached_input_tokens": cached_input_tokens,
             "observed_input_tokens": input_tokens if all(row["input_tokens_observed"] for row in rows) else None,
             "observed_output_tokens": output_tokens if all(row["output_tokens_observed"] for row in rows) else None,
             "cost_usd": sum((Decimal(row["cost_usd"]) for row in rows), Decimal(0)),
@@ -1446,6 +1458,54 @@ class RunStore:
             "usage_sources": sorted({row["usage_source"] for row in rows}),
             "rows": rows,
         }
+
+    def list_runs_for_observability(
+        self,
+        *,
+        session_id: str | None = None,
+        since_utc: str | None = None,
+        limit: int = 500,
+    ) -> list[sqlite3.Row]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if since_utc is not None:
+            clauses.append("created_at_utc >= ?")
+            params.append(since_utc)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(int(limit), 2000)))
+        with self._connect() as connection:
+            return connection.execute(
+                f"""
+                SELECT run_id, session_id, status, attempt, route, verification_level, outcome_kind,
+                       question, error_code, error_hint, failure_stage, trace_path,
+                       created_at_utc, updated_at_utc, finished_at_utc
+                FROM runs
+                {where}
+                ORDER BY created_at_utc DESC, run_id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+
+    def list_model_usage_for_runs(self, run_ids: Iterable[str]) -> list[sqlite3.Row]:
+        ids = list(dict.fromkeys(run_ids))
+        if not ids:
+            return []
+        rows: list[sqlite3.Row] = []
+        with self._connect() as connection:
+            for start in range(0, len(ids), 400):
+                chunk = ids[start:start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                rows.extend(
+                    connection.execute(
+                        f"SELECT * FROM model_usage WHERE run_id IN ({placeholders}) ORDER BY usage_id",
+                        chunk,
+                    ).fetchall()
+                )
+        return rows
 
     def register_artifacts(
         self, run_id: str, artifacts: Iterable[tuple[str, str, int, Path]]

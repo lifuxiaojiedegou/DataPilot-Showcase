@@ -16,6 +16,7 @@ from agent_app.interactive.evidence import inspect_published_row_evidence
 from agent_app.interactive.guidance import is_guidance_question
 from agent_app.interactive.runtime import InteractiveRuntime
 from agent_app.interactive.schemas import BoundedText, ClarificationResponse, DatasetPointer, RowFollowupRequest
+from agent_app.observability import build_observability_summary, summarize_run_telemetry
 from agent_app.runtime_core.profile import profile_cache_version
 from agent_app.sandbox.executor import SandboxInfraError, SandboxRunnerError
 from agent_app.sandbox.profile_runner import run_preview_dataset, run_profile_dataset
@@ -718,13 +719,40 @@ def _trace_records(run: Row, root: Path) -> list[dict]:
     return records
 
 
+@router.get("/observability/summary")
+def observability_summary(
+    request: Request,
+    runtime: Runtime,
+    scope: str = Query("session", pattern="^(session|workspace)$"),
+    days: int = Query(7, ge=0, le=365),
+    recent_limit: int = Query(20, ge=1, le=50),
+):
+    target_session = _caller(request) if scope == "session" else None
+    return build_observability_summary(
+        runtime.store,
+        session_id=target_session,
+        days=days,
+        recent_limit=recent_limit,
+        logs_root=runtime.logs_root,
+    )
+
+
 @router.get("/runs/{run_id}/trace")
 def trace(run_id: str, request: Request, runtime: Runtime):
     session_id = _caller(request)
     run = runtime.store.get_run_for_session(run_id, session_id)
+    records = _trace_records(run, runtime.logs_root)
     return {
-        "run_id": run_id, "events": runtime.store.list_run_events(run_id, session_id=session_id),
-        "trace_records": _trace_records(run, runtime.logs_root),
+        "run_id": run_id,
+        "events": runtime.store.list_run_events(run_id, session_id=session_id),
+        "trace_records": records,
+        "metrics_summary": summarize_run_telemetry(
+            runtime.store,
+            run_id,
+            run=dict(run),
+            trace_records=records,
+            logs_root=runtime.logs_root,
+        ),
     }
 
 

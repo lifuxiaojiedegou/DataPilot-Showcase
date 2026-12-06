@@ -1134,6 +1134,7 @@ class PostPublicationNarrator:
                         input_tokens=resp.usage.prompt_tokens,
                         output_tokens=resp.usage.completion_tokens,
                         usage_source="provider",
+                        cached_input_tokens=max(0, resp.usage.prompt_cache_hit_tokens or 0),
                     )
                 payload = parsed_payload
                 resp_content = resp.content

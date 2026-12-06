@@ -85,6 +85,7 @@ class ModelCallMetadata:
     input_tokens: int | None = None
     output_tokens: int | None = None
     usage_source: UsageSource = "offline_fixture"
+    cached_input_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -104,6 +105,7 @@ class ModelCallUsage:
     billed: bool
     status: CallStatus
     utc_day: str
+    cached_input_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -166,16 +168,27 @@ def get_model_metadata(provider: object, stage: ModelStage) -> ModelCallMetadata
 
 
 def consume_model_usage(provider: object, metadata: ModelCallMetadata) -> ModelCallMetadata:
-    if getattr_static(provider, "consume_last_usage", None) is None:
+    cached_tokens = 0
+    if getattr_static(provider, "consume_last_usage_detail", None) is not None:
+        input_tokens, output_tokens, source, raw_cached = getattr(provider, "consume_last_usage_detail")()
+        cached_tokens = raw_cached if type(raw_cached) is int and raw_cached >= 0 else 0
+    elif getattr_static(provider, "consume_last_usage", None) is not None:
+        raw_usage = getattr(provider, "consume_last_usage")()
+        if len(raw_usage) >= 4:
+            input_tokens, output_tokens, source, raw_cached = raw_usage[:4]
+            cached_tokens = raw_cached if type(raw_cached) is int and raw_cached >= 0 else 0
+        else:
+            input_tokens, output_tokens, source = raw_usage
+    else:
         if (metadata.provider, metadata.model_alias) == ("offline", "fixture"):
             return metadata
-        return replace(metadata, input_tokens=None, output_tokens=None, usage_source="estimated")
-    input_tokens, output_tokens, source = getattr(provider, "consume_last_usage")()
+        return replace(metadata, input_tokens=None, output_tokens=None, usage_source="estimated", cached_input_tokens=0)
     return replace(
         metadata,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         usage_source=source if source in ("provider", "estimated", "offline_fixture") else "estimated",
+        cached_input_tokens=cached_tokens,
     )
 
 
@@ -279,17 +292,28 @@ class BudgetGuard:
                 if input_observed and output_observed:
                     source = "provider"
 
+        cached_input_tokens = 0
+        if (
+            not undelivered
+            and status != "uncertain"
+            and metadata is not None
+            and type(metadata.cached_input_tokens) is int
+            and metadata.cached_input_tokens > 0
+        ):
+            cached_input_tokens = min(input_tokens, metadata.cached_input_tokens)
+
         billed = price.billed and not undelivered
         cost = compute_cost_usd(price, input_tokens, output_tokens) if billed else Decimal(0)
         self.store.finalize_model_usage(
             reservation.usage_id, run_id=self.run_id, input_tokens=input_tokens, output_tokens=output_tokens,
             input_tokens_observed=input_observed, output_tokens_observed=output_observed,
             cost_usd=cost, billed=billed, usage_source=source, status=status,
+            cached_input_tokens=cached_input_tokens,
         )
         return ModelCallUsage(
             reservation.usage_id, requested.provider, requested.model_alias, requested.prompt_version,
             requested.schema_version, price.pricing_version, input_tokens, output_tokens, input_observed,
-            output_observed, source, cost, billed, status, reservation.utc_day,
+            output_observed, source, cost, billed, status, reservation.utc_day, cached_input_tokens,
         )
 
     def check_after_request(self, usage: ModelCallUsage) -> None:

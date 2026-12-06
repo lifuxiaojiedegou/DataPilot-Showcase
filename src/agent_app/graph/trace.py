@@ -105,6 +105,7 @@ class TraceWriter:
         artifacts: list[dict[str, object]] | None = None,
         audit_failure_category: str | None = None,
         rag_sources: list[str] | None = None,
+        cached_input_tokens: int | None = None,
     ) -> None:
         record = {
             "trace_id": self.trace_id, "run_id": self.run_id, "event_seq": self.event_seq + 1,
@@ -127,6 +128,8 @@ class TraceWriter:
         }
         if rag_sources is not None:
             record["rag_sources"] = rag_sources
+        if cached_input_tokens is not None:
+            record["cached_input_tokens"] = cached_input_tokens
         line = json.dumps(record, allow_nan=False, ensure_ascii=False)
         with self.path.open("a", encoding="utf-8", newline="\n") as stream:
             stream.write(line + "\n")
