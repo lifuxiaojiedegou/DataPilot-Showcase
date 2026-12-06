@@ -161,6 +161,16 @@ def test_semantic_metrics_storage_and_api_crud(tmp_path: Path, monkeypatch):
         assert client.delete(f"/api/sessions/{sid1}", headers=h1).status_code == 200
 
 
+def _wait_run_succeeded(client: TestClient, run_id: str, headers: dict[str, str]) -> dict:
+    ev = client.get(f"/api/runs/{run_id}/events", headers=headers)
+    assert ev.status_code == 200, ev.text
+    resp = client.get(f"/api/runs/{run_id}", headers=headers)
+    assert resp.status_code == 200, resp.text
+    detail = resp.json()
+    assert detail["status"] == "SUCCEEDED", detail
+    return detail
+
+
 def test_semantic_layer_flows_into_planner_and_basis_card_without_leaking_to_clean_sessions(tmp_path: Path, monkeypatch):
     captured_contexts: list[list[dict[str, str]]] = []
 
@@ -229,19 +239,13 @@ def test_semantic_layer_flows_into_planner_and_basis_card_without_leaking_to_cle
             headers=clean_h,
             files={"file": ("sales.csv", SAMPLE_CSV, "text/csv")},
         ).json()
-        r1 = client.post(
+        r1_resp = client.post(
             "/api/runs",
             headers=clean_h,
             json={"question": "统计净销售额", "dataset_ids": [ds_clean["dataset_id"]], "rag_enabled": False},
-        ).json()
-        # Wait for worker
-        runtime._active  # ensure runtime initialized
-        detail1 = None
-        for _ in range(50):
-            detail1 = client.get(f"/api/runs/{r1['run_id']}", headers=clean_h).json()
-            if detail1["status"] == "SUCCEEDED":
-                break
-        assert detail1 is not None and detail1["status"] == "SUCCEEDED"
+        )
+        assert r1_resp.status_code == 202, r1_resp.text
+        detail1 = _wait_run_succeeded(client, r1_resp.json()["run_id"], clean_h)
         assert detail1["basis_card"].get("rag_sources") in (None, [])
         assert captured_contexts[-1] == []
 
@@ -258,17 +262,13 @@ def test_semantic_layer_flows_into_planner_and_basis_card_without_leaking_to_cle
                 unit="CNY",
             ),
         )
-        r2 = client.post(
+        r2_resp = client.post(
             "/api/runs",
             headers=clean_h,
             json={"question": "统计净销售额", "dataset_ids": [ds_clean["dataset_id"]], "rag_enabled": False},
-        ).json()
-        detail2 = None
-        for _ in range(50):
-            detail2 = client.get(f"/api/runs/{r2['run_id']}", headers=clean_h).json()
-            if detail2["status"] == "SUCCEEDED":
-                break
-        assert detail2 is not None and detail2["status"] == "SUCCEEDED"
+        )
+        assert r2_resp.status_code == 202, r2_resp.text
+        detail2 = _wait_run_succeeded(client, r2_resp.json()["run_id"], clean_h)
         assert detail2["basis_card"]["rag_sources"] == ["semantic:biz.net_sales"]
         assert captured_contexts[-1][0]["document_id"] == "semantic:biz.net_sales"
 
@@ -361,12 +361,7 @@ def test_semantic_layer_flows_into_phase2_investigator_and_codegen_payload(tmp_p
         )
         assert res.status_code == 202, res.text
         run_id = res.json()["run_id"]
-        detail = None
-        for _ in range(100):
-            detail = client.get(f"/api/runs/{run_id}", headers=headers).json()
-            if detail["status"] in {"SUCCEEDED", "FAILED"}:
-                break
-        assert detail is not None and detail["status"] == "SUCCEEDED", detail
+        detail = _wait_run_succeeded(client, run_id, headers)
         inv = detail["investigation"]
         assert inv is not None
         assert "semantic:biz.gross_margin" in inv["rag_sources"]

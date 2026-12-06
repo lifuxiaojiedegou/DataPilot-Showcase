@@ -167,6 +167,32 @@ def test_tool_adapters_convert_planner_and_investigator_calls():
     refine_call = ToolCall(id="c3", name="refine_filter", arguments_raw='{"column_id":"c02"}')
     assert tool_call_to_plan_payload(refine_call) == {"route": "refine", "column_id": "c02"}
 
+    # ask_clarification must strip disallowed keys (basis_card, decision.hint) and align options -> clarification_options
+    clar_call = ToolCall(
+        id="c3b",
+        name="ask_clarification",
+        arguments_raw=json.dumps(
+            {
+                "decision": {"status": "refused", "reason_code": "missing_field", "hint": "not allowed"},
+                "basis_card": {"filters": []},
+                "detail_ids": ["net_profit"],
+                "options": [],
+            }
+        ),
+    )
+    assert tool_call_to_plan_payload(clar_call) == {
+        "route": "decision",
+        "decision": {"status": "refused", "reason_code": "missing_field"},
+        "detail_ids": ["net_profit"],
+    }
+
+    # Tool schema hygiene: no union array types on boundary, no basis_card on ask_clarification
+    planner_tools = {t["function"]["name"]: t["function"]["parameters"] for t in build_planner_tools(allow_python=False)}
+    assert set(planner_tools) == {"run_dsl_query", "ask_clarification"}
+    assert planner_tools["run_dsl_query"]["properties"]["boundary"]["type"] == "object"
+    assert "basis_card" not in planner_tools["ask_clarification"]["properties"]
+    assert planner_tools["ask_clarification"]["required"] == ["decision", "detail_ids"]
+
     inv_dsl = ToolCall(
         id="c4",
         name="run_dsl_step",
@@ -221,7 +247,11 @@ def test_planner_accepts_native_tool_call_and_blocks_secret_leak():
         "boundary": None,
     }
 
-    def handler(_request: httpx.Request) -> httpx.Response:
+    seen_tools: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_tools.append([t["function"]["name"] for t in body.get("tools", [])])
         return _tool_response("run_dsl_query", dsl_args)
 
     settings = LlmSettings(enabled=True, api_key=API_KEY, model="deepseek-flash")
@@ -247,6 +277,7 @@ def test_planner_accepts_native_tool_call_and_blocks_secret_leak():
         assert isinstance(decision, PlanOut)
         assert decision.route == "dsl"
         assert decision.result.fields[0].field == "total_rev"
+        assert seen_tools == [["run_dsl_query", "ask_clarification"]]
     finally:
         client.close()
 

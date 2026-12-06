@@ -34,6 +34,16 @@ from agent_app.storage.db import RunStore
 from test_m4_step2_api import IMAGE, REPO, LocalExecutor
 from test_m4_step4_mcp import _LiveUvicornServer, _free_loopback_port, _tool_error, _tool_json
 
+def _wait_run_succeeded(client: TestClient, run_id: str, headers: dict[str, str]) -> dict:
+    ev = client.get(f"/api/runs/{run_id}/events", headers=headers)
+    assert ev.status_code == 200, ev.text
+    resp = client.get(f"/api/runs/{run_id}", headers=headers)
+    assert resp.status_code == 200, resp.text
+    detail = resp.json()
+    assert detail["status"] == "SUCCEEDED", detail
+    return detail
+
+
 SALES_CSV = (
     "order_date,channel,net_amount,is_refunded\n"
     "2026-01-10,华东,500,false\n"
@@ -206,16 +216,14 @@ def test_workspace_preferences_defaults_and_cross_session_injection(tmp_path: Pa
             files={"file": ("sales.csv", SALES_CSV, "text/csv")},
         )
         assert up.status_code == 201
-        r1 = client.post(
+        r1_resp = client.post(
             "/api/runs",
             headers=h1,
             json={"question": "按渠道统计销售额 <script>alert(1)</script>", "dataset_ids": ["sales"]},
-        ).json()
-        for _ in range(100):
-            d1 = client.get(f"/api/runs/{r1['run_id']}", headers=h1).json()
-            if d1["status"] == "SUCCEEDED":
-                break
-        assert d1["status"] == "SUCCEEDED", d1
+        )
+        assert r1_resp.status_code == 202, r1_resp.text
+        r1 = r1_resp.json()
+        _wait_run_succeeded(client, r1["run_id"], h1)
         assert seen_planner_prefs[-1] == {
             "preferred_date_grain": "month",
             "default_exclude_refunded": True,
@@ -248,16 +256,14 @@ def test_workspace_preferences_defaults_and_cross_session_injection(tmp_path: Pa
             data={"dataset_id": "sales"},
             files={"file": ("sales.csv", SALES_CSV, "text/csv")},
         ).status_code == 201
-        r2 = client.post(
+        r2_resp = client.post(
             "/api/runs",
             headers=h2,
             json={"question": "为什么2月销售额比1月高？", "dataset_ids": ["sales"]},
-        ).json()
-        for _ in range(100):
-            d2 = client.get(f"/api/runs/{r2['run_id']}", headers=h2).json()
-            if d2["status"] == "SUCCEEDED":
-                break
-        assert d2["status"] == "SUCCEEDED"
+        )
+        assert r2_resp.status_code == 202, r2_resp.text
+        r2 = r2_resp.json()
+        _wait_run_succeeded(client, r2["run_id"], h2)
         inv_payload = json.loads(seen_inv_messages[0][-1]["content"])
         assert inv_payload["user_preferences"]["preferred_date_grain"] == "month"
 

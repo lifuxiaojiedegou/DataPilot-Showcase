@@ -590,7 +590,10 @@ class OpenAICompatiblePlanner(_Provider):
         prior = turn_context.prior_plan if turn_context is not None else None
         refinement_values = _filter_refinement_values(plan_in, prior) if prior is not None else None
         allow_refine = refinement_values is not None
-        allow_python = approval_id is not None
+        interactive = turn_context is not None
+        allow_python = bool(authorized_python_approvals) or (
+            interactive and bool(_PYTHON_CANDIDATE_INTENT.search(plan_in.question))
+        )
 
         try:
             if self.settings.use_tool_calling:
@@ -630,7 +633,6 @@ class OpenAICompatiblePlanner(_Provider):
                 else Filter(column_id=column.id, operator="in", value=values)
             )
             return narrow_plan(prior, column.dataset_id, predicate)
-        interactive = turn_context is not None
         if interactive and payload.get("route") == "decision":
             _normalize_clarification_basis(payload, plan_in)
         decision, options = parse_plan_proposal(payload, approval_id=approval_id, allow_table_overview=interactive)

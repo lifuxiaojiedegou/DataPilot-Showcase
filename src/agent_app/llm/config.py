@@ -35,6 +35,7 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MODEL_PRICE_PRESETS: dict[str, tuple[Decimal, Decimal]] = {
     "deepseek-flash": (Decimal("0.30"), Decimal("1.20")),
     "deepseek-v4-flash": (Decimal("0.30"), Decimal("1.20")),
+    "deepseek-v4-pro": (Decimal("0.60"), Decimal("2.40")),
     "deepseek-chat": (Decimal("0.28"), Decimal("0.42")),
     "deepseek-reasoner": (Decimal("0.55"), Decimal("2.19")),
     "gpt-4o-mini": (Decimal("0.15"), Decimal("0.60")),

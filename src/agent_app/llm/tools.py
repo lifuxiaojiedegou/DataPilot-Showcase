@@ -30,8 +30,11 @@ def build_planner_tools(*, allow_python: bool = False, allow_refine: bool = Fals
                         "steps": {"type": "array", "items": {"type": "object"}, "description": "Ordered DSL steps."},
                         "result": {"type": "object", "description": "Output specification (scalar, table, or chart)."},
                         "boundary": {
-                            "type": ["object", "null"],
-                            "description": "Optional boundary rule (e.g. empty_rows).",
+                            "type": "object",
+                            "description": (
+                                "Optional boundary rule (omit if not needed; e.g. empty_rows, "
+                                "zero_average_equity, or no_filing_at_cutoff)."
+                            ),
                         },
                     },
                     "required": ["steps", "result"],
@@ -43,18 +46,28 @@ def build_planner_tools(*, allow_python: bool = False, allow_refine: bool = Fals
             "function": {
                 "name": "ask_clarification",
                 "description": (
-                    "Ask the user for clarification on ambiguous metrics/columns/dates, or refuse "
-                    "unsupported/out-of-schema requests."
+                    "Return a terminal boundary decision: refuse unsupported/missing-field requests, "
+                    "or ask for clarification on ambiguous metrics/columns/dates."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "decision": {"type": "object", "description": "BoundaryOutcome with status/reason_code/hint."},
-                        "basis_card": {"type": "object", "description": "Audit basis metadata."},
-                        "detail_ids": {"type": "array", "items": {"type": "string"}},
-                        "options": {"type": "array", "items": {"type": "object"}},
+                        "decision": {
+                            "type": "object",
+                            "description": "BoundaryPair with exact keys {status, reason_code}.",
+                        },
+                        "detail_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Referenced missing/ambiguous field or basis IDs (empty list if none).",
+                        },
+                        "clarification_options": {
+                            "type": "array",
+                            "items": {"type": "object"},
+                            "description": "Optional 2..4 clarification choices when status is clarification with 1 detail_id.",
+                        },
                     },
-                    "required": ["decision", "basis_card", "detail_ids"],
+                    "required": ["decision", "detail_ids"],
                 },
             },
         },
@@ -215,7 +228,16 @@ def tool_call_to_plan_payload(call: ToolCall, *, finish_reason: str | None = Non
         inner = args.get("intent") if isinstance(args.get("intent"), dict) and "result" not in args else args
         return {**inner, "route": "python"}
     if call.name == "ask_clarification":
-        return {**args, "route": "decision"}
+        cleaned = {k: v for k, v in args.items() if k not in {"basis_card", "options"}}
+        if "options" in args and "clarification_options" not in cleaned and args["options"]:
+            cleaned["clarification_options"] = args["options"]
+        raw_decision = cleaned.get("decision")
+        if isinstance(raw_decision, dict):
+            cleaned["decision"] = {
+                k: v for k, v in raw_decision.items() if k in {"status", "reason_code"}
+            }
+        cleaned.setdefault("detail_ids", [])
+        return {**cleaned, "route": "decision"}
     if call.name == "refine_filter":
         return {**args, "route": "refine"}
     raise LlmResponseFormatError(f"Unsupported planner tool call: {call.name}")
