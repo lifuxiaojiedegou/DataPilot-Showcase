@@ -3,6 +3,8 @@ import type {
   DatasetPreviewResponse,
   DatasetView,
   HealthStatus,
+  MetricDefinition,
+  MetricDefinitionInput,
   PaginatedTableResponse,
   PlotDataArtifact,
   ProfileOut,
@@ -11,6 +13,7 @@ import type {
   RunEventRecord,
   RunTraceResponse,
   ScenarioView,
+  SemanticPresetPack,
   SessionInfo,
   SessionStateResponse,
 } from './types';
@@ -100,6 +103,47 @@ export function fetchRagDictionary(): Promise<{
   documents: { doc_id: string; title?: string; category?: string; summary?: string }[];
 }> {
   return requestJson('/api/rag/dictionary');
+}
+
+export function listSemanticPresets(): Promise<{ presets: SemanticPresetPack[] }> {
+  return requestJson('/api/semantic/presets');
+}
+
+export function listSessionMetrics(
+  sessionId: string,
+): Promise<{ metrics: MetricDefinition[]; presets: SemanticPresetPack[] }> {
+  return requestJson(`/api/sessions/${encodeURIComponent(sessionId)}/metrics`, { sessionId });
+}
+
+export function upsertSessionMetric(
+  sessionId: string,
+  metricId: string,
+  body: MetricDefinitionInput,
+): Promise<{ metric: MetricDefinition }> {
+  return requestJson(
+    `/api/sessions/${encodeURIComponent(sessionId)}/metrics/${encodeURIComponent(metricId)}`,
+    { method: 'PUT', sessionId, body },
+  );
+}
+
+export function deleteSessionMetric(
+  sessionId: string,
+  metricId: string,
+): Promise<{ deleted: boolean; metric_id: string }> {
+  return requestJson(
+    `/api/sessions/${encodeURIComponent(sessionId)}/metrics/${encodeURIComponent(metricId)}`,
+    { method: 'DELETE', sessionId },
+  );
+}
+
+export function applySessionMetricPreset(
+  sessionId: string,
+  packId: string,
+): Promise<{ pack_id: string; applied_count: number; metrics: MetricDefinition[] }> {
+  return requestJson(
+    `/api/sessions/${encodeURIComponent(sessionId)}/metrics/presets/${encodeURIComponent(packId)}`,
+    { method: 'POST', sessionId },
+  );
 }
 
 export function deleteSession(sessionId: string): Promise<{ deleted: boolean; session_id: string }> {

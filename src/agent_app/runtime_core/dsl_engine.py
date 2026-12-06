@@ -450,6 +450,50 @@ def _fillna(table: _Table, rules: list[dict]) -> tuple[_Table, int, dict[str, in
     return result, affected_rows, per_column_filled
 
 
+def _truncate_date_value(value: Cell, unit: str) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        day = value.date()
+    elif type(value) is date:
+        day = value
+    else:
+        raise DslExecutionError("date_trunc requires date or timestamp values")
+    if unit == "year":
+        return f"{day.year:04d}"
+    if unit == "quarter":
+        return f"{day.year:04d}-Q{(day.month - 1) // 3 + 1}"
+    if unit == "month":
+        return f"{day.year:04d}-{day.month:02d}"
+    if unit == "week":
+        iso_year, iso_week, _ = day.isocalendar()
+        return f"{iso_year:04d}-W{iso_week:02d}"
+    raise DslExecutionError("Unsupported date_trunc unit")
+
+
+def _date_trunc(table: _Table, options: dict) -> _Table:
+    column_id = options["column_id"]
+    unit = options["unit"]
+    output = options["output"]
+    if output in table.kinds:
+        raise DslExecutionError("date_trunc output column already exists")
+    if table.kinds.get(column_id) not in {"date", "timestamp"}:
+        raise DslExecutionError("date_trunc requires a date or timestamp column")
+
+    def augment(row: _Row) -> _Row:
+        return replace(
+            row,
+            cells={**row.cells, output: _truncate_date_value(row.cells[column_id], unit)},
+        )
+
+    return replace(
+        table,
+        kinds={**table.kinds, output: "text"},
+        rows=[augment(row) for row in table.rows],
+        removed_rows=tuple(augment(row) for row in table.removed_rows),
+    )
+
+
 def _period_index(value: Cell, unit: str) -> int:
     if type(value) is date:
         year, month = value.year, value.month
@@ -934,6 +978,8 @@ def _run_step(
         return _deduplicate(table, options["deduplicate"])
     if op == "period_shift":
         return _period_shift(table, options["period_shift"])
+    if op == "date_trunc":
+        return _date_trunc(table, options["date_trunc"])
     if op == "fillna":
         result, affected_rows, per_column_filled = _fillna(table, options["fill"])
         if step_audit is not None:
@@ -1171,7 +1217,7 @@ def _is_row_preserving_post_aggregate(step: dict) -> bool:
         return METRIC_REGISTRY[options["metrics"][0]["name"]].mode == "row"
     if op == "period_shift":
         return options["period_shift"]["keep_unmatched"]
-    return op in {"select", "sort", "fillna"} or (op == "clean" and options["cleaning"]["action"] == "mark")
+    return op in {"select", "sort", "fillna", "date_trunc"} or (op == "clean" and options["cleaning"]["action"] == "mark")
 
 
 def _published_source(plan: dict) -> str | None:

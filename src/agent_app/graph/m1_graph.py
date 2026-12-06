@@ -281,6 +281,7 @@ def run_m1_graph(
     python_route = False
     python_outcome: PythonRunOutcome | None = None
     delivered_rag_sources: tuple[str, ...] = ()
+    delivered_rag_excerpts: tuple[dict[str, str], ...] = ()
     stage_model_calls: list[dict] = []
     stage_model_ms: float | None = None
     total_model_ms: float | None = None
@@ -511,10 +512,12 @@ def run_m1_graph(
             planner_context = {key: value.model_copy(deep=True) for key, value in (_planner_context or {}).items()}
             excerpts = getattr(planner_context.get("turn_context"), "rag_excerpts", ())
             plan_sources = tuple(dict.fromkeys(item.document_id for item in excerpts))
+            plan_excerpts = tuple({"document_id": item.document_id, "text": item.text} for item in excerpts)
 
             def send() -> PlanDecision:
-                nonlocal delivered_rag_sources
+                nonlocal delivered_rag_sources, delivered_rag_excerpts
                 delivered_rag_sources = plan_sources
+                delivered_rag_excerpts = plan_excerpts
                 return planner.propose_plan(
                     plan_copy, retry_feedback=retry_feedback, retry_index=count, **planner_context,
                 )
@@ -762,9 +765,13 @@ def run_m1_graph(
             request = HealIn(
                 ctx=ctx, plan=intent, previous_candidate=previous.model_copy(deep=True) if previous else None,
                 failure=failure.model_copy(deep=True),
+                **({"business_definitions": list(delivered_rag_excerpts)} if delivered_rag_excerpts else {}),
             )
         else:
-            request = CodegenIn(ctx=python_context(state, budget), plan=intent, sdk_version="sandbox_py_v1")
+            request = CodegenIn(
+                ctx=python_context(state, budget), plan=intent, sdk_version="sandbox_py_v1",
+                **({"business_definitions": list(delivered_rag_excerpts)} if delivered_rag_excerpts else {}),
+            )
         def prepare_send() -> Callable[[], Candidate]:
             request_copy = request.model_copy(deep=True)
             if isinstance(request_copy, HealIn):

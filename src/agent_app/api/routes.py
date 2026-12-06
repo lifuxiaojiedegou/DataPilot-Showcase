@@ -21,6 +21,7 @@ from agent_app.sandbox.executor import SandboxInfraError, SandboxRunnerError
 from agent_app.sandbox.profile_runner import run_preview_dataset, run_profile_dataset
 from agent_app.schemas.common import Contract, IdStr, Text, unique_ids
 from agent_app.schemas.profile import ProfileOut
+from agent_app.semantic import MetricDefinitionInput, MetricIdStr, list_preset_packs
 from agent_app.storage.db import RunStore
 from agent_app.storage.intake import ingest_dataset, prepare_dataset_options, register_dataset_options
 
@@ -222,6 +223,11 @@ def rag_dictionary(runtime: Runtime):
     }
 
 
+@router.get("/semantic/presets")
+def list_semantic_presets():
+    return {"presets": [pack.model_dump(mode="json") for pack in list_preset_packs()]}
+
+
 @router.post("/sessions", status_code=201)
 def create_session(runtime: Runtime, body: NewSession | None = None):
     body = body or NewSession()
@@ -260,6 +266,55 @@ def session_state(session_id: str, session: OwnedSession, runtime: Runtime):
         "summary": runtime.get_session_summary(session_id, thread_id).model_dump(mode="json"),
         "datasets": _datasets(store, session_id), "pending_interrupt": _pending(store, session_id, thread_id),
         "runs": _runs(store, session_id),
+        "metrics": [metric.model_dump(mode="json") for metric in runtime.list_session_metrics(session_id)],
+    }
+
+
+@router.get("/sessions/{session_id}/metrics")
+def list_session_metrics(session_id: str, session: OwnedSession, runtime: Runtime):
+    return {
+        "metrics": [metric.model_dump(mode="json") for metric in runtime.list_session_metrics(session_id)],
+        "presets": [pack.model_dump(mode="json") for pack in list_preset_packs()],
+    }
+
+
+@router.put("/sessions/{session_id}/metrics/{metric_id}")
+def upsert_session_metric(
+    session_id: str,
+    metric_id: MetricIdStr,
+    body: MetricDefinitionInput,
+    session: OwnedSession,
+    runtime: Runtime,
+):
+    saved = runtime.upsert_session_metric(session_id, metric_id, body)
+    return {"metric": saved.model_dump(mode="json")}
+
+
+@router.delete("/sessions/{session_id}/metrics/{metric_id}")
+def delete_session_metric(
+    session_id: str,
+    metric_id: MetricIdStr,
+    session: OwnedSession,
+    runtime: Runtime,
+):
+    deleted = runtime.delete_session_metric(session_id, metric_id)
+    if not deleted:
+        raise APIError(404, "NOT_FOUND", "Session metric was not found")
+    return {"deleted": True, "metric_id": metric_id}
+
+
+@router.post("/sessions/{session_id}/metrics/presets/{pack_id}")
+def apply_session_metric_preset(
+    session_id: str,
+    pack_id: MetricIdStr,
+    session: OwnedSession,
+    runtime: Runtime,
+):
+    applied = runtime.apply_metric_preset(session_id, pack_id)
+    return {
+        "pack_id": pack_id,
+        "applied_count": len(applied),
+        "metrics": [metric.model_dump(mode="json") for metric in runtime.list_session_metrics(session_id)],
     }
 
 

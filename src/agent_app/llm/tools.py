@@ -21,8 +21,8 @@ def build_planner_tools(*, allow_python: bool = False, allow_refine: bool = Fals
             "function": {
                 "name": "run_dsl_query",
                 "description": (
-                    "Execute a deterministic audited DSL query (filters, group_by, aggregations, "
-                    "sorting, charts, or registered financial metrics)."
+                    "Execute a deterministic audited DSL query (filters, date_trunc by week/month/quarter/year, "
+                    "group_by, aggregations, sorting, charts, or registered financial metrics)."
                 ),
                 "parameters": {
                     "type": "object",
@@ -114,7 +114,7 @@ def build_investigator_tools(*, allow_python: bool = False) -> list[dict[str, An
                 "name": "run_dsl_step",
                 "description": (
                     "Execute one deterministic verified DSL query step inside the locked sandbox. "
-                    "Prefer this tool whenever sum/avg/count/min/max/filter/group_by suffices."
+                    "Prefer this tool whenever filter/date_trunc/sum/avg/count/min/max/group_by suffices."
                 ),
                 "parameters": {
                     "type": "object",

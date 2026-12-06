@@ -47,6 +47,7 @@ _OPTIONS_BY_OP = {
     "align": {"alignment"},
     "metric": {"metrics", "calendar", "date_column", "group_by"},
     "period_shift": {"period_shift"},
+    "date_trunc": {"date_trunc"},
 }
 SUPPORTED_OPS = M2_SUPPORTED_OPS = M1_SUPPORTED_OPS = frozenset(_OPTIONS_BY_OP)
 DISCLOSURE_AUDIT_INVARIANTS = frozenset({"published_at_alignment", "disclosure_dates_verified"})
@@ -442,6 +443,13 @@ def _step_schema(
             if not _compatible_operand(rule.value, kind) or (kind == "integer" and type(rule.value) is not int):
                 raise PlanValidationError("TYPE_ERROR", "A fill value does not match its column kind")
         return schema.copy()
+    if step.op == "date_trunc":
+        trunc = options.date_trunc
+        if _column(schema, trunc.column_id) not in {"date", "timestamp"}:
+            raise PlanValidationError("TYPE_ERROR", "date_trunc requires a date or timestamp column")
+        if trunc.output in schema:
+            raise PlanValidationError("COLUMN_MISMATCH", "date_trunc output column must be new to the schema")
+        return {**schema, trunc.output: "text"}
     if step.op == "period_shift":
         shift = options.period_shift
         period_kinds = {"date", "text", "integer"} if shift.unit == "year" else {"date", "text"}
@@ -1030,7 +1038,7 @@ def validate_plan(
         column_refs[step.id] = refs
         mode = METRIC_REGISTRY[step.options.metrics[0].name].mode if step.op == "metric" else None
         whole_table = (step.op == "aggregate" or mode == "series") and not step.options.group_by
-        preserves_rows = step.op in {"select", "sort"} or mode == "row" or (
+        preserves_rows = step.op in {"select", "sort", "date_trunc"} or mode == "row" or (
             step.op == "period_shift" and step.options.period_shift.keep_unmatched
         )
         published_at_operators = {

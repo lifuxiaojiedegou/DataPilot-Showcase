@@ -39,6 +39,7 @@ _SYSTEM_PROMPT_DSL = (
     "deduplicate:{deduplicate:Ded}; fillna:{fill:[{column_id:id,value:scalar}]}; align:{alignment:Aln}(right gets right__ prefix); "
     "calendar_diff:{calendar:Cal,date_column:id,group_by:[id]}; "
     "clean:{cleaning:{clean_rule:calendar_neighbor_spike,action:mark|remove,calendar:Cal,date_column:id,group_by:[id],multiplier:>1}}(1 numeric col); "
+    "date_trunc:{date_trunc:{column_id:id,unit:week|month|quarter|year,output:id}}; "
     "period_shift:{period_shift:{period_column:id,group_keys:[id],unit:quarter|month|year,direction:previous,offset:1..12,columns:[id],aliases:[id],keep_unmatched:bool}}; "
     "metric:{metrics:[{output:id,name:financial_metrics,fields:[id],auxiliary_outputs:[id],frequency?:daily|weekly|monthly,periods_per_year?:1..366,risk_free?:{method:already_periodic|annual_simple|annual_compound|explicit_zero,column:id|null,source_id:id|null}}],calendar?:Cal,date_column?:id,group_by?:[id]}(series metrics: columns:[]).\n"
     "F={column_id:id,operator:eq|ne|lt|lte|gt|gte|is_null|is_not_null|in,value:scalar|null|[scalar]}(null only for null ops; list only for in). "
@@ -62,24 +63,21 @@ _SYSTEM_PROMPT_PYTHON_SUFFIX = (
 _SYSTEM_PROMPT = _SYSTEM_PROMPT_DSL + _SYSTEM_PROMPT_PYTHON_SUFFIX
 
 _INTERACTIVE_PROMPT = (
-    "\nThe current question controls scope. Use compatible confirmed_clarifications. An explicit whole-table or unlimited "
-    "scope (整张表, 全部, 全量, 所有数据, 不限时间, all data, full table) removes all prior date/time filters, even if present "
-    "in previous_verified_plan or clarifications.\n"
-    "Use prior user/assistant messages and previous_verified_plan to distinguish:\n"
-    "- Selection from prior suggestions (第一个/第二个/第三个, 就看第二项): execute that exact numbered analysis from the previous assistant overview.\n"
-    "- Correction (不是最近二十天的图，是整张表的, 换成…, 不要排除退款, 去掉时间限制): keep the referenced output form, "
-    "group_by and aggregations. Change only the specified filter or dimension. Keep charts aggregated.\n"
-    "- Narrowing (那只看华东呢？, 只看上个月呢？, 只看华东和华南呢？): keep the prior grouping, aggregations and filters "
-    "and apply the new filter.\n"
-    "- Standalone (帮我把销售额按天画个图): use the full dataset unless the user specifies a filter or asks to keep one.\n"
-    "Charts (画图/柱状图/折线图/饼图/趋势图): return result.kind=chart with chart={kind:bar,step_id,x,y} "
-    "(UI renders pie/line/bar; DSL aggregates by x, sorts x asc, uses sorted step).\n"
-    'Overview: {"route":"table_overview","dataset_id":id,"column_ids":[id]} (1..8 real cols; never for calculations). '
-    'Vague request: route=decision with decision={"status":"clarification","reason_code":"ambiguous_metric"} only, '
-    'and detail_ids=["metric"], ["time_range"], or both (only ["time_range"] if metric is known; never column IDs). '
-    "For a single metric field (not time_range) give 2..4 concise clarification_options:[{id,label,impact}] using lowercase ASCII id from real metrics or columns. "
-    "Anchor relative ranges (最近N天, 过去N天) at date_range[1], inclusive as day 1. "
-    "Use YYYY-MM-DD gte/lte for dates, day-start gte / next-day lt for timestamps."
+    "\nCurrent question controls scope. Use compatible confirmed_clarifications. Whole-table scope "
+    "(整张表/全部/全量/所有数据/不限时间/all data/full table) drops all prior date/time filters.\n"
+    "Use prior messages & previous_verified_plan:\n"
+    "- Selection (第一个/第二项): run that numbered item from prior overview.\n"
+    "- Correction (换成…/不要排除退款/去掉时间限制/是整张表的): keep output form, group_by & aggregations; change only specified filter/dimension; keep charts aggregated.\n"
+    "- Narrowing (只看华东/上个月/华东和华南): keep prior grouping, aggregations & filters, adding the new filter.\n"
+    "- Standalone: use full dataset unless user specifies a filter.\n"
+    "Charts (画图/柱状图/折线图/饼图/趋势图): result.kind=chart, chart={kind:bar,step_id,x,y} "
+    "(DSL aggregates by x, sorts x asc, uses sorted step; use date_trunc for week/month/quarter/year).\n"
+    'Overview: {"route":"table_overview","dataset_id":id,"column_ids":[id]} (1..8 cols; never for math).\n'
+    'Vague: route=decision, decision={"status":"clarification","reason_code":"ambiguous_metric"}, '
+    'detail_ids=["metric"], ["time_range"], or both (never column IDs). '
+    "For 1 metric field give 2..4 clarification_options:[{id,label,impact}] (lowercase ASCII id).\n"
+    "Anchor relative ranges (最近N天) at date_range[1] inclusive. "
+    "Dates: YYYY-MM-DD gte/lte; timestamps: day-start gte / next-day lt."
 )
 
 _FINANCIAL_METRICS = tuple(entry["name"] for entry in list_financial_metrics())

@@ -30,6 +30,14 @@ from agent_app.graph.m1_graph import GraphRunOutcome, _State, _build_core_graph,
 from agent_app.graph.trace import StateName, TraceWriter
 from agent_app.planner.base import PlannerProvider
 from agent_app.rag.dictionary import RagQueryError
+from agent_app.semantic import (
+    MetricDefinition,
+    MetricDefinitionInput,
+    build_semantic_excerpts,
+    get_preset_pack,
+    list_preset_packs,
+    merge_rag_excerpts,
+)
 from agent_app.runtime_core.profile import is_period_end_label, resolve_disclosure_column
 from agent_app.sandbox.executor import SandboxExecutor
 from agent_app.schemas import PlanOut, ProfileOut, PythonIntent
@@ -663,6 +671,53 @@ class InteractiveRuntime:
             raise RagQueryError("Offline dictionary RAG is not loaded")
         return tuple(hit.to_excerpt() for hit in self.rag_retriever.retrieve(question, top_k=3))
 
+    def list_session_metrics(self, session_id: str) -> list[MetricDefinition]:
+        return [MetricDefinition.model_validate(item) for item in self.store.list_session_metrics(session_id)]
+
+    def upsert_session_metric(
+        self, session_id: str, metric_id: str, definition: MetricDefinitionInput,
+    ) -> MetricDefinition:
+        validated = MetricDefinition.model_validate({
+            **definition.model_dump(mode="json"),
+            "metric_id": metric_id,
+            "scope": "session",
+        })
+        saved = self.store.upsert_session_metric(session_id, validated.metric_id, validated.model_dump(mode="json"))
+        return MetricDefinition.model_validate(saved)
+
+    def delete_session_metric(self, session_id: str, metric_id: str) -> bool:
+        return self.store.delete_session_metric(session_id, metric_id)
+
+    def apply_metric_preset(self, session_id: str, pack_id: str) -> list[MetricDefinition]:
+        pack = get_preset_pack(pack_id)
+        if pack is None:
+            raise LookupError("Semantic preset pack was not found")
+        applied: list[MetricDefinition] = []
+        for metric in pack.metrics:
+            saved = self.store.upsert_session_metric(
+                session_id,
+                metric.metric_id,
+                {**metric.model_dump(mode="json"), "scope": "session"},
+            )
+            applied.append(MetricDefinition.model_validate(saved))
+        return applied
+
+    def _retrieve_semantic_excerpts(
+        self, session_id: str, question: str, *, is_investigation: bool = False,
+    ) -> tuple[dict[str, str], ...]:
+        try:
+            metrics = self.list_session_metrics(session_id)
+        except LookupError:
+            return ()
+        if not metrics:
+            return ()
+        return build_semantic_excerpts(
+            question,
+            metrics,
+            max_matches=4,
+            include_session_context_on_broad_query=is_investigation,
+        )
+
     def _submit_guidance(
         self, session_id: str, thread_id: str, question: str, refs: Sequence[DatasetPointer] | None,
     ) -> RunHandle:
@@ -726,11 +781,32 @@ class InteractiveRuntime:
                 registered_refs = summary.active_datasets
             if authorize_python:
                 authorized_python_approvals = frozenset({f"approval_{job.run_id}"})
+            can_investigate = (
+                replay_plan is None
+                and parent_run_id is None
+                and is_investigation_question(question)
+                and (
+                    self._graph_options.get("investigation_proposer") is not None
+                    or (
+                        getattr(self.planner, "client", None) is not None
+                        and getattr(self.planner, "settings", None) is not None
+                        and bool(self.planner.settings.enabled)
+                    )
+                )
+            )
             effective_excerpts = ()
-            if replay_plan is None and self._context_arg == "turn_context":
-                effective_excerpts = tuple(dict(excerpt) for excerpt in rag_excerpts)
-                if rag_enabled and not effective_excerpts:
-                    effective_excerpts = self._retrieve_rag_excerpts(question)
+            if replay_plan is None:
+                semantic_excerpts = self._retrieve_semantic_excerpts(
+                    session_id, question, is_investigation=can_investigate,
+                )
+                dict_excerpts: tuple[dict[str, str], ...] = ()
+                if self._context_arg == "turn_context" or can_investigate:
+                    dict_excerpts = tuple(dict(excerpt) for excerpt in rag_excerpts)
+                    if rag_enabled and not dict_excerpts and self.rag_retriever is not None:
+                        dict_excerpts = self._retrieve_rag_excerpts(question)
+                    elif rag_enabled and not dict_excerpts and self._context_arg == "turn_context":
+                        dict_excerpts = self._retrieve_rag_excerpts(question)
+                effective_excerpts = merge_rag_excerpts(semantic_excerpts, dict_excerpts, limit=8)
             options = _RunOptions(
                 authorized_python_approvals=frozenset(authorized_python_approvals),
                 authorized_period_end_overrides=frozenset(authorized_period_end_overrides),
@@ -750,19 +826,6 @@ class InteractiveRuntime:
                     parent_run_id=parent_run_id, dataset_ids=(ref.dataset_id for ref in registered_refs),
                 )
                 try:
-                    can_investigate = (
-                        replay_plan is None
-                        and parent_run_id is None
-                        and is_investigation_question(question)
-                        and (
-                            self._graph_options.get("investigation_proposer") is not None
-                            or (
-                                getattr(self.planner, "client", None) is not None
-                                and getattr(self.planner, "settings", None) is not None
-                                and bool(self.planner.settings.enabled)
-                            )
-                        )
-                    )
                     if can_investigate:
                         return self._launch(
                             job,
@@ -794,10 +857,12 @@ class InteractiveRuntime:
             job = self._admit(session_id, thread_id, "resume")
             try:
                 use_rag = bool(pending["rag_enabled"]) if rag_enabled is None else rag_enabled
-                excerpts = (
+                semantic_excerpts = self._retrieve_semantic_excerpts(session_id, pending["question"])
+                dict_excerpts = (
                     self._retrieve_rag_excerpts(pending["question"])
                     if use_rag and self._context_arg == "turn_context" else ()
                 )
+                excerpts = merge_rag_excerpts(semantic_excerpts, dict_excerpts, limit=8)
                 approvals = frozenset({f"approval_{job.run_id}"}) if authorize_python else frozenset()
                 options = _RunOptions(
                     rag_enabled=use_rag, rag_excerpts=excerpts, authorized_python_approvals=approvals,
@@ -1305,10 +1370,11 @@ class InteractiveRuntime:
             step_proposer=self._graph_options.get("investigation_proposer"),
             codegen_provider=self._graph_options.get("codegen"),
             authorized_python_approvals=options.authorized_python_approvals,
+            rag_excerpts=options.rag_excerpts,
         )
         if outcome.failure is not None or outcome.report is None:
             status = "CANCELLED" if job.cancel.is_set() else "FAILED"
-            code = outcome.failure.code if outcome.failure is not None else "EXEC_ERROR"
+            code = outcome.failure.code if outcome.failure is not None else "SCHEMA_INVALID"
             hint = outcome.failure.hint if outcome.failure is not None else "Investigation failed"
             self.store.update_run_metadata(
                 job.run_id, route="investigation", outcome_kind="failure",
@@ -1337,12 +1403,15 @@ class InteractiveRuntime:
                 plan_retry_count=outcome.plan_retry_count,
             )
 
+        inv_rag_sources = list(outcome.report.rag_sources)
+        inv_rag_sources_json = json.dumps(inv_rag_sources, ensure_ascii=False) if inv_rag_sources else None
         self.store.update_run_metadata(
             job.run_id,
             route="investigation",
             verification_level=outcome.report.verification_level,
             outcome_kind="investigation",
             answer_json=outcome.report.model_dump_json(),
+            rag_sources_json=inv_rag_sources_json,
         )
         self.store.finish_run(job.run_id, "SUCCEEDED")
         self._emit(job.run_id, "terminal", "INVESTIGATE", "SUCCEEDED", {
@@ -1354,6 +1423,7 @@ class InteractiveRuntime:
             "plan_retry_count": outcome.plan_retry_count,
             "completed_steps": len([s for s in outcome.report.steps if s.status != "failed"]),
             "headline": outcome.report.headline,
+            **({"rag_sources": inv_rag_sources} if inv_rag_sources else {}),
         })
         return outcome
 

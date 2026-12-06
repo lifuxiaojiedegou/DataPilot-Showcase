@@ -263,6 +263,30 @@ export interface InvestigationReport {
   next_questions: string[];
   total_elapsed_ms: number;
   model?: string | null;
+  rag_sources?: string[];
+}
+
+export interface MetricDefinitionInput {
+  name: string;
+  aliases: string[];
+  formula: string;
+  filters_hint?: string | null;
+  recommended_route?: 'auto' | 'dsl' | 'python';
+  unit?: string | null;
+  notes?: string | null;
+}
+
+export interface MetricDefinition extends MetricDefinitionInput {
+  metric_id: string;
+  scope?: 'builtin' | 'session';
+  updated_at_utc?: string | null;
+}
+
+export interface SemanticPresetPack {
+  pack_id: string;
+  title: string;
+  description: string;
+  metrics: MetricDefinition[];
 }
 
 export interface RunSummaryView {
@@ -291,6 +315,7 @@ export interface SessionStateResponse {
   datasets: DatasetView[];
   pending_interrupt: PendingInterruptView | null;
   runs: RunSummaryView[];
+  metrics?: MetricDefinition[];
 }
 
 export interface ArtifactMeta {

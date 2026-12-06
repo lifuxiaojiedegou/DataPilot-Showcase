@@ -31,7 +31,7 @@ export const CHART_PIE_PALETTE: readonly string[] = [
 ];
 
 const ISO_DATE_LABEL_RE = /^(\d{4})-(\d{2}-\d{2})$/;
-const TIME_SERIES_LABEL_RE = /^\d{4}(?:[-/]\d{2}(?:[-/]\d{2})?|-?Q[1-4])$/i;
+const TIME_SERIES_LABEL_RE = /^\d{4}(?:[-/]\d{2}(?:[-/]\d{2})?|-?Q[1-4]|-W(?:0[1-9]|[1-4]\d|5[0-3]))?$/i;
 const RATE_OR_MARGIN_RE =
   /margin|rate|yoy|mom|qoq|毛利率|净利率|利润率|退款率|退货率|转化率|复购率|增长率|折扣率|客单价|同比|环比/i;
 const COMPOSITION_RE = /share|占比|份额|构成/i;

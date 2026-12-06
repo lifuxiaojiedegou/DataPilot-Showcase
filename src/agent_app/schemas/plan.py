@@ -80,6 +80,12 @@ class Deduplication(Contract):
     keep: Literal["first", "last"]
 
 
+class DateTrunc(Contract):
+    column_id: IdStr
+    unit: Literal["week", "month", "quarter", "year"]
+    output: IdStr
+
+
 class PeriodShift(Contract):
     period_column: IdStr
     group_keys: FourIds
@@ -184,6 +190,7 @@ class Options(OmittableFieldsContract):
     cleaning: Cleaning = None
     fill: Annotated[list[FillRule], Field(min_length=1, max_length=8)] = None
     deduplicate: Deduplication = None
+    date_trunc: DateTrunc = None
     period_shift: PeriodShift = None
     alignment: Alignment = None
     aggregations: Annotated[list[AggregateItem], Field(min_length=1, max_length=12)] = None
@@ -196,7 +203,7 @@ class Options(OmittableFieldsContract):
 
 Operation = Literal[
     "select", "filter", "sort", "clean", "align", "aggregate", "metric",
-    "deduplicate", "fillna", "calendar_diff", "period_shift",
+    "deduplicate", "fillna", "calendar_diff", "period_shift", "date_trunc",
 ]
 _REQUIRED_OPTIONS: dict[Operation, tuple[str, ...]] = {
     "select": (),
@@ -210,6 +217,7 @@ _REQUIRED_OPTIONS: dict[Operation, tuple[str, ...]] = {
     "fillna": ("fill",),
     "calendar_diff": ("calendar", "date_column", "group_by"),
     "period_shift": ("period_shift",),
+    "date_trunc": ("date_trunc",),
 }
 
 
@@ -356,10 +364,11 @@ class DslRunIn(Contract):
     basis_card: BasisCard
 
 
-class CodegenIn(Contract):
+class CodegenIn(OmittableFieldsContract):
     ctx: Context
     plan: PythonIntent
     sdk_version: IdStr
+    business_definitions: Annotated[list[dict[str, str]], Field(max_length=8)] = None
 
 
 class Candidate(Contract):
@@ -379,8 +388,9 @@ class RunIn(Contract):
     code_id: IdStr
 
 
-class HealIn(Contract):
+class HealIn(OmittableFieldsContract):
     ctx: Context
     plan: PythonIntent
     previous_candidate: Candidate | None
     failure: Failure
+    business_definitions: Annotated[list[dict[str, str]], Field(max_length=8)] = None

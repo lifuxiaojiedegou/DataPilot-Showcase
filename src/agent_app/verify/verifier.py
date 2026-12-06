@@ -240,7 +240,7 @@ def _audit_scalar(manifest: ResultManifest, validated: ValidatedPlan, summary: d
     source = steps[spec.source]
     while (
         source is not None
-        and source.op in {"select", "sort", "metric", "period_shift"}
+        and source.op in {"select", "sort", "metric", "period_shift", "date_trunc"}
         and _is_row_preserving_post_aggregate(source.model_dump(mode="json"))
     ):
         if source.op in {"select", "metric"}:

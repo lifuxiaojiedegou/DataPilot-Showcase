@@ -90,11 +90,12 @@ _INVESTIGATOR_SYSTEM_PROMPT = (
     '2) {"action":"conclude","headline":"一句直击核心原因的中文结论(<=35字)","summary":"2-3句流畅自然的中文商业归因总结，直接回答用户问题","findings":[{"claim":"清晰易懂的中文业务发现(<=100字)","evidence_steps":[1,2]}],"caveats":["口径说明或局限(可选，<=60字)"],"next_questions":["下一步建议追问1","下一步建议追问2"]}\n'
     "Investigation rules:\n"
     "- Run 2 to 6 complementary verified DSL queries before concluding (typically 3-4 steps for simple comparisons, up to 6 for rich multi-dimensional diagnostics; stop as soon as the root cause is clear).\n"
-    "- For period comparisons without a month column (e.g. 3月 vs 2月), run SEPARATE queries per period: Step 1 filtered to Period A (e.g. 2026-02-01..2026-02-28) for totals/order count, Step 2 filtered to Period B (e.g. 2026-03-01..2026-03-31) for totals/order count, then Step 3-4 breaking down the key period by category, region, or refund status. NEVER put both Period A and Period B date filters in the same step/pipeline.\n"
+    "- For monthly/weekly/quarterly/yearly trends or period comparisons on a date/timestamp column, use the native `date_trunc` op (`unit: week|month|quarter|year`, `output: <bucket_col>`) followed by `aggregate(group_by=[<bucket_col>])` and `sort` in ONE verified DSL step; then drill down into specific periods/categories/regions in follow-up steps. NEVER put conflicting date filters in the same step.\n"
     "- Every plan MUST be valid route='dsl' using listed dataset & column IDs. Never invent columns or SQL. For scalar filtered aggregations, omit boundary or let the host guard empty rows. For tables, always include non-empty key_columns matching output field names.\n"
     "- WRITING STYLE for conclude: write like a senior business analyst briefing a manager in crisp, natural Chinese. NEVER dump raw English field aliases (amount_sum, order_cnt, order_date), filter operators (>=, <=), or key=value logs into headline, summary, or findings. Make summary a concise big-picture answer, and findings 2-4 distinct supporting bullets (do not repeat the exact same sentences).\n"
     "- STRICT SCHEMA GROUNDING for next_questions: every suggestion in next_questions MUST be directly answerable using ONLY the columns that actually exist in available_columns. NEVER ask about columns absent from the table (such as 主播/场次/SKU/库存/缺货/物流/广告/竞品/退货原因/用户画像). Phrase each next_question as a concrete query over real table dimensions/metrics (e.g. '按 customer_tier 拆解抖音直播的退款订单分布').\n"
-    "- STRICT NUMERICAL GROUNDING for conclude: every number in headline, summary, findings, and caveats MUST come verbatim from the verified step outputs OR the host-computed verified_comparisons (differences, growth %, multiples, category shares). Never invent unverified figures.\n\n"
+    "- STRICT NUMERICAL GROUNDING for conclude: every number in headline, summary, findings, and caveats MUST come verbatim from the verified step outputs OR the host-computed verified_comparisons (differences, growth %, multiples, category shares). Never invent unverified figures.\n"
+    "- SEMANTIC METRIC DEFINITIONS: when `business_definitions` are provided in the input, strictly follow those metric formulas, filter rules, units, and recommended routes.\n\n"
     "DSL protocol:\n" + _SYSTEM_PROMPT_DSL
 )
 
@@ -784,10 +785,15 @@ def _ground_conclusion(
     model_alias: str | None,
     total_elapsed_ms: int,
     profiles: Mapping[str, ProfileOut] | None = None,
+    rag_sources: Sequence[str] = (),
 ) -> InvestigationReport:
     comparisons = _compute_verified_comparisons(steps)
     det_headline, det_summary, det_findings = _deterministic_grounded_summary(question, steps, comparisons)
     valid_step_indices = {step.step_index for step in steps if step.status != "failed"}
+    verification_level = (
+        "sandbox_audited" if any(step.route == "python" for step in steps) else "verified_dsl"
+    )
+    deduped_rag_sources = list(dict.fromkeys(str(s).strip() for s in rag_sources if str(s).strip()))[:12]
 
     def _ok_text(text: str) -> bool:
         return _verify_investigation_text(text, question=question, steps=steps, comparisons=comparisons)
@@ -798,12 +804,14 @@ def _ground_conclusion(
             headline=det_headline,
             summary=det_summary,
             grounded=True,
+            verification_level=verification_level,
             findings=det_findings,
             caveats=[],
             steps=list(steps),
             next_questions=[],
             total_elapsed_ms=total_elapsed_ms,
             model=model_alias,
+            rag_sources=deduped_rag_sources,
         )
 
     raw_headline = str(draft.get("headline") or "").strip()[:256]
@@ -837,9 +845,6 @@ def _ground_conclusion(
     ][:6]
     next_questions = _filter_schema_grounded_questions(draft.get("next_questions") or [], profiles)
 
-    verification_level = (
-        "sandbox_audited" if any(step.route == "python" for step in steps) else "verified_dsl"
-    )
     return InvestigationReport(
         goal=question[:256],
         headline=headline,
@@ -852,6 +857,7 @@ def _ground_conclusion(
         next_questions=next_questions,
         total_elapsed_ms=total_elapsed_ms,
         model=model_alias,
+        rag_sources=deduped_rag_sources,
     )
 
 
@@ -897,6 +903,7 @@ def _execute_python_investigation_step(
     guard: BudgetGuard | None,
     deadline_monotonic: float | None,
     remaining_ms: Callable[[], int],
+    business_definitions: Sequence[Mapping[str, str]] = (),
     max_heals: int = 1,
 ) -> tuple[InvestigationStepResult, bool, int, int]:
     """Run one validated Route B Python step with up to `max_heals` self-heal retries."""
@@ -919,9 +926,11 @@ def _execute_python_investigation_step(
             plan_retry_count=0,
             heal_count=heal_idx,
         )
+        defs_payload = [dict(item) for item in business_definitions[:8]] if business_definitions else None
         if heal_idx == 0:
             request: CodegenIn | HealIn = CodegenIn(
                 ctx=ctx, plan=validated_intent.intent, sdk_version="sandbox_py_v1",
+                **({"business_definitions": defs_payload} if defs_payload else {}),
             )
         else:
             assert last_failure is not None
@@ -930,6 +939,7 @@ def _execute_python_investigation_step(
                 plan=validated_intent.intent,
                 previous_candidate=previous_candidate,
                 failure=last_failure,
+                **({"business_definitions": defs_payload} if defs_payload else {}),
             )
 
         meta = get_model_metadata(codegen_provider, stage)
@@ -1096,6 +1106,7 @@ def run_investigation(
     step_proposer: Callable[[list[dict[str, Any]], int], dict[str, Any]] | None = None,
     codegen_provider: CodegenProvider | None = None,
     authorized_python_approvals: frozenset[str] = frozenset(),
+    rag_excerpts: Sequence[Mapping[str, str]] = (),
 ) -> InvestigationOutcome:
     """Execute a bounded multi-step investigation loop over verified DSL and authorized Python steps."""
     started = monotonic()
@@ -1111,6 +1122,12 @@ def run_investigation(
         and llm_settings is not None
         and llm_settings.use_tool_calling
     )
+    normalized_excerpts = tuple(
+        {"document_id": str(item["document_id"]), "text": str(item["text"])}
+        for item in rag_excerpts[:8]
+        if item.get("document_id") and item.get("text")
+    )
+    rag_source_ids = tuple(dict.fromkeys(item["document_id"] for item in normalized_excerpts))
 
     def _cancelled() -> bool:
         return cancel is not None and cancel.is_set()
@@ -1315,6 +1332,8 @@ def run_investigation(
             }
             if columns_meta is not None:
                 initial_state["available_columns"] = columns_meta
+            if normalized_excerpts:
+                initial_state["business_definitions"] = list(normalized_excerpts)
             if python_capable:
                 initial_state["python_invariants"] = list(REGISTERED_PYTHON_INVARIANTS)
                 if authorized_python_approvals:
@@ -1376,6 +1395,8 @@ def run_investigation(
         }
         if columns_meta is not None:
             state_payload["available_columns"] = columns_meta
+        if normalized_excerpts:
+            state_payload["business_definitions"] = list(normalized_excerpts)
         if python_capable:
             state_payload["python_invariants"] = list(REGISTERED_PYTHON_INVARIANTS)
             state_payload["python_authorized"] = bool(authorized_python_approvals)
@@ -1596,6 +1617,7 @@ def run_investigation(
                 guard=guard,
                 deadline_monotonic=deadline_monotonic,
                 remaining_ms=_remaining_ms,
+                business_definitions=normalized_excerpts,
             )
             container_triggered = container_triggered or step_container
             model_call_count += step_model_calls
@@ -1691,10 +1713,10 @@ def run_investigation(
 
     succeeded_steps = [s for s in executed_steps if s.status != "failed"]
     if not succeeded_steps:
-        emit("INVESTIGATE", "exit", "failed", {"reason_code": "EXEC_ERROR"})
+        emit("INVESTIGATE", "exit", "failed", {"reason_code": "SCHEMA_INVALID"})
         return InvestigationOutcome(
             run_id=run_id,
-            failure=make_failure("EXEC_ERROR", "INVESTIGATE", "多步归因分析未能产出已验核步骤，请尝试更具体的指标或时间范围"),
+            failure=make_failure("SCHEMA_INVALID", "INVESTIGATE", "多步归因分析未能产出已验核步骤，请尝试更具体的指标或时间范围"),
             failure_stage="INVESTIGATE",
             container_triggered=container_triggered,
             model_call_count=model_call_count,
@@ -1737,6 +1759,7 @@ def run_investigation(
         model_alias=model_alias,
         total_elapsed_ms=total_elapsed_ms,
         profiles=profiles,
+        rag_sources=rag_source_ids,
     )
 
     pub_dir = published_root / run_id

@@ -577,7 +577,16 @@ export function renderBasisLines(
     rows.push(['风险提示', basis.warning_codes.join('、')]);
   }
   if (basis.rag_sources && basis.rag_sources.length) {
-    rows.push(['词典引用', basis.rag_sources.join('、')]);
+    const semanticSources = basis.rag_sources
+      .filter((item) => item.startsWith('semantic:'))
+      .map((item) => item.slice('semantic:'.length));
+    const dictSources = basis.rag_sources.filter((item) => !item.startsWith('semantic:'));
+    if (semanticSources.length) {
+      rows.push(['业务口径引用', semanticSources.join('、')]);
+    }
+    if (dictSources.length) {
+      rows.push(['词典引用', dictSources.join('、')]);
+    }
   }
   return rows;
 }

@@ -6,7 +6,7 @@ from .common import (
 )
 from .plan import (
     AggregateItem, Alignment, BasisCard, BoundaryPair, BoundaryReasonCode, BoundaryRule,
-    BoundaryStatus, Calendar, Candidate, ChartSpec, Cleaning, CodegenIn, Deduplication, DslRunIn, FillRule, Filter, HealIn,
+    BoundaryStatus, Calendar, Candidate, ChartSpec, Cleaning, CodegenIn, DateTrunc, Deduplication, DslRunIn, FillRule, Filter, HealIn,
     MetricCall, MetricName, Options, OutputSpec, PerItemFilter, PeriodShift, PlanDecision,
     PlanIn, PlanOut, PythonIntent, ResultField, RiskFree, RunIn, SortKey, Step, TerminalDecision,
 )
@@ -21,7 +21,7 @@ __all__ = [
     "AggregateItem", "Alignment", "Answer", "AnswerBlock", "ArtifactRecord", "BasisCard",
     "BoundaryAnswer", "BoundaryDetails", "BoundaryObservation", "BoundaryPair",
     "BoundaryReasonCode", "BoundaryRule", "BoundaryStatus", "Calendar", "Candidate", "ChartSpec", "Cleaning", "CodegenIn",
-    "Column", "CompletedAnswer", "Context", "Dataset", "DecimalStr", "Deduplication", "DslRunIn",
+    "Column", "CompletedAnswer", "Context", "Dataset", "DateTrunc", "DecimalStr", "Deduplication", "DslRunIn",
     "EvidenceRef", "Failure", "FailureCode", "FieldValue", "FillRule", "Filter", "HealIn", "IdStr", "Kind",
     "MetricCall", "MetricFact", "MetricName", "Options", "OutputSpec", "PerItemFilter",
     "PeriodShift", "PlanDecision", "PlanIn", "PlanOut", "ProfileIn", "ProfileOut", "Published",

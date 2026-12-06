@@ -193,6 +193,29 @@ export default function InvestigationCard({
       <div className="dp-inv-hero">
         <h3 className="dp-inv-headline">{investigation.headline}</h3>
         <p className="dp-inv-summary">{investigation.summary}</p>
+        {investigation.rag_sources && investigation.rag_sources.length > 0 && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 10 }}>
+            {investigation.rag_sources.map((src) => {
+              const isSemantic = src.startsWith('semantic:');
+              const label = isSemantic ? src.slice('semantic:'.length) : src;
+              return (
+                <span
+                  key={src}
+                  style={{
+                    fontSize: 11,
+                    padding: '2px 8px',
+                    borderRadius: 999,
+                    background: isSemantic ? 'rgba(0, 113, 227, 0.08)' : 'rgba(0, 0, 0, 0.05)',
+                    color: isSemantic ? '#0071e3' : 'var(--dp-muted)',
+                    fontWeight: 500,
+                  }}
+                >
+                  {isSemantic ? `业务口径 · ${label}` : `词典 · ${label}`}
+                </span>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Findings with Interactive Step Citations */}

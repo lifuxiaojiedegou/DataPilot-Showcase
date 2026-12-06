@@ -1,18 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Database, Pencil, X } from 'lucide-react';
+import { BookOpen, Database, Pencil, X } from 'lucide-react';
 import {
   ApiError,
+  applySessionMetricPreset,
   cancelClarification,
   cancelRun,
   createSession,
   deleteDataset,
   deleteSession,
+  deleteSessionMetric,
   fetchHealth,
   fetchRagDictionary,
   getRowEvidence,
   getRunDetail,
   getSessionState,
   listScenarios,
+  listSemanticPresets,
   listSessions,
   loadScenario,
   previewDataset,
@@ -25,12 +28,14 @@ import {
   subscribeRunEvents,
   updateDatasetOptions,
   uploadDataset,
+  upsertSessionMetric,
 } from './api';
 import ClarificationCard from './components/ClarificationCard';
 import Composer from './components/Composer';
 import DataDrawer from './components/DataDrawer';
 import EvidenceDrawer, { type ActiveEvidenceContext } from './components/EvidenceDrawer';
 import ImportPreviewModal from './components/ImportPreviewModal';
+import MetricsDrawer from './components/MetricsDrawer';
 import ReportCard, { type RowReturnTarget } from './components/ReportCard';
 import Sidebar from './components/Sidebar';
 import WelcomeView from './components/WelcomeView';
@@ -38,11 +43,14 @@ import type {
   DatasetPreviewResponse,
   DatasetView,
   HealthStatus,
+  MetricDefinition,
+  MetricDefinitionInput,
   ProfileOut,
   RunDetailResponse,
   RunEventRecord,
   RunSummaryView,
   ScenarioView,
+  SemanticPresetPack,
   SessionInfo,
   SessionStateResponse,
 } from './types';
@@ -51,6 +59,7 @@ import { buildColumnLabelMap, isGuidanceQuestion, nextSessionTitle, sessionDispl
 type RightDrawer =
   | { kind: 'none' }
   | { kind: 'data'; tab: 'datasets' | 'scenarios' }
+  | { kind: 'metrics' }
   | { kind: 'evidence' };
 
 const ACTIVE_SESSION_STORAGE_KEY = 'datapilot.activeSessionId';
@@ -113,6 +122,9 @@ export default function App() {
   const [sessionId, setSessionId] = useState<string>('');
   const [sessionState, setSessionState] = useState<SessionStateResponse | null>(null);
   const [scenarios, setScenarios] = useState<ScenarioView[]>([]);
+  const [semanticPresets, setSemanticPresets] = useState<SemanticPresetPack[]>([]);
+  const [metricsSaving, setMetricsSaving] = useState(false);
+  const [metricsError, setMetricsError] = useState<string | null>(null);
 
   const [selectedDatasetIds, setSelectedDatasetIds] = useState<string[]>([]);
   const [question, setQuestion] = useState('');
@@ -496,12 +508,14 @@ export default function App() {
     async function boot() {
       await refreshHealth();
       try {
-        const [{ sessions: existing }, { scenarios: sc }] = await Promise.all([
+        const [{ sessions: existing }, { scenarios: sc }, presetRes] = await Promise.all([
           listSessions(),
           listScenarios(),
+          listSemanticPresets().catch(() => ({ presets: [] as SemanticPresetPack[] })),
         ]);
         if (cancelled) return;
         setScenarios(sc);
+        setSemanticPresets(presetRes.presets);
         let targetList = existing;
         if (targetList.length === 0) {
           const created = await createSession('会话 1');
@@ -1192,6 +1206,20 @@ export default function App() {
               <div className="dp-topbar-actions">
                 <button
                   type="button"
+                  className={`dp-pill-btn ${rightDrawer.kind === 'metrics' ? 'is-active' : ''}`}
+                  onClick={() =>
+                    setRightDrawer((prev) =>
+                      prev.kind === 'metrics' ? { kind: 'none' } : { kind: 'metrics' },
+                    )
+                  }
+                >
+                  <BookOpen size={14} />
+                  <span>
+                    业务口径{(sessionState?.metrics?.length ?? 0) > 0 ? ` (${sessionState?.metrics?.length})` : ''}
+                  </span>
+                </button>
+                <button
+                  type="button"
                   className={`dp-pill-btn ${rightDrawer.kind === 'data' ? 'is-active' : ''}`}
                   onClick={() =>
                     setRightDrawer((prev) =>
@@ -1384,6 +1412,65 @@ export default function App() {
             }}
             onDeleteDataset={handleDeleteDataset}
             onLoadScenario={handleLoadScenario}
+          />
+        )}
+
+        {rightDrawer.kind === 'metrics' && (
+          <MetricsDrawer
+            metrics={sessionState?.metrics ?? []}
+            presets={semanticPresets}
+            saving={metricsSaving}
+            error={metricsError}
+            busy={isBusy}
+            onClose={() => setRightDrawer({ kind: 'none' })}
+            onUpsertMetric={async (metricId, body: MetricDefinitionInput) => {
+              if (!sessionId) return;
+              setMetricsSaving(true);
+              setMetricsError(null);
+              try {
+                const { metric } = await upsertSessionMetric(sessionId, metricId, body);
+                setSessionState((prev) => {
+                  if (!prev) return prev;
+                  const existing = (prev.metrics ?? []).filter((m: MetricDefinition) => m.metric_id !== metric.metric_id);
+                  return { ...prev, metrics: [metric, ...existing] };
+                });
+              } catch (err) {
+                setMetricsError(err instanceof Error ? err.message : '保存指标口径失败');
+              } finally {
+                setMetricsSaving(false);
+              }
+            }}
+            onDeleteMetric={async (metricId) => {
+              if (!sessionId) return;
+              setMetricsSaving(true);
+              setMetricsError(null);
+              try {
+                await deleteSessionMetric(sessionId, metricId);
+                setSessionState((prev) =>
+                  prev
+                    ? { ...prev, metrics: (prev.metrics ?? []).filter((m) => m.metric_id !== metricId) }
+                    : prev,
+                );
+              } catch (err) {
+                setMetricsError(err instanceof Error ? err.message : '删除指标口径失败');
+              } finally {
+                setMetricsSaving(false);
+              }
+            }}
+            onApplyPreset={async (packId) => {
+              if (!sessionId) return;
+              setMetricsSaving(true);
+              setMetricsError(null);
+              try {
+                const res = await applySessionMetricPreset(sessionId, packId);
+                setSessionState((prev) => (prev ? { ...prev, metrics: res.metrics } : prev));
+                setNoticeBanner(`已导入 ${res.applied_count} 条预设业务口径，后续分析将自动遵循`);
+              } catch (err) {
+                setMetricsError(err instanceof Error ? err.message : '导入预设口径失败');
+              } finally {
+                setMetricsSaving(false);
+              }
+            }}
           />
         )}
       </div>

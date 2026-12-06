@@ -181,6 +181,7 @@ class InvestigationReport(Contract):
     )
     total_elapsed_ms: Count = 0
     model: str | None = None
+    rag_sources: Annotated[list[BoundedText], Field(max_length=12)] = Field(default_factory=list)
 
 
 class DynamicTurnContext(SessionSummary):

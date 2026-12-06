@@ -20,7 +20,7 @@ _SYSTEM_PROMPT = (
     "Use context['profiles'] for column kinds and preserve ds.get('text_columns', []) values as strings. "
     "Use ds['published_at_column'] as the disclosure date column ID when present. "
     "context holds run_id, attempt, datasets, profiles, intent, basis_card.\n"
-    "Implement goal, basis_card, result, invariants; use result field names as JSON keys; match each field's declared type EXACTLY: type='decimal' => fixed-point string (e.g. '45.05', NOT float), type='number' => JSON float/int (NOT string), type='integer' => int, type='string' => str. "
+    "Implement goal, basis_card, result, invariants; when business_definitions are given, strictly follow their formulas, filters, and units; use result field names as JSON keys; match each field's declared type EXACTLY: type='decimal' => fixed-point string (e.g. '45.05', NOT float), type='number' => JSON float/int (NOT string), type='integer' => int, type='string' => str. "
     "If invariants includes sum_equals_one or bounded_0_1, output proportions in [0,1] summing to 1.0 (not 0..100). "
     "Write UTF-8 result.json={output:summary} (+disclosure_audit for published_at_alignment or disclosure_dates_verified).\n"
     "scalar: summary={kind:'scalar',status:'ok',fields:{f:{value,unit,row_count}}} (unit=null if unspecified).\n"
@@ -97,12 +97,14 @@ class OpenAICompatibleCodegen(_Provider):
                 "previous_python": previous_source,
                 "error_code": failure.code,
                 "diagnostic": _repair_diagnostic(failure, previous_source),
+                **({"business_definitions": request.business_definitions} if request.business_definitions else {}),
             }
         else:
             data = {
                 "intent": request.plan.model_dump(mode="json"),
                 "datasets": _datasets(request.ctx.datasets),
                 "sdk_version": request.sdk_version,
+                **({"business_definitions": request.business_definitions} if request.business_definitions else {}),
             }
         return self._build_chat_messages(_SYSTEM_PROMPT, data)
 

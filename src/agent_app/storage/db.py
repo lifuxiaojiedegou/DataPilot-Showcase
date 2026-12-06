@@ -111,6 +111,15 @@ CREATE TABLE IF NOT EXISTS pending_interrupts (
     created_at_utc TEXT NOT NULL,
     updated_at_utc TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS session_metrics (
+    session_id TEXT NOT NULL REFERENCES sessions (session_id),
+    metric_id TEXT NOT NULL,
+    definition_json TEXT NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL,
+    PRIMARY KEY (session_id, metric_id)
+);
 """
 
 _MODEL_USAGE_TABLE = """
@@ -421,6 +430,7 @@ class RunStore:
                 "DELETE FROM datasets WHERE session_id = ? RETURNING stored_path, sha256",
                 (session_id,),
             ).fetchall()
+            connection.execute("DELETE FROM session_metrics WHERE session_id = ?", (session_id,))
             connection.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
             thread_id = str(session["thread_id"])
         for artifact in artifacts:
@@ -1577,3 +1587,68 @@ class RunStore:
                     AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.run_id = runs.run_id)""",
                 ((now, run_id) for run_id in run_ids),
             )
+
+    def list_session_metrics(self, session_id: str) -> list[dict]:
+        with self._connect() as connection:
+            if connection.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone() is None:
+                raise LookupError("Session was not found")
+            rows = connection.execute(
+                """
+                SELECT metric_id, definition_json, updated_at_utc
+                FROM session_metrics
+                WHERE session_id = ?
+                ORDER BY updated_at_utc DESC, metric_id ASC
+                """,
+                (session_id,),
+            ).fetchall()
+        results: list[dict] = []
+        for row in rows:
+            data = json.loads(row["definition_json"])
+            data["metric_id"] = row["metric_id"]
+            data["scope"] = "session"
+            data["updated_at_utc"] = row["updated_at_utc"]
+            results.append(data)
+        return results
+
+    def upsert_session_metric(self, session_id: str, metric_id: str, definition: dict) -> dict:
+        now = _utc_now()
+        payload = {k: v for k, v in definition.items() if k not in {"updated_at_utc", "scope"}}
+        payload["metric_id"] = metric_id
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone() is None:
+                raise LookupError("Session was not found")
+            exists = connection.execute(
+                "SELECT 1 FROM session_metrics WHERE session_id = ? AND metric_id = ?",
+                (session_id, metric_id),
+            ).fetchone()
+            if exists is None:
+                count_row = connection.execute(
+                    "SELECT COUNT(*) AS cnt FROM session_metrics WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                if count_row is not None and int(count_row["cnt"]) >= 32:
+                    raise ValueError("Session metric limit (32) reached")
+            connection.execute(
+                """
+                INSERT INTO session_metrics (session_id, metric_id, definition_json, created_at_utc, updated_at_utc)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, metric_id) DO UPDATE SET
+                    definition_json = excluded.definition_json,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (session_id, metric_id, encoded, now, now),
+            )
+        return {**payload, "scope": "session", "updated_at_utc": now}
+
+    def delete_session_metric(self, session_id: str, metric_id: str) -> bool:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone() is None:
+                raise LookupError("Session was not found")
+            cursor = connection.execute(
+                "DELETE FROM session_metrics WHERE session_id = ? AND metric_id = ?",
+                (session_id, metric_id),
+            )
+            return cursor.rowcount > 0

@@ -31,7 +31,7 @@ _NON_EQUALITY_VALUE = re.compile(
     r"|退款|退货|取消|已支付|未支付|已完成|待处理|\b(?:refund(?:ed)?|cancel(?:led|ed)?|unpaid)\b",
     re.IGNORECASE,
 )
-_ROW_PIPELINE = {"select", "filter", "aggregate", "sort"}
+_ROW_PIPELINE = {"select", "filter", "date_trunc", "aggregate", "sort"}
 
 
 class FilterRefinement(Contract):
