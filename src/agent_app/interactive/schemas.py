@@ -172,6 +172,9 @@ class InvestigationReport(Contract):
     grounded: bool = True
     verification_level: VerificationLevel = "verified_dsl"
     findings: Annotated[list[InvestigationFinding], Field(max_length=8)] = Field(default_factory=list)
+    recommendations: Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=300)]], Field(max_length=5)] = Field(
+        default_factory=list,
+    )
     caveats: Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=300)]], Field(max_length=6)] = Field(
         default_factory=list,
     )

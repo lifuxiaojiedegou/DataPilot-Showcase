@@ -277,6 +277,23 @@ export default function InvestigationCard({
         </div>
       )}
 
+      {/* Actionable Business Recommendations */}
+      {investigation.recommendations && investigation.recommendations.length > 0 && (
+        <div className="dp-inv-section">
+          <div className="dp-inv-section-title" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+            <Sparkles size={13} color="#047857" />
+            <span>业务改进建议</span>
+          </div>
+          <ol className="dp-inv-recs">
+            {investigation.recommendations.map((rec, idx) => (
+              <li key={idx} className="dp-inv-rec-item">
+                {rec}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+
       {/* Caveats */}
       {investigation.caveats.length > 0 && (
         <div className="dp-inv-caveats">

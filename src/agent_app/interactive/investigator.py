@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+
+_LOG = logging.getLogger(__name__)
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -87,14 +90,15 @@ _INVESTIGATOR_SYSTEM_PROMPT = (
     "You NEVER see raw dataset rows — only schema metadata (column IDs, labels, kinds, date_range) and verified aggregated results of steps you already executed.\n"
     "At each turn, return ONE JSON object with EITHER:\n"
     '1) {"action":"query","title":"简短中文步骤名(<=30字)","rationale":"这一步验证什么假设(<=80字)","plan":<valid DSL PlanOut>}\n'
-    '2) {"action":"conclude","headline":"一句直击核心原因的中文结论(<=35字)","summary":"2-3句流畅自然的中文商业归因总结，直接回答用户问题","findings":[{"claim":"清晰易懂的中文业务发现(<=100字)","evidence_steps":[1,2]}],"caveats":["口径说明或局限(可选，<=60字)"],"next_questions":["下一步建议追问1","下一步建议追问2"]}\n'
+    '2) {"action":"conclude","headline":"一句直击核心原因的中文结论(<=35字)","summary":"2-3句流畅自然的中文商业归因总结，直接回答用户问题","findings":[{"claim":"清晰易懂的中文业务发现(<=100字)","evidence_steps":[1,2]}],"recommendations":["可执行业务改进建议1(<=80字)","可执行业务改进建议2(<=80字)"],"caveats":["口径说明或局限(可选，<=60字)"],"next_questions":["下一步建议追问1","下一步建议追问2"]}\n'
     "Investigation rules:\n"
     "- Run 2 to 6 complementary verified DSL queries before concluding (typically 3-4 steps for simple comparisons, up to 6 for rich multi-dimensional diagnostics; stop as soon as the root cause is clear).\n"
     "- For monthly/weekly/quarterly/yearly trends or period comparisons on a date/timestamp column, use the native `date_trunc` op (`unit: week|month|quarter|year`, `output: <bucket_col>`) followed by `aggregate(group_by=[<bucket_col>])` and `sort` in ONE verified DSL step; then drill down into specific periods/categories/regions in follow-up steps. NEVER put conflicting date filters in the same step.\n"
     "- Every plan MUST be valid route='dsl' using listed dataset & column IDs. Never invent columns or SQL. For scalar filtered aggregations, omit boundary or let the host guard empty rows. For tables, always include non-empty key_columns matching output field names.\n"
     "- WRITING STYLE for conclude: write like a senior business analyst briefing a manager in crisp, natural Chinese. NEVER dump raw English field aliases (amount_sum, order_cnt, order_date), filter operators (>=, <=), or key=value logs into headline, summary, or findings. Make summary a concise big-picture answer, and findings 2-4 distinct supporting bullets (do not repeat the exact same sentences).\n"
     "- STRICT SCHEMA GROUNDING for next_questions: every suggestion in next_questions MUST be directly answerable using ONLY the columns that actually exist in available_columns. NEVER ask about columns absent from the table (such as 主播/场次/SKU/库存/缺货/物流/广告/竞品/退货原因/用户画像). Phrase each next_question as a concrete query over real table dimensions/metrics (e.g. '按 customer_tier 拆解抖音直播的退款订单分布').\n"
-    "- STRICT NUMERICAL GROUNDING for conclude: every number in headline, summary, findings, and caveats MUST come verbatim from the verified step outputs OR the host-computed verified_comparisons (differences, growth %, multiples, category shares). Never invent unverified figures.\n"
+    "- STRICT NUMERICAL GROUNDING for conclude: every number in headline, summary, findings, recommendations, and caveats MUST come verbatim from the verified step outputs OR the host-computed verified_comparisons (differences, growth %, multiples, category shares). Never invent or mentally compute unverified figures.\n"
+    "- ACTIONABLE RECOMMENDATIONS: whenever the user asks for suggestions/actions or a clear anomaly/driver is identified, include 2-3 concrete, practical Chinese business recommendations in `recommendations` grounded in the verified findings (keep recommendations qualitative or cite only verbatim verified figures so they are never rejected by numerical grounding).\n"
     "- SEMANTIC METRIC DEFINITIONS: when `business_definitions` are provided in the input, strictly follow those metric formulas, filter rules, units, and recommended routes.\n\n"
     "DSL protocol:\n" + _SYSTEM_PROMPT_DSL
 )
@@ -102,6 +106,7 @@ _INVESTIGATOR_SYSTEM_PROMPT = (
 _SYNTHESIS_ONLY_NOTE = (
     "You have reached the maximum number of verified query steps. "
     'You MUST now conclude (call conclude_investigation or return {"action":"conclude",...}) in crisp, natural Chinese business prose synthesizing ONLY the verified step outputs and host-computed verified_comparisons above. '
+    "Always include 2-3 actionable Chinese recommendations in 'recommendations' grounded in the verified findings (keep recommendations qualitative or cite only verbatim verified figures). "
     "Never dump raw column aliases or filter expressions, and never invent any unverified number."
 )
 
@@ -366,6 +371,9 @@ def _extract_step_outputs(
 
 _MALFORMED_EXP_RE = re.compile(r"\d+(?:\.\d+)?[eE][+-]?\d+")
 _ISO_DATE_RE = re.compile(r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b")
+_ISO_YQ_RE = re.compile(r"\b(\d{4})[-/]?[Qq]([1-4])\b")
+_ISO_YM_RE = re.compile(r"\b(\d{4})[-/](0?[1-9]|1[0-2])\b")
+_MONTH_RANGE_RE = re.compile(r"(?<!\d)(0?[1-9]|1[0-2])\s*(?:-|–|—|~|～|到|至)\s*(0?[1-9]|1[0-2])\s*月")
 _YEAR_RE = re.compile(r"(?<!\d)(\d{4})\s*年")
 _MONTH_RE = re.compile(r"(?<!\d)(\d{1,2})\s*月")
 _DAY_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[日号]")
@@ -571,11 +579,19 @@ def _mask_grounded_context_labels(
     text: str, *, question: str, steps: Sequence[InvestigationStepResult],
 ) -> str:
     """Mask ONLY calendar/ordinal/identifier tokens that actually exist in question or verified steps."""
+    table_str_values = [
+        str(v)
+        for s in steps
+        for row in s.table_rows
+        for v in row.values()
+        if isinstance(v, str) and v.strip()
+    ]
     source_blob = "\n".join(
         [question]
         + [s.title for s in steps]
         + [s.basis_text for s in steps]
         + [str(c) for s in steps for c in s.table_columns]
+        + table_str_values
     )
     allowed_years: set[int] = set()
     allowed_months: set[int] = set()
@@ -585,6 +601,15 @@ def _mask_grounded_context_labels(
         allowed_years.add(int(m.group(1)))
         allowed_months.add(int(m.group(2)))
         allowed_days.add(int(m.group(3)))
+    for m in _ISO_YQ_RE.finditer(source_blob):
+        allowed_years.add(int(m.group(1)))
+        allowed_quarters.add(int(m.group(2)))
+    for m in _ISO_YM_RE.finditer(source_blob):
+        allowed_years.add(int(m.group(1)))
+        allowed_months.add(int(m.group(2)))
+    for m in _MONTH_RANGE_RE.finditer(source_blob):
+        allowed_months.add(int(m.group(1)))
+        allowed_months.add(int(m.group(2)))
     for m in _YEAR_RE.finditer(source_blob):
         allowed_years.add(int(m.group(1)))
     for m in _MONTH_RE.finditer(source_blob):
@@ -605,6 +630,24 @@ def _mask_grounded_context_labels(
     working = _ISO_DATE_RE.sub(
         lambda m: " "
         if (int(m.group(1)) in allowed_years and int(m.group(2)) in allowed_months and int(m.group(3)) in allowed_days)
+        else m.group(0),
+        working,
+    )
+    working = _ISO_YQ_RE.sub(
+        lambda m: " "
+        if (int(m.group(1)) in allowed_years and int(m.group(2)) in allowed_quarters)
+        else m.group(0),
+        working,
+    )
+    working = _ISO_YM_RE.sub(
+        lambda m: " "
+        if (int(m.group(1)) in allowed_years and int(m.group(2)) in allowed_months)
+        else m.group(0),
+        working,
+    )
+    working = _MONTH_RANGE_RE.sub(
+        lambda m: " "
+        if (int(m.group(1)) in allowed_months and int(m.group(2)) in allowed_months)
         else m.group(0),
         working,
     )
@@ -637,8 +680,9 @@ def _number_is_grounded(raw_num: str, suffix: str | None, exact_ints: set[Decima
         if cand == cand.to_integral_value() and cand.to_integral_value() in exact_ints:
             return True
         if scale != 1:
-            for target in exact_ints:
-                if abs(cand - target) <= Decimal("50") and target >= 1000:
+            tol = Decimal("55") if suffix == "万" else Decimal("5.5")
+            for target in (*exact_ints, *fracs):
+                if abs(cand - target) <= tol and target >= 1000:
                     return True
         for target in fracs:
             if has_decimal:
@@ -692,14 +736,16 @@ def _deterministic_grounded_summary(
         elif step.table_rows:
             dim_cols = [c for c in step.table_columns if not any(_to_decimal(r.get(c)) is not None for r in step.table_rows)]
             num_cols = [c for c in step.table_columns if c not in dim_cols]
-            dim_col = dim_cols[0] if dim_cols else None
             num_col = num_cols[0] if num_cols else None
             preview_items = []
             for row in step.table_rows[:4]:
-                if dim_col and num_col and _to_decimal(row.get(num_col)) is not None:
+                dim_label = " · ".join(
+                    str(row.get(c)) for c in dim_cols[:2] if row.get(c) is not None and str(row.get(c)).strip()
+                )
+                if dim_label and num_col and _to_decimal(row.get(num_col)) is not None:
                     d_val = _to_decimal(row.get(num_col))
                     assert d_val is not None
-                    preview_items.append(f"{row.get(dim_col)} {_format_num(d_val, step.table_units.get(num_col))}")
+                    preview_items.append(f"{dim_label} {_format_num(d_val, step.table_units.get(num_col))}")
                 else:
                     vals = [f"{k} {v}" for k, v in row.items() if v is not None]
                     if vals:
@@ -817,7 +863,17 @@ def _ground_conclusion(
     raw_headline = str(draft.get("headline") or "").strip()[:256]
     raw_summary = str(draft.get("summary") or "").strip()[:1600]
     headline = raw_headline if raw_headline and _ok_text(raw_headline) else det_headline
-    summary = raw_summary if raw_summary and _ok_text(raw_summary) else det_summary
+    if raw_summary and _ok_text(raw_summary):
+        summary = raw_summary
+    elif raw_summary:
+        # Sentence-level grounding: retain all verified sentences rather than discarding the entire summary
+        # when a single sentence contains an unverified mental-math figure.
+        sentences = [s.strip() for s in re.split(r"(?<=[。！？!?])\s*", raw_summary) if s.strip()]
+        grounded_sents = [s for s in sentences if _ok_text(s)]
+        joined_sents = "".join(grounded_sents).strip()[:1600]
+        summary = joined_sents if len(joined_sents) >= 18 else det_summary
+    else:
+        summary = det_summary
 
     grounded_findings: list[InvestigationFinding] = []
     raw_findings = draft.get("findings")
@@ -839,6 +895,11 @@ def _ground_conclusion(
     if not grounded_findings:
         grounded_findings = det_findings
 
+    recommendations = [
+        str(r).strip()[:300] for r in (draft.get("recommendations") or [])
+        if isinstance(r, str) and r.strip() and _ok_text(r.strip())
+    ][:5]
+
     caveats = [
         str(c).strip()[:300] for c in (draft.get("caveats") or [])
         if isinstance(c, str) and c.strip() and _ok_text(c.strip())
@@ -852,6 +913,7 @@ def _ground_conclusion(
         grounded=True,
         verification_level=verification_level,
         findings=grounded_findings,
+        recommendations=recommendations,
         caveats=caveats,
         steps=list(steps),
         next_questions=next_questions,
@@ -1203,11 +1265,12 @@ def run_investigation(
     if effective_budget is None and llm_settings is not None:
         effective_budget = build_budget_config(llm_settings)
     if effective_budget is not None:
-        # Multi-step investigation needs room for up to max_steps + synthesis + retries.
+        # Multi-step investigation needs room for up to max_steps + synthesis + retries
+        # (UTF-8 byte upper-bound estimation is ~3x larger than actual token count for Chinese tables).
         effective_budget = BudgetConfig(
-            max_call_input_tokens=max(effective_budget.max_call_input_tokens, 24_000),
+            max_call_input_tokens=max(effective_budget.max_call_input_tokens, 64_000),
             max_call_output_tokens=effective_budget.max_call_output_tokens,
-            max_run_input_tokens=max(effective_budget.max_run_input_tokens, 240_000),
+            max_run_input_tokens=max(effective_budget.max_run_input_tokens, 400_000),
             max_run_output_tokens=max(effective_budget.max_run_output_tokens, 28_000),
             max_run_calls_dsl=max(effective_budget.max_run_calls_dsl, 20),
             max_run_calls_python=max(effective_budget.max_run_calls_python, 20),
@@ -1741,7 +1804,8 @@ def run_investigation(
             candidate = _call_model(synth_msgs, 99, force_conclude=True)
             if isinstance(candidate, dict) and (candidate.get("action") == "conclude" or "summary" in candidate):
                 conclusion_draft = candidate
-        except Exception:
+        except Exception as exc:
+            _LOG.warning("Final investigation synthesis call failed for %s: %s", run_id, exc)
             conclusion_draft = None
 
     total_elapsed_ms = max(1, int((monotonic() - started) * 1000))

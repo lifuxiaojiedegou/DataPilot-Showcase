@@ -258,6 +258,7 @@ export interface InvestigationReport {
   grounded: boolean;
   verification_level?: 'verified_dsl' | 'sandbox_audited';
   findings: InvestigationFinding[];
+  recommendations?: string[];
   caveats: string[];
   steps: InvestigationStepResult[];
   next_questions: string[];

@@ -445,3 +445,60 @@ def test_investigation_end_to_end_api_and_delete_dataset_safety(tmp_path: Path, 
         after_del = client.get(f"/api/runs/{run_id}", headers=headers)
         assert after_del.status_code == 200
         assert after_del.json()["investigation"] is None
+
+
+def test_ground_conclusion_preserves_grounded_recommendations_and_sentences():
+    steps = [
+        InvestigationStepResult(
+            step_index=1,
+            title="按月渠道退款金额",
+            rationale="拆解渠道与月份退款分布",
+            status="completed",
+            route="dsl",
+            verification_level="verified_dsl",
+            output_kind="table",
+            table_columns=["month", "channel", "refund_amount"],
+            table_rows=[
+                {"month": "2026-01", "channel": "直播带货", "refund_amount": 99444.25},
+                {"month": "2026-02", "channel": "直播带货", "refund_amount": 134082.25},
+            ],
+            table_units={"refund_amount": "CNY"},
+            row_count=2,
+            elapsed_ms=420,
+        ),
+    ]
+    # Summary has 1 grounded sentence + 1 hallucinated mental-math sentence; recommendations has 2 valid + 1 hallucinated.
+    draft = {
+        "headline": "2026年1—2月直播带货退款持续攀升",
+        "summary": "2026年1—2月直播带货退款金额由 9.94 万元升至 13.41 万元（134,082.25 元）。内部模型瞎猜环比暴涨了 999.9%。",
+        "findings": [
+            {"claim": "直播带货 2026-02 退款金额达到 134,082.25 元。", "evidence_steps": [1]},
+        ],
+        "recommendations": [
+            "优先复盘直播带货渠道的售后履约与宣传口径一致性，收紧高退款商品的选品与质检门槛。",
+            "针对 2026-02 退款金额达 134,082.25 元（13.41 万元）的直播渠道建立周度退款预警看板。",
+            "瞎编一条含未核验数字 888888 元的建议。",
+        ],
+    }
+    report = _ground_conclusion(
+        "为什么退款率异常波动？请给出改进建议",
+        draft,
+        steps,
+        model_alias="deepseek-flash",
+        total_elapsed_ms=800,
+    )
+    assert report.headline == "2026年1—2月直播带货退款持续攀升"
+    assert "9.94" in report.summary and "13.41" in report.summary
+    assert "999.9%" not in report.summary
+    assert len(report.recommendations) == 2
+    assert all("888888" not in r for r in report.recommendations)
+
+    # Also verify deterministic fallback joins multi-dimensional columns cleanly (month · channel)
+    fallback = _ground_conclusion(
+        "为什么退款异常？",
+        None,
+        steps,
+        model_alias="deepseek-flash",
+        total_elapsed_ms=800,
+    )
+    assert "2026-01 · 直播带货" in fallback.findings[0].claim

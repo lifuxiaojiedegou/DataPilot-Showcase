@@ -33,7 +33,7 @@ OpenAI 原生 Tool Calling · 确定性 DSL 与语义层 · SHA-256 锁定 Docke
 
 ![DataPilot 端到端操作演示](assets/showcase/demo-walkthrough.gif)
 
-<sub>如需 1.0× 原速高清完整版视频，可下载 [`demo-walkthrough.mp4`](assets/showcase/demo-walkthrough.mp4)（4.4 MB，1 分 36 秒全程实时交互）。</sub>
+<sub>如需 1.0× 原速高清完整版视频，可下载 [`demo-walkthrough.mp4`](assets/showcase/demo-walkthrough.mp4)（4.8 MB，1 分 45 秒全程实时交互）。</sub>
 
 ---
 

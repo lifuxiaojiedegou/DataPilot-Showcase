@@ -167,10 +167,18 @@ def build_investigator_tools(*, allow_python: bool = False) -> list[dict[str, An
                                 "required": ["claim", "evidence_steps"],
                             },
                         },
+                        "recommendations": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "2-4 actionable Chinese business recommendations grounded in verified findings "
+                                "(prefer qualitative actions or verbatim verified figures; never invent numbers)."
+                            ),
+                        },
                         "caveats": {"type": "array", "items": {"type": "string"}},
                         "next_questions": {"type": "array", "items": {"type": "string"}},
                     },
-                    "required": ["headline", "summary", "findings"],
+                    "required": ["headline", "summary", "findings", "recommendations"],
                 },
             },
         },

@@ -119,6 +119,14 @@ def _render_markdown_brief(detail: Mapping[str, Any], table_page: Mapping[str, A
                 lines.append(f"{idx}. {item.get('claim', '')}{cite_txt}")
             lines.append("")
 
+        recommendations = inv.get("recommendations") or []
+        if recommendations:
+            lines.append("## 业务改进建议")
+            lines.append("")
+            for idx, rec in enumerate(recommendations, 1):
+                lines.append(f"{idx}. {rec}")
+            lines.append("")
+
         rag_sources = inv.get("rag_sources") or detail.get("rag_sources") or []
         if rag_sources:
             sem, dic = _split_rag_sources(rag_sources)
@@ -323,6 +331,11 @@ def _render_html_brief(detail: Mapping[str, Any], table_page: Mapping[str, Any] 
         if caveats:
             li = "".join(f"<li>{html.escape(str(c))}</li>" for c in caveats)
             sections.append(f"<section><h2>口径说明与局限</h2><ul>{li}</ul></section>")
+
+        recommendations = inv.get("recommendations") or []
+        if recommendations:
+            li = "".join(f"<li>{html.escape(str(r))}</li>" for r in recommendations)
+            sections.append(f"<section><h2>业务改进建议</h2><ol>{li}</ol></section>")
 
         if steps:
             step_blocks = []
