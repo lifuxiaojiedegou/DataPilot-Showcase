@@ -356,9 +356,25 @@ def test_observability_excludes_internal_investigation_substeps(tmp_path: Path):
                 now.isoformat(),
             ),
         )
+        # Bare internal sandbox profile runs (no question/route/outcome_kind) must also be excluded.
+        conn.execute(
+            """
+            INSERT INTO runs (
+                run_id, session_id, status, attempt,
+                created_at_utc, updated_at_utc, finished_at_utc
+            ) VALUES (?, ?, 'SUCCEEDED', 1, ?, ?, ?)
+            """,
+            (
+                "0729941c30724d84a901",
+                sess["session_id"],
+                (now - timedelta(milliseconds=459)).isoformat(),
+                now.isoformat(),
+                now.isoformat(),
+            ),
+        )
 
     summary = build_observability_summary(store, session_id=sess["session_id"], days=7)
     assert summary["runs"]["total"] == 1
     assert summary["runs"]["succeeded"] == 1
     assert summary["runs"]["by_route"] == {"investigation": 1}
-    assert all(not item["run_id"].startswith("inv_") for item in summary["recent_runs"])
+    assert [item["run_id"] for item in summary["recent_runs"]] == ["run_parent_inv"]

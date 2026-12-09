@@ -436,7 +436,19 @@ export function subscribeRunEvents(
     }
   };
 
-  for (const eventName of ['enter', 'exit', 'retry', 'stage', 'clarification', 'terminal', 'error', 'message']) {
+  for (const eventName of [
+    'enter',
+    'exit',
+    'retry',
+    'stage',
+    'step_start',
+    'step_done',
+    'synthesize_start',
+    'clarification',
+    'terminal',
+    'error',
+    'message',
+  ]) {
     source.addEventListener(eventName, handleMessage as EventListener);
   }
 

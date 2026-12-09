@@ -33,7 +33,7 @@ Native OpenAI Tool Calling · Deterministic DSL & Semantic Layer · SHA-256 Lock
 
 ![DataPilot End-to-End Walkthrough](assets/showcase/demo-walkthrough.gif)
 
-<sub>Prefer crisp full-resolution real-time video? Download [`demo-walkthrough.mp4`](assets/showcase/demo-walkthrough.mp4) (4.2 MB, 1m35s live interactive run).</sub>
+<sub>Prefer crisp full-resolution real-time video? Download [`demo-walkthrough.mp4`](assets/showcase/demo-walkthrough.mp4) (4.4 MB, 1m36s live interactive run).</sub>
 
 ---
 
