@@ -33,7 +33,7 @@ Native OpenAI Tool Calling · Deterministic DSL & Semantic Layer · SHA-256 Lock
 
 ![DataPilot End-to-End Walkthrough](assets/showcase/demo-walkthrough.gif)
 
-<sub>Prefer crisp full-resolution video? Download [`demo-walkthrough.mp4`](assets/showcase/demo-walkthrough.mp4) (1.6 MB).</sub>
+<sub>Prefer crisp full-resolution real-time video? Download [`demo-walkthrough.mp4`](assets/showcase/demo-walkthrough.mp4) (4.2 MB, 1m35s live interactive run).</sub>
 
 ---
 
@@ -67,7 +67,7 @@ Real business and financial spreadsheets break toy "LLM + Code Interpreter" demo
 - **Route B (`sandbox_audited`)**: for complex custom analytics beyond DSL operators, generates sandboxed Python that requires **explicit one-time user approval**, runs in the isolated container, and must pass schema, invariant, and (when `row_keys_in_source` is declared) source row-key audits before publication. Rerunning Route B regenerates the script against the frozen input to check reproducibility while keeping `sandbox_audited` scope.
 - **Auditable provenance**: every published result ships with a **Calculation Basis Card** (filter rules, deduplication sort keys, semantic metric citations, boundary notes); when published result rows exist, users can open the **Evidence Drawer** to inspect row values, metric basis, execution route, and source step, while the Row Evidence API also returns `artifact_sha256`. Source-row key existence is verified whenever `row_keys_in_source` is declared (scalar-only runs carry no table rows or row keys).
 
-![Offline Route B Sandbox Execution and Audit Status](assets/showcase/offline-route-b-approval.png)
+![Route B Audited Python Sandbox Execution and Runtime Status](assets/showcase/offline-route-b-approval.png)
 
 ### 3. Interactive Analysis Workbench & Precision Finance UX
 - **Multi-Chart Interactive SVG & 2× PNG Export**: switch between bar, line, and pie views or `Original / Descending / Ascending` order directly in the browser (sorted with canonical decimal comparison), hover exact values, or export high-resolution 2× PNGs alongside the sandbox-rendered audit PNG.
@@ -89,6 +89,8 @@ Real business and financial spreadsheets break toy "LLM + Code Interpreter" demo
 - **End-to-End Telemetry**: tracks provider-reported `cached_input_tokens` across planning, investigation, codegen, and narration into SQLite `model_usage` and JSONL traces, exposed via `GET /api/observability/summary` and enriched `GET /api/runs/{run_id}/trace` (`metrics_summary`).
 - **Workbench Observability Tab**: inspect session-scoped or workspace-wide success rate, **Prompt Cache hit rate**, overall / single-turn / investigation **P50 & P95 latency**, token cost, route distribution, failure taxonomy, and recent run telemetry directly in the UI.
 - **Self-Contained Live-LLM Eval Flywheel**: `scripts/eval_interactive_agent.py` evaluates real end-to-end workbench and MCP capabilities against a live LLM and locked Docker sandbox, emitting JSON + Markdown Scorecards.
+
+![Multi-Step Investigation and Live Observability Telemetry](assets/showcase/investigation-observability.png)
 
 ---
 

@@ -677,7 +677,7 @@ export default function MetricsDrawer({
                     </div>
 
                     <div style={{ border: '1px solid var(--dp-border)', borderRadius: 10, padding: 10, background: 'var(--dp-surface)' }}>
-                      <div style={{ fontSize: 11, color: 'var(--dp-muted)' }}>Prompt Cache 命中率</div>
+                      <div style={{ fontSize: 11, color: 'var(--dp-muted)', whiteSpace: 'nowrap' }}>Prompt Cache 命中率</div>
                       <div style={{ fontSize: 18, fontWeight: 600, marginTop: 2 }}>
                         {fmtPct(obsData.tokens_and_cost.prompt_cache_hit_rate)}
                       </div>
@@ -688,8 +688,8 @@ export default function MetricsDrawer({
                     </div>
 
                     <div style={{ border: '1px solid var(--dp-border)', borderRadius: 10, padding: 10, background: 'var(--dp-surface)' }}>
-                      <div style={{ fontSize: 11, color: 'var(--dp-muted)' }}>端到端耗时 (P50 / P95)</div>
-                      <div style={{ fontSize: 15, fontWeight: 600, marginTop: 4 }}>
+                      <div style={{ fontSize: 11, color: 'var(--dp-muted)', whiteSpace: 'nowrap' }}>端到端耗时 (P50 / P95)</div>
+                      <div style={{ fontSize: 14, fontWeight: 600, marginTop: 5, whiteSpace: 'nowrap' }}>
                         {fmtDurationMs(obsData.latency_ms.overall.p50)} / {fmtDurationMs(obsData.latency_ms.overall.p95)}
                       </div>
                       <div style={{ fontSize: 11, color: 'var(--dp-muted)', marginTop: 2 }}>

@@ -394,7 +394,7 @@ textarea:disabled {
   position: absolute;
   left: 0;
   bottom: calc(100% + 10px);
-  width: 292px;
+  width: 320px;
   background: var(--dp-surface);
   border: 1px solid var(--dp-hairline);
   border-radius: 16px;
@@ -438,7 +438,8 @@ textarea:disabled {
   font-family: var(--dp-mono);
   font-size: 12px;
   text-align: right;
-  word-break: break-all;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 /* ==================== Main Column ==================== */

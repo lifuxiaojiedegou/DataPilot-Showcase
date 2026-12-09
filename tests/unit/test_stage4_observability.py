@@ -315,3 +315,50 @@ def test_eval_dataset_and_scorecard_markdown_helpers(tmp_path: Path):
     assert "6/6 (100.0%)" in md
     assert "60.0%" in md
     assert "`date_trunc_monthly_trend`" in md
+
+
+def test_observability_excludes_internal_investigation_substeps(tmp_path: Path):
+    store = RunStore(tmp_path / "obs_substeps.sqlite")
+    store.init_db()
+    sess = store.create_or_get_session("sess_substeps", title="Substeps")
+    now = datetime.now(UTC)
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            """
+            INSERT INTO runs (
+                run_id, session_id, status, attempt, outcome_kind, question,
+                created_at_utc, updated_at_utc, finished_at_utc
+            ) VALUES (?, ?, 'SUCCEEDED', 1, 'investigation', ?, ?, ?, ?)
+            """,
+            (
+                "run_parent_inv",
+                sess["session_id"],
+                "why did refunds spike?",
+                (now - timedelta(seconds=12)).isoformat(),
+                now.isoformat(),
+                now.isoformat(),
+            ),
+        )
+        # Internal investigation step sub-runs (inv_*) must not pollute top-level KPIs or route counts.
+        conn.execute(
+            """
+            INSERT INTO runs (
+                run_id, session_id, status, attempt, question,
+                created_at_utc, updated_at_utc, finished_at_utc
+            ) VALUES (?, ?, 'SUCCEEDED', 1, ?, ?, ?, ?)
+            """,
+            (
+                "inv_parent_inv_1",
+                sess["session_id"],
+                "step 1",
+                (now - timedelta(milliseconds=480)).isoformat(),
+                now.isoformat(),
+                now.isoformat(),
+            ),
+        )
+
+    summary = build_observability_summary(store, session_id=sess["session_id"], days=7)
+    assert summary["runs"]["total"] == 1
+    assert summary["runs"]["succeeded"] == 1
+    assert summary["runs"]["by_route"] == {"investigation": 1}
+    assert all(not item["run_id"].startswith("inv_") for item in summary["recent_runs"])

@@ -33,7 +33,7 @@ OpenAI 原生 Tool Calling · 确定性 DSL 与语义层 · SHA-256 锁定 Docke
 
 ![DataPilot 端到端操作演示](assets/showcase/demo-walkthrough.gif)
 
-<sub>如需高清流畅视频版，可下载 [`demo-walkthrough.mp4`](assets/showcase/demo-walkthrough.mp4)（1.6 MB）。</sub>
+<sub>如需 1.0× 原速高清完整版视频，可下载 [`demo-walkthrough.mp4`](assets/showcase/demo-walkthrough.mp4)（4.2 MB，1 分 35 秒全程实时交互）。</sub>
 
 ---
 
@@ -67,7 +67,7 @@ OpenAI 原生 Tool Calling · 确定性 DSL 与语义层 · SHA-256 锁定 Docke
 - **Route B（`sandbox_audited`）**：面对超出 DSL 表达范围的复杂自定义分析，生成受控 Python 脚本并触发 **一次性人工授权审批**，在断网容器内执行，并通过结构、不变量与（声明 `row_keys_in_source` 时的）源表行键一致性审计后才允许发布；Route B 重跑会基于冻结输入重新生成脚本以核验可复现性，结果仍维持 `sandbox_audited` 级别。
 - **可审计溯源**：每份报告自带中文 **计算依据卡片**（筛选条件、去重排序键、业务语义口径引用、边界说明）；当存在已发布结果行时，可点击打开 **证据抽屉（Evidence Drawer）** 查看行值、指标口径、执行路径与来源步骤，行证据 API 另提供工件 `artifact_sha256`；仅当任务声明 `row_keys_in_source` 时由核验器校验输出行键是否存在于源表（纯标量示例不含表格行与行键）。
 
-![离线模式 Route B 沙箱授权执行与运行环境状态](assets/showcase/offline-route-b-approval.png)
+![Route B 沙箱 Python 审计执行与运行环境状态](assets/showcase/offline-route-b-approval.png)
 
 ### 3. 交互式多图表与财务精度体验
 - **多形态交互式 SVG 图表与 2× PNG 导出**：支持柱状图、折线图、饼图切换与 `原顺序 / 降序 / 升序` 排序（基于规范十进制精确比较），悬停查看精确数值，并支持一键导出 2× 高清图或下载沙箱审计 PNG。
@@ -89,6 +89,8 @@ OpenAI 原生 Tool Calling · 确定性 DSL 与语义层 · SHA-256 锁定 Docke
 - **标准化遥测聚合**：端到端贯通提供商上报的 `cached_input_tokens` 至 SQLite `model_usage` 与 JSONL Trace，通过 `GET /api/observability/summary` 和增强版 `GET /api/runs/{run_id}/trace`（`metrics_summary`）输出完整运行指标。
 - **工作台「运行观测」面板**：直接在右侧抽屉查看当前会话或全局工作区的成功率、**Prompt Cache 命中率**、整体/单轮/归因 **P50 & P95 耗时**、Token 费用、路由与失败原因分布及最近运行明细。
 - **独立 Live-LLM 交互评测飞轮**：通过 `scripts/eval_interactive_agent.py` 对接真实大模型与锁定 Docker 沙箱，一键跑通 6 项核心交互与 MCP 能力用例并输出 JSON + Markdown Scorecard。
+
+![多步自主归因与运行观测遥测面板](assets/showcase/investigation-observability.png)
 
 ---
 

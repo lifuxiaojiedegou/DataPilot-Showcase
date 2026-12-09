@@ -246,7 +246,7 @@ def build_observability_summary(
     since_utc = (now - timedelta(days=clamped_days)).isoformat() if clamped_days > 0 else None
 
     run_rows = store.list_runs_for_observability(session_id=session_id, since_utc=since_utc, limit=1000)
-    runs = [dict(row) for row in run_rows]
+    runs = [dict(row) for row in run_rows if not str(row["run_id"]).startswith("inv_")]
     run_ids = [str(run["run_id"]) for run in runs]
     usage_rows = store.list_model_usage_for_runs(run_ids)
 
